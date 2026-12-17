@@ -1,0 +1,1393 @@
+//! The reference surface as a gate: every global the engine puts in a bare VM is one the 3.3.5a
+//! client has (`reference/3.3.5a-globals.tsv`) or a commented entry on [`BEYOND_REFERENCE`], since
+//! addons branch on a global's presence; no prefix excuses an engine name, as a host seam belongs
+//! in Rust. The production load, core and layer, is `benilla-app`'s `ui_script::surface_gate`;
+//! what the reference has and benilla lacks is `scripts/api-coverage.sh`'s count.
+
+use std::collections::HashSet;
+
+use super::common::script;
+
+/// Globals the engine exposes that the reference does not, each with its reason. The list is
+/// exact.
+const BEYOND_REFERENCE: &[&str] = &[
+    // 1.12.1 globals 3.3.5a does not have, still installed until each is removed (#52).
+    "__framescript_meta",
+    "AssistByName",
+    "ChannelModerate",
+    "PlayerHasSpells",
+    "TargetByName",
+    "ToggleMouseMove",
+    "UnitIsCivilian",
+    "UnitIsPlusMob",
+];
+
+/// `reference/3.3.5a-globals.tsv`'s names.
+fn reference() -> HashSet<String> {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../reference/3.3.5a-globals.tsv"
+    );
+    let text = std::fs::read_to_string(path).unwrap_or_else(|e| {
+        panic!("reading {path}: {e} — regenerate with scripts/gen-reference-wotlk-globals.py")
+    });
+    let names: HashSet<String> = text
+        .lines()
+        .filter(|l| !l.starts_with('#'))
+        .filter_map(|l| l.split('\t').next().map(str::to_string))
+        .collect();
+    assert!(
+        names.len() > 40_000,
+        "the reference table looks truncated ({} names) — regenerate it",
+        names.len()
+    );
+    names
+}
+
+/// The string keys of a bare VM's `_G`, as the PC build the reference table was read from.
+pub(super) fn engine_globals() -> HashSet<String> {
+    crate::script::UiScript::new_on(crate::script::ClientOs::Pc)
+        .unwrap()
+        .eval::<Vec<String>>(
+            "local out = {} \
+             for k in pairs(getfenv(0)) do if type(k) == 'string' then table.insert(out, k) end end \
+             return out",
+        )
+        .expect("dump _G")
+        .into_iter()
+        .collect()
+}
+
+/// Every global the engine exposes is one the reference has, or a listed exception.
+#[test]
+fn the_engine_adds_no_global_past_the_reference() {
+    let known = reference();
+    let mut beyond: Vec<String> = engine_globals()
+        .into_iter()
+        .filter(|n| !known.contains(n) && !BEYOND_REFERENCE.contains(&n.as_str()))
+        .collect();
+    beyond.sort_unstable();
+    assert!(
+        beyond.is_empty(),
+        "the engine exposes {} global(s) the 3.3.5a client does not:\n    {}\n\n\
+         Give it the reference's spelling, move a host seam into Rust, or add it to \
+         `BEYOND_REFERENCE` in this file WITH the reason it has to stay — an addon that \
+         feature-detects an unexplained superset takes a path we cannot honour.",
+        beyond.len(),
+        beyond.join(" ")
+    );
+}
+
+/// The exception list is exact: no entry outlives its global, and none excuses a reference name.
+#[test]
+fn the_exception_list_is_exact() {
+    let known = reference();
+    let ours = engine_globals();
+    let wrong: Vec<&str> = BEYOND_REFERENCE
+        .iter()
+        .copied()
+        .filter(|n| known.contains(*n) || !ours.contains(*n))
+        .collect();
+    assert!(
+        wrong.is_empty(),
+        "excused as beyond the reference, but it has them or the engine no longer exposes them: \
+         {wrong:?}"
+    );
+}
+
+/// The host hooks that were once benilla's globals, with no caller: an addon that tests for one
+/// takes a path the reference never does.
+#[test]
+fn the_uncalled_hooks_are_absent() {
+    let s = script();
+    for (name, instead) in [
+        (
+            "BenillaGetContainerItemID",
+            "the id inside GetContainerItemLink",
+        ),
+        ("BenillaGetItemStats", "no caller"),
+        ("BenillaGetMerchantItemStats", "no caller"),
+        ("BenillaGetBuybackItemStats", "no caller"),
+        ("BenillaSetBoothTexture", "no caller; SetPortraitTexture"),
+        ("BenillaTakeLootSlot", "LootSlot (0x589520)"),
+    ] {
+        assert!(
+            s.eval::<bool>(&format!("return {name} == nil")).unwrap(),
+            "{name} is a global; the reference has {instead}"
+        );
+    }
+}
+
+/// The strata table has eight rows, `BACKGROUND` to `TOOLTIP`, walked: `SetFrameStrata("BLIZZARD")`
+/// raises `%s:SetFrameStrata(): Unknown frame strata: %s` naming the frame or `<unnamed>` and
+/// leaves the stratum, and the XML attribute warns and skips.
+#[test]
+fn blizzard_is_no_frame_strata() {
+    let s = script();
+    s.run(r#"f = CreateFrame("Frame", "StrataProbe") f:SetFrameStrata("HIGH") g = CreateFrame("Frame")"#)
+        .unwrap();
+    for (call, who) in [
+        (r#"f:SetFrameStrata("BLIZZARD")"#, "StrataProbe"),
+        (r#"g:SetFrameStrata("BLIZZARD")"#, "<unnamed>"),
+    ] {
+        let e = s.run(call).expect_err(call).to_string();
+        assert!(
+            e.contains(&format!(
+                "{who}:SetFrameStrata(): Unknown frame strata: BLIZZARD"
+            )),
+            "{call}: {e}"
+        );
+    }
+    assert_eq!(
+        s.eval::<String>("return f:GetFrameStrata()").unwrap(),
+        "HIGH",
+        "the stratum stays"
+    );
+    assert!(crate::script::object::strata_from_str("BLIZZARD").is_none());
+    assert!(crate::script::object::strata_from_str("tooltip").is_some());
+}
+
+/// `SetDrawLayer` reads the layer name alone against the five-row table: a third argument orders
+/// nothing, and a name off the table raises the Usage line.
+#[test]
+fn set_draw_layer_reads_the_layer_alone() {
+    let s = script();
+    s.run(
+        r#"
+        f = CreateFrame("Frame", "LayerProbe")
+        a = f:CreateTexture("LayerProbeA", "ARTWORK")
+        b = f:CreateTexture("LayerProbeB", "ARTWORK")
+        a:SetDrawLayer("ARTWORK", 7)
+        b:SetDrawLayer("ARTWORK", -7)
+        "#,
+    )
+    .unwrap();
+    let sub = |name: &str| {
+        let rh = {
+            let t: mlua::Table = s.lua().globals().get(name).unwrap();
+            crate::script::region::region_handle_of(s.lua(), &t).unwrap()
+        };
+        s.model_ref().arena.region(rh).unwrap().sub_level
+    };
+    assert_eq!((sub("LayerProbeA"), sub("LayerProbeB")), (0, 0));
+    assert_eq!(
+        s.eval::<String>("return a:GetDrawLayer()").unwrap(),
+        "ARTWORK"
+    );
+    for (call, who) in [
+        (r#"a:SetDrawLayer("NOPE")"#, "LayerProbeA"),
+        ("a:SetDrawLayer(2)", "LayerProbeA"),
+        ("f:CreateTexture():SetDrawLayer()", "<unnamed>"),
+    ] {
+        let e = s.run(call).expect_err(call).to_string();
+        assert!(
+            e.contains(&format!(r#"Usage: {who}:SetDrawLayer("layer")"#)),
+            "{call}: {e}"
+        );
+    }
+    assert_eq!(
+        s.eval::<String>("return a:GetDrawLayer()").unwrap(),
+        "ARTWORK",
+        "a refused name leaves the layer"
+    );
+}
+
+/// `Set<State>Texture` has no colour form: a number takes the path leg through `lua_isstring` and
+/// loads as its decimal name, so `SetNormalTexture(1, 1, 1, 0)` is the file `"1"`; a boolean or no
+/// argument raises the Usage line.
+#[test]
+fn a_state_texture_setter_reads_a_number_as_a_path() {
+    let s = script();
+    s.run(
+        r#"
+        b = CreateFrame("Button", "StateProbe")
+        b:SetNormalTexture(1, 1, 1, 0)
+        c = CreateFrame("CheckButton", "CheckProbe")
+        c:SetCheckedTexture(3)
+        "#,
+    )
+    .unwrap();
+    assert_eq!(
+        s.eval::<String>("return b:GetNormalTexture():GetTexture()")
+            .unwrap(),
+        "1",
+        "the path \"1\", not a solid white fill"
+    );
+    assert_eq!(
+        s.eval::<String>("return c:GetCheckedTexture():GetTexture()")
+            .unwrap(),
+        "3"
+    );
+    for (call, usage) in [
+        (
+            "b:SetPushedTexture(true)",
+            r#"Usage: StateProbe:SetPushedTexture(texture or "texture" or nil)"#,
+        ),
+        (
+            "b:SetDisabledTexture()",
+            r#"Usage: StateProbe:SetDisabledTexture(texture or "texture" or nil)"#,
+        ),
+        (
+            "CreateFrame('Button'):SetHighlightTexture(false)",
+            r#"Usage: <unnamed>:SetHighlightTexture(texture or "texture" or nil [, "blendmode")"#,
+        ),
+    ] {
+        let e = s.run(call).expect_err(call).to_string();
+        assert!(e.contains(usage), "{call}: {e}");
+    }
+}
+
+/// `PickupContainerItem` returns nothing on every path.
+#[test]
+fn pickup_container_item_answers_nothing() {
+    let s = script();
+    for call in ["PickupContainerItem(0, 1)", "PickupContainerItem(4, 16)"] {
+        assert_eq!(s.arity(call).unwrap(), 0, "{call}");
+    }
+}
+
+/// `Texture:GetTexture()`: one value, nil when unset, the path without its extension, and the
+/// literal `"Solid Texture"` for a colour fill.
+#[test]
+fn get_texture_returns_the_stripped_path_and_solid_texture_for_a_fill() {
+    let s = crate::script::UiScript::new().unwrap();
+    s.run(
+        r#"
+        f = CreateFrame("Frame", "GTF")
+        tex = f:CreateTexture("GTFTex", "ARTWORK")
+        fill = f:CreateTexture("GTFFill", "ARTWORK")
+        "#,
+    )
+    .unwrap();
+
+    assert_eq!(
+        s.eval::<Option<String>>("return GTFTex:GetTexture()")
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        s.arity("GTFTex:GetTexture()").unwrap(),
+        1,
+        "exactly one return value"
+    );
+
+    s.run(r#"GTFTex:SetTexture("Interface\\Icons\\Spell_Fire_FlameBolt")"#)
+        .unwrap();
+    assert_eq!(
+        s.eval::<String>("return GTFTex:GetTexture()").unwrap(),
+        "Interface\\Icons\\Spell_Fire_FlameBolt"
+    );
+
+    s.run(r#"GTFTex:SetTexture("Interface\\Icons\\Foo.blp")"#)
+        .unwrap();
+    assert_eq!(
+        s.eval::<String>("return GTFTex:GetTexture()").unwrap(),
+        "Interface\\Icons\\Foo"
+    );
+
+    s.run("GTFFill:SetTexture(1, 0, 0, 1)").unwrap();
+    assert_eq!(
+        s.eval::<String>("return GTFFill:GetTexture()").unwrap(),
+        "Solid Texture",
+        "a colour-filled region reports a NAME — `if not tex then` must not fire"
+    );
+
+    s.run(r#"GTFFill:SetTexture("Interface\\Buttons\\UI-Quickslot2")"#)
+        .unwrap();
+    assert_eq!(
+        s.eval::<String>("return GTFFill:GetTexture()").unwrap(),
+        "Interface\\Buttons\\UI-Quickslot2"
+    );
+}
+
+/// A FontString's shadow accessors; `GetShadowColor` returns four values, alpha included
+/// (`mov eax,0x4`).
+#[test]
+fn region_shadow_accessors_round_trip_four_values() {
+    let s = crate::script::UiScript::new().unwrap();
+    s.run(r#"f = CreateFrame("Frame", "SHF") fs = f:CreateFontString("SHFText", "ARTWORK")"#)
+        .unwrap();
+
+    assert_eq!(
+        s.arity("SHFText:GetShadowColor()").unwrap(),
+        4,
+        "GetShadowColor returns FOUR values — three drops the alpha"
+    );
+    assert_eq!(s.arity("SHFText:GetShadowOffset()").unwrap(), 2);
+
+    s.run("SHFText:SetShadowColor(0, 0, 0, 0.3) SHFText:SetShadowOffset(1, -1)")
+        .unwrap();
+    let (r, g, b, a) = s
+        .eval::<(f32, f32, f32, f32)>("return SHFText:GetShadowColor()")
+        .unwrap();
+    assert_eq!((r, g, b, a), (0.0, 0.0, 0.0, 0.3), "the alpha survives");
+    assert_eq!(
+        s.eval::<(f32, f32)>("return SHFText:GetShadowOffset()")
+            .unwrap(),
+        (1.0, -1.0)
+    );
+
+    s.run("SHFText:SetShadowOffset(2, -2)").unwrap();
+    assert_eq!(
+        s.eval::<f32>("local _,_,_,a = SHFText:GetShadowColor() return a")
+            .unwrap(),
+        0.3,
+        "setting the offset alone keeps the colour"
+    );
+}
+
+/// `Region:SetParent` (reached by both leaf lookups' fallback) moves the region's draw-list
+/// membership and leaves its anchors alone; a non-Frame argument raises (`IsA(FrameTag)`).
+#[test]
+fn region_set_parent_relinks_the_draw_owner_and_leaves_anchors_alone() {
+    /// The resolved rect of the one texture quad whose path contains `needle`, if it draws at all.
+    fn tex_rect(s: &crate::script::UiScript, needle: &str) -> Option<crate::layout::Rect> {
+        s.extract().iter().find_map(|q| match &q.content {
+            crate::script::QuadContent::Texture { path: Some(p), .. } if p.contains(needle) => {
+                Some(q.rect.expect("resolved rect"))
+            }
+            _ => None,
+        })
+    }
+
+    let mut s = crate::script::UiScript::new().unwrap();
+    s.set_screen_size(800.0, 600.0);
+    s.run(
+        r#"
+        A = CreateFrame("Frame", "SPOwnerA")
+        A:SetPoint("BOTTOMLEFT", 0, 0)  A:SetWidth(100); A:SetHeight(50)
+        B = CreateFrame("Frame", "SPOwnerB")
+        B:SetPoint("BOTTOMLEFT", 300, 0)  B:SetWidth(100); B:SetHeight(50)
+        Spark = A:CreateTexture("SPSpark", "ARTWORK")
+        Spark:SetTexture("Interface\\SPGlow")
+        Spark:SetWidth(24); Spark:SetHeight(24)
+        Spark:SetPoint("TOPLEFT", 4, -4)
+        "#,
+    )
+    .unwrap();
+    s.resolve();
+    // A is [bottom 0, left 0, top 50, right 100]: TOPLEFT +(4,-4), 24x24 ⇒ 4..28 x 22..46.
+    let before = tex_rect(&s, "SPGlow").expect("the spark draws under A");
+    assert_eq!(before, crate::layout::Rect::new(22.0, 4.0, 46.0, 28.0));
+
+    assert_eq!(
+        s.arity("Spark:SetParent(B)").unwrap(),
+        0,
+        "SetParent returns zero values on every path"
+    );
+    s.resolve();
+    assert_eq!(
+        tex_rect(&s, "SPGlow"),
+        Some(before),
+        "the anchors are untouched — the spark still resolves against A, 300px from B"
+    );
+
+    s.run("B:Hide()").unwrap();
+    assert_eq!(
+        tex_rect(&s, "SPGlow"),
+        None,
+        "the spark hides with its NEW owner"
+    );
+    s.run("B:Show() A:Hide()").unwrap();
+    s.resolve();
+    assert_eq!(
+        tex_rect(&s, "SPGlow"),
+        Some(before),
+        "and not with the frame it is merely anchored to"
+    );
+
+    for bad in ["Spark:SetParent(Spark)", "Spark:SetParent(5)"] {
+        let e = s
+            .run(bad)
+            .expect_err("a non-frame parent must raise")
+            .to_string();
+        assert!(
+            e.contains("expected frame"),
+            "wanted the reference's 'expected frame' rejection, got: {e}"
+        );
+    }
+    // A missing argument is `TNONE`, which never reaches the nil branch.
+    assert!(s.run("Spark:SetParent()").is_err(), "no argument raises");
+
+    // nil detaches the region without destroying it.
+    s.run("A:Show() Spark:SetParent(nil)").unwrap();
+    s.resolve();
+    assert_eq!(
+        tex_rect(&s, "SPGlow"),
+        None,
+        "a detached region draws nothing"
+    );
+    s.run("Spark:SetParent(A)").unwrap();
+    s.resolve();
+    assert_eq!(
+        tex_rect(&s, "SPGlow"),
+        Some(before),
+        "and re-parenting restores it"
+    );
+}
+
+/// FontString's `SetNonSpaceWrap`/`CanNonSpaceWrap`: off from the constructor's style `0x212`
+/// (`0x48530d`), whose bit `0x1000` the getter tests (`0x48e010`); the getter answers `1` or nil,
+/// and a bare `SetNonSpaceWrap()` turns it on.
+#[test]
+fn non_space_wrap_defaults_off_and_answers_one_or_nil() {
+    let s = crate::script::UiScript::new().unwrap();
+    s.run(r#"f = CreateFrame("Frame", "NSF") fs = f:CreateFontString("NSFText", "ARTWORK")"#)
+        .unwrap();
+
+    assert_eq!(
+        s.eval::<Option<i64>>("return NSFText:CanNonSpaceWrap()")
+            .unwrap(),
+        None,
+        "default off, answered as nil"
+    );
+
+    s.run("NSFText:SetNonSpaceWrap(true)").unwrap();
+    assert!(
+        !s.eval::<bool>("return NSFText:CanNonSpaceWrap() == true")
+            .unwrap(),
+        "it must NOT be a boolean — an addon comparing against 1 would break"
+    );
+
+    s.run("NSFText:SetNonSpaceWrap(false)").unwrap();
+    assert_eq!(
+        s.eval::<Option<i64>>("return NSFText:CanNonSpaceWrap()")
+            .unwrap(),
+        None,
+        "off answers nil, not 0 and not false"
+    );
+
+    s.run("NSFText:SetNonSpaceWrap()").unwrap();
+    assert_eq!(
+        s.eval::<Option<i64>>("return NSFText:CanNonSpaceWrap()")
+            .unwrap(),
+        Some(1),
+        "a bare SetNonSpaceWrap() turns it ON"
+    );
+}
+
+/// EditBox's registrar table (`.data`, 48 entries, `mov edx,0x30`) opens with the font block each
+/// text-bearing type re-declares over the shared impl: its sixteen font verbs answer,
+/// `SetSpacing`/`GetSpacing` (#10, #11, 3.3.5a `0x9756d0`) among them, and other tables' names do
+/// not leak onto it.
+#[test]
+fn editbox_carries_the_font_block_its_registrar_table_declares() {
+    let s = crate::script::UiScript::new().unwrap();
+    s.run(r#"EB = CreateFrame("EditBox", "EBFont")"#).unwrap();
+
+    for name in [
+        "SetFontObject",
+        "GetFontObject",
+        "SetFont",
+        "GetFont",
+        "SetTextColor",
+        "GetTextColor",
+        "SetShadowColor",
+        "GetShadowColor",
+        "SetShadowOffset",
+        "GetShadowOffset",
+        "SetJustifyH",
+        "GetJustifyH",
+        "SetJustifyV",
+        "GetJustifyV",
+        "SetSpacing",
+        "GetSpacing",
+    ] {
+        assert_eq!(
+            s.eval::<String>(&format!("return type(EBFont.{name})"))
+                .unwrap(),
+            "function",
+            "EditBox table entry '{name}' is missing"
+        );
+    }
+
+    for name in [
+        // Not on EditBox's table.
+        "CopyFontObject",
+        "SetNonSpaceWrap",
+        "CanNonSpaceWrap",
+        "SetTextHeight",
+        "GetStringWidth",
+    ] {
+        assert!(
+            s.eval::<bool>(&format!("return EBFont.{name} == nil"))
+                .unwrap(),
+            "'{name}' must NOT answer on an EditBox"
+        );
+    }
+}
+
+/// Each EditBox font binding returns what the shared implementation returns (no `mov eax,N` or
+/// `xor eax,eax` after the call), so unlike `Button:SetFont`, `EditBox:SetFont` answers the number
+/// `1` or nil, and `GetShadowColor` returns four values.
+#[test]
+fn editbox_font_block_return_shapes_are_the_shared_implementations() {
+    let s = crate::script::UiScript::new().unwrap();
+    s.run(
+        r#"
+        EB = CreateFrame("EditBox", "EBShape")
+        CreateFont("EBProbeFont")
+        EBProbeFont:SetFont("Fonts\\FRIZQT__.TTF", 14)
+        "#,
+    )
+    .unwrap();
+
+    for call in [
+        "SetFontObject(EBProbeFont)",
+        "SetTextColor(1, 0, 0)",
+        "SetShadowColor(0, 0, 0, 0.3)",
+        "SetShadowOffset(1, -1)",
+        r#"SetJustifyH("CENTER")"#,
+        r#"SetJustifyV("TOP")"#,
+    ] {
+        assert_eq!(
+            s.arity(&format!("EBShape:{call}")).unwrap(),
+            0,
+            "EditBox:{call} must return ZERO values"
+        );
+    }
+
+    for (call, want) in [
+        ("GetFontObject()", 1),
+        ("GetFont()", 3),
+        ("GetTextColor()", 4),
+        ("GetShadowColor()", 4),
+        ("GetShadowOffset()", 2),
+        ("GetJustifyH()", 1),
+        ("GetJustifyV()", 1),
+    ] {
+        assert_eq!(
+            s.arity(&format!("EBShape:{call}")).unwrap(),
+            want,
+            "EditBox:{call} must return {want} value(s)"
+        );
+    }
+
+    assert_eq!(
+        s.arity(r#"EBShape:SetFont("Fonts\\SKURRI.TTF", 12)"#)
+            .unwrap(),
+        1,
+        "EditBox:SetFont returns one value, unlike Button:SetFont"
+    );
+    assert_eq!(
+        s.eval::<String>(r#"return type(EBShape:SetFont("Fonts\\SKURRI.TTF", 12))"#)
+            .unwrap(),
+        "number",
+        "the number 1, never the boolean true"
+    );
+    assert!(s
+        .eval::<bool>(r#"return EBShape:SetFont("Fonts\\SKURRI.TTF", 12) == 1"#)
+        .unwrap());
+    // An unloadable (empty) path answers nil, not an error.
+    assert!(s
+        .eval::<bool>(r#"return EBShape:SetFont("", 12) == nil"#)
+        .unwrap());
+    // Both arguments are gated (`lua_isstring` + `lua_isnumber`, else the usage error).
+    assert!(s.run(r#"EBShape:SetFont("Fonts\\SKURRI.TTF")"#).is_err());
+
+    assert_eq!(
+        s.eval::<(f32, f32, f32, f32)>("return EBShape:GetShadowColor()")
+            .unwrap(),
+        (0.0, 0.0, 0.0, 0.3)
+    );
+    assert_eq!(
+        s.eval::<(f32, f32)>("return EBShape:GetShadowOffset()")
+            .unwrap(),
+        (1.0, -1.0)
+    );
+    // GetFontObject answers the object, not its name.
+    assert_eq!(
+        s.eval::<String>("return type(EBShape:GetFontObject())")
+            .unwrap(),
+        "table"
+    );
+}
+
+/// `Dewdrop-2.0.lua:1673-1675`'s shape: an anonymous EditBox under a frame, then
+/// `SetFontObject(ChatFontNormal)`.
+#[test]
+fn the_dewdrop_editbox_font_shape_resolves_and_paints() {
+    let s = crate::script::UiScript::new().unwrap();
+    s.run(
+        r#"
+        CreateFont("ChatFontNormal")
+        ChatFontNormal:SetFont("Fonts\\ARIALN.TTF", 11)
+        ChatFontNormal:SetTextColor(0.9, 0.9, 0.9)
+
+        editBoxFrame = CreateFrame("Frame", "DewdropEBFrame")
+        local editBox = CreateFrame("EditBox", nil, editBoxFrame)
+        editBoxFrame.editBox = editBox
+        editBox:SetFontObject(ChatFontNormal)
+        editBox:SetWidth(160)
+        editBox:SetHeight(13)
+        "#,
+    )
+    .unwrap();
+
+    assert!(s
+        .eval::<bool>("return DewdropEBFrame.editBox:GetFontObject() == ChatFontNormal")
+        .unwrap());
+    // The object's paint reaches the box's own FontString (`[this+0x324]`, what the shim passes).
+    assert_eq!(
+        s.eval::<(String, f32)>("local p, h = DewdropEBFrame.editBox:GetFont() return p, h")
+            .unwrap(),
+        ("Fonts\\ARIALN.TTF".to_string(), 11.0)
+    );
+    let (r, g, b, _) = s
+        .eval::<(f32, f32, f32, f32)>("return DewdropEBFrame.editBox:GetTextColor()")
+        .unwrap();
+    assert_eq!((r, g, b), (0.9, 0.9, 0.9));
+
+    // `AceGUIWidget-Slider.lua:204-210` ends the same shape with this.
+    s.run(r#"DewdropEBFrame.editBox:SetJustifyH("CENTER")"#)
+        .unwrap();
+}
+
+/// The justify enum (`.rdata`) keeps both axes in one dword, bits 0-2 horizontal and 3-5 vertical:
+/// an unknown token raises, and a token from the other axis masks to nothing, so `GetJustifyH()`
+/// answers `"UNKNOWN"` (`.data`).
+#[test]
+fn editbox_justify_masks_to_its_axis_and_answers_unknown() {
+    let s = crate::script::UiScript::new().unwrap();
+    s.run(r#"EB = CreateFrame("EditBox", "EBJustify")"#)
+        .unwrap();
+
+    // A fresh EditBox is LEFT: its ctor turns the font default `0x212` (CENTER | MIDDLE | 0x200)
+    // into `0x211`.
+    assert_eq!(
+        s.eval::<String>("return EBJustify:GetJustifyH()").unwrap(),
+        "LEFT"
+    );
+    assert_eq!(
+        s.eval::<String>("return EBJustify:GetJustifyV()").unwrap(),
+        "MIDDLE"
+    );
+
+    s.run(r#"EBJustify:SetJustifyH("LEFT") EBJustify:SetJustifyV("BOTTOM")"#)
+        .unwrap();
+    assert_eq!(
+        s.eval::<(String, String)>("return EBJustify:GetJustifyH(), EBJustify:GetJustifyV()")
+            .unwrap(),
+        ("LEFT".to_string(), "BOTTOM".to_string())
+    );
+
+    s.run(r#"EBJustify:SetJustifyH("TOP")"#).unwrap();
+    assert_eq!(
+        s.eval::<String>("return EBJustify:GetJustifyH()").unwrap(),
+        "UNKNOWN",
+        "a vertical token on SetJustifyH clears the axis rather than centering it"
+    );
+    assert_eq!(
+        s.eval::<String>("return EBJustify:GetJustifyV()").unwrap(),
+        "BOTTOM",
+        "and it leaves the vertical axis untouched"
+    );
+
+    assert!(s.run(r#"EBJustify:SetJustifyH("SIDEWAYS")"#).is_err());
+}
+
+/// `EditBox:SetJustifyV` reaches the getter but never the pixels: `SetMultiLine`, which the ctor
+/// always calls, clears the vertical inherit bits (font string `+0x124`, over the drawn justify
+/// `+0x120`) and writes TOP or MIDDLE itself; nothing sets those bits back, so the reference masks
+/// the setter's value out.
+#[test]
+fn editbox_justify_v_echoes_but_multiline_alone_decides_the_pixels() {
+    let mut s = crate::script::UiScript::new().unwrap();
+    s.set_screen_size(800.0, 600.0);
+    s.run(
+        r#"
+        EB = CreateFrame("EditBox", "EBJV")
+        EBJV:SetPoint("CENTER", 0, 0) EBJV:SetWidth(120) EBJV:SetHeight(40)
+        EBJV:SetText("typed")
+        "#,
+    )
+    .unwrap();
+
+    /// The vertical justification the box's text actually draws with.
+    fn drawn_v(s: &crate::script::UiScript) -> crate::script::JustifyV {
+        s.extract()
+            .iter()
+            .find_map(|q| match &q.content {
+                crate::script::QuadContent::Text {
+                    text: Some(t),
+                    justify_v,
+                    ..
+                } if t == "typed" => Some(*justify_v),
+                _ => None,
+            })
+            .expect("the box draws its text")
+    }
+
+    // A single-line box renders MIDDLE, the leg.
+    assert_eq!(drawn_v(&s), crate::script::JustifyV::Middle);
+
+    s.run(r#"EBJV:SetJustifyV("TOP")"#).unwrap();
+    assert_eq!(
+        s.eval::<String>("return EBJV:GetJustifyV()").unwrap(),
+        "TOP",
+        "the getter reads the font instance and echoes faithfully"
+    );
+    assert_eq!(
+        drawn_v(&s),
+        crate::script::JustifyV::Middle,
+        "SetJustifyV is masked out of the rendered justify — multiLine alone decides it"
+    );
+
+    // Multi-line moves it, the leg.
+    s.run("EBJV:SetMultiLine(true)").unwrap();
+    assert_eq!(drawn_v(&s), crate::script::JustifyV::Top);
+    assert_eq!(
+        s.eval::<String>("return EBJV:GetJustifyV()").unwrap(),
+        "TOP"
+    );
+}
+
+/// `Texture:SetDesaturated` answers `shaderSupported`, `1` or nil; benilla's renderer greys, so it
+/// answers `1`, and stock `ItemButtonTemplate.lua:69` keeps the caller's tint rather than its 0.5
+/// fallback.
+#[test]
+fn set_desaturated_reports_shader_support_and_does_not_raise() {
+    let s = crate::script::UiScript::new().unwrap();
+    s.run(r#"f = CreateFrame("Frame", "DsF") tex = f:CreateTexture("DsTex", "ARTWORK")"#)
+        .unwrap();
+
+    s.run("DsTex:SetDesaturated(true)").unwrap();
+
+    assert!(
+        s.eval::<bool>("return DsTex:SetDesaturated(true) == 1")
+            .unwrap(),
+        "shaderSupported must be 1 (1|nil C shape), not true"
+    );
+    assert_eq!(
+        s.arity("DsTex:SetDesaturated(true)").unwrap(),
+        1,
+        "one return value"
+    );
+
+    // `SetItemButtonDesaturated`'s branch, transcribed: a truthy answer keeps the caller's tint.
+    s.run(
+        r#"
+        local shaderSupported = DsTex:SetDesaturated(true)
+        local r, g, b = 0.65, 0.65, 0.65
+        if not shaderSupported then r, g, b = 0.5, 0.5, 0.5 end
+        DsTex:SetVertexColor(r, g, b)
+        "#,
+    )
+    .unwrap();
+    let (r, g, b) = s
+        .eval::<(f32, f32, f32)>("return DsTex:GetVertexColor()")
+        .unwrap();
+    assert!(
+        (r - 0.65).abs() < 1e-6 && (g - 0.65).abs() < 1e-6 && (b - 0.65).abs() < 1e-6,
+        "the shader arm keeps the caller's tint, got {r},{g},{b}"
+    );
+
+    s.run("DsTex:SetDesaturated(nil) DsTex:SetDesaturated(false)")
+        .unwrap();
+}
+
+/// `UnitCreatureType` answers the type the snapshot carries, which the app resolved as the
+/// reference does (form, else template, else race), for a creature and a player alike: nil for a
+/// token that names no unit or a snapshot with no type.
+#[test]
+fn unit_creature_type_answers_the_snapshots_resolved_type() {
+    let mut s = script();
+    let typed = |word: Option<&str>, is_player: bool| {
+        Some(crate::script::UnitState {
+            exists: true,
+            is_player,
+            creature_type_name: word.map(str::to_string),
+            ..Default::default()
+        })
+    };
+    s.set_unit("target", typed(Some("Beast"), false));
+    // A shapeshifted player carries the form's type, an unshifted one the race's.
+    s.set_unit("player", typed(Some("Beast"), true));
+    s.set_unit("party1", typed(Some("Humanoid"), true));
+    // A player with no descriptor behind the snapshot carries none, and answers nil.
+    s.set_unit("party2", typed(None, true));
+
+    for (token, word) in [
+        ("target", "Beast"),
+        ("player", "Beast"),
+        ("party1", "Humanoid"),
+    ] {
+        assert_eq!(
+            s.eval::<String>(&format!(r#"return UnitCreatureType("{token}")"#))
+                .unwrap(),
+            word,
+            "{token}"
+        );
+    }
+    // An unresolved token and a typeless snapshot are nil; a missing argument fails
+    // `lua_isstring` and raises.
+    for token in ["party2", "party4"] {
+        assert!(
+            s.eval::<bool>(&format!(r#"return UnitCreatureType("{token}") == nil"#))
+                .unwrap(),
+            "{token}"
+        );
+    }
+    let err = s
+        .run("UnitCreatureType()")
+        .expect_err("a missing arg must raise");
+    assert!(
+        format!("{err}").contains("Usage: UnitCreatureType"),
+        "got {err}"
+    );
+}
+
+/// `GetInventorySlotInfo` matches the whole name case-insensitively (`_strnicmp`) and returns three
+/// values, the third the number 1 for `RangedSlot` alone; a miss raises the reference's message,
+/// with no `Usage:` and no name.
+#[test]
+fn get_inventory_slot_info_folds_case_and_flags_only_the_ranged_slot() {
+    let s = script();
+
+    for name in ["AmmoSlot", "ammoSlot", "AMMOSLOT"] {
+        assert_eq!(
+            s.eval::<i64>(&format!("return GetInventorySlotInfo('{name}')"))
+                .unwrap(),
+            0,
+            "{name} must fold to AmmoSlot"
+        );
+    }
+    assert_eq!(
+        s.eval::<i64>("return GetInventorySlotInfo('MAINHANDSLOT')")
+            .unwrap(),
+        16
+    );
+
+    assert_eq!(s.arity("GetInventorySlotInfo('HeadSlot')").unwrap(), 3);
+    let (id, art) = s
+        .eval::<(i64, String)>("return GetInventorySlotInfo('HeadSlot')")
+        .unwrap();
+    assert_eq!(id, 1);
+    // The row's string verbatim: the binding pushes `[esi+4]` as is.
+    assert_eq!(art, "Test\\Slot\\HeadSlot");
+
+    assert!(s
+        .eval::<bool>("local _,_,r = GetInventorySlotInfo('RangedSlot') return r == 1")
+        .unwrap());
+    assert!(s
+        .eval::<bool>("local _,_,r = GetInventorySlotInfo('HeadSlot') return r == nil")
+        .unwrap());
+
+    // `Bag1`..`Bag12` are SlotNumbers 64..75, the bank bags among them.
+    assert_eq!(
+        s.eval::<i64>("return GetInventorySlotInfo('Bag1')")
+            .unwrap(),
+        64
+    );
+    assert_eq!(
+        s.eval::<i64>("return GetInventorySlotInfo('bag12')")
+            .unwrap(),
+        75,
+        "the new rows fold case like every other"
+    );
+    // `Bag1` (64) and `Bag1Slot` (21) are different rows.
+    assert_eq!(
+        s.eval::<i64>("return GetInventorySlotInfo('Bag1Slot')")
+            .unwrap(),
+        21
+    );
+
+    let err = s
+        .run("GetInventorySlotInfo('NoSuchSlot')")
+        .expect_err("an unknown slot name must raise");
+    let err = format!("{err}");
+    assert!(
+        err.contains("Invalid inventory slot in GetInventorySlotInfo"),
+        "got {err}"
+    );
+    assert!(
+        !err.contains("NoSuchSlot"),
+        "the reference does not interpolate the offending name: {err}"
+    );
+}
+
+/// Every Region-map name is callable on a Texture and a FontString, whose lookups fall back to it;
+/// a Font object's lookup has no fallback.
+#[test]
+fn every_region_map_method_is_callable_on_a_texture_and_a_fontstring() {
+    /// All of them, `GetObjectType`/`IsObjectType` among them.
+    const REGION_MAP: [&str; 29] = crate::script::REGION_MAP_METHODS;
+    let mut s = crate::script::UiScript::new().unwrap();
+    s.set_screen_size(800.0, 600.0);
+    s.run(
+        r#"
+        RMOwner = CreateFrame("Frame", "RMOwner")
+        RMOwner:SetPoint("BOTTOMLEFT", 0, 0)  RMOwner:SetWidth(100); RMOwner:SetHeight(50)
+        RMTex = RMOwner:CreateTexture("RMTex", "ARTWORK")
+        RMStr = RMOwner:CreateFontString("RMStr", "ARTWORK")
+        "#,
+    )
+    .unwrap();
+
+    let mut absent: Vec<String> = Vec::new();
+    for kind in ["RMTex", "RMStr"] {
+        for name in REGION_MAP {
+            if !s
+                .eval::<bool>(&format!("return type({kind}.{name}) == 'function'"))
+                .unwrap_or(false)
+            {
+                absent.push(format!("{kind}:{name}"));
+            }
+        }
+    }
+    assert!(
+        absent.is_empty(),
+        "the Region map is missing from our regions: {absent:?}"
+    );
+}
+
+/// The Region-map readers where a region differs from a frame: `GetParent` is the owner frame
+/// (`TheoryCraftUI.lua:720` calls it on a FontString), and `GetPoint` answers a sibling region.
+#[test]
+fn the_region_map_readers_answer_the_way_the_edges_do() {
+    let mut s = crate::script::UiScript::new().unwrap();
+    s.set_screen_size(800.0, 600.0);
+    s.run(
+        r#"
+        RRFrame = CreateFrame("Frame", "RRFrame")
+        RRFrame:SetPoint("BOTTOMLEFT", 100, 200)  RRFrame:SetWidth(200); RRFrame:SetHeight(100)
+        RRPlate = RRFrame:CreateTexture("RRPlate", "ARTWORK")
+        RRPlate:SetPoint("TOPLEFT", 10, -10)  RRPlate:SetWidth(50); RRPlate:SetHeight(20)
+        -- the sibling-region anchor the real XML uses everywhere
+        RRLabel = RRFrame:CreateFontString("RRLabel", "OVERLAY")
+        RRLabel:SetPoint("LEFT", RRPlate, "RIGHT", 4, 0)
+        "#,
+    )
+    .unwrap();
+    s.resolve();
+
+    assert!(
+        s.eval::<bool>("return RRPlate:GetParent() == RRFrame")
+            .unwrap(),
+        "a region's parent is the frame that created it"
+    );
+    assert!(
+        s.eval::<bool>("return RRLabel:GetParent():GetName() == 'RRFrame'")
+            .unwrap(),
+        "…and it is a real frame handle, not a bare id"
+    );
+
+    // GetCenter agrees with the edge readers by construction, so none of them is scaled alone.
+    let (cx, cy): (f64, f64) = s.eval("return RRPlate:GetCenter()").unwrap();
+    let (l, r, t, b): (f64, f64, f64, f64) = s
+        .eval("return RRPlate:GetLeft(), RRPlate:GetRight(), RRPlate:GetTop(), RRPlate:GetBottom()")
+        .unwrap();
+    assert_eq!((cx, cy), ((l + r) * 0.5, (t + b) * 0.5));
+    // GetRect (`0x49ce50`) is left, bottom, width, height, on a region and on its frame.
+    let rect: (f64, f64, f64, f64) = s.eval("return RRPlate:GetRect()").unwrap();
+    assert_eq!(rect, (l, b, r - l, t - b));
+    let frame: (f64, f64, f64, f64) = s.eval("return RRFrame:GetRect()").unwrap();
+    assert_eq!(frame, (100.0, 200.0, 200.0, 100.0));
+    assert_eq!(
+        s.eval::<i64>("return select('#', CreateFrame('Frame'):GetRect())")
+            .unwrap(),
+        0,
+        "an unresolved frame answers nothing"
+    );
+
+    assert_eq!(s.eval::<i64>("return RRPlate:GetNumPoints()").unwrap(), 1);
+    assert_eq!(
+        s.eval::<i64>("return RRLabel:GetNumPoints()").unwrap(),
+        1,
+        "the sibling-anchored label carries its one point"
+    );
+
+    // Frames and regions share an id space, so `relativeTo` must come back as the region handle,
+    // not a frame wrapper onto its id.
+    let (p, rp, x, y): (String, String, f64, f64) = s
+        .eval("local p, _, rp, x, y = RRLabel:GetPoint(1) return p, rp, x, y")
+        .unwrap();
+    assert_eq!((p.as_str(), rp.as_str(), x, y), ("LEFT", "RIGHT", 4.0, 0.0));
+    assert!(
+        s.eval::<bool>("local _, rel = RRLabel:GetPoint(1) return rel == RRPlate")
+            .unwrap(),
+        "relativeTo is the sibling REGION handle itself"
+    );
+    assert_eq!(
+        s.arity("RRPlate:GetPoint(7)").unwrap(),
+        5,
+        "an out-of-range index still answers five values, all nil"
+    );
+    assert!(
+        s.eval::<bool>("return RRPlate:GetPoint(7) == nil").unwrap(),
+        "…and the first of them is nil"
+    );
+}
+
+/// A region's `GetObjectType`/`IsObjectType`.
+#[test]
+fn the_type_identity_verbs_answer_what_the_binary_answers() {
+    let s = crate::script::UiScript::new().unwrap();
+    s.run(
+        r#"
+        TIOwner = CreateFrame("Frame", "TIOwner")
+        TITex = TIOwner:CreateTexture("TITex", "ARTWORK")
+        TIStr = TIOwner:CreateFontString("TIStr", "ARTWORK")
+        TIAnon = TIOwner:CreateTexture(nil, "ARTWORK")
+        "#,
+    )
+    .unwrap();
+
+    // One value each (`lua_pushstring`); extra arguments are ignored.
+    assert_eq!(
+        s.eval::<String>("return TITex:GetObjectType()").unwrap(),
+        "Texture"
+    );
+    assert_eq!(
+        s.eval::<String>("return TIStr:GetObjectType()").unwrap(),
+        "FontString"
+    );
+    assert_eq!(
+        s.arity("TITex:GetObjectType('ignored')").unwrap(),
+        1,
+        "one value, and a stray argument is ignored rather than an arity error"
+    );
+
+    // The chain is two deep: the leaf, then Region.
+    for (obj, leaf) in [("TITex", "Texture"), ("TIStr", "FontString")] {
+        assert_eq!(
+            s.eval::<i64>(&format!("return {obj}:IsObjectType('{leaf}')"))
+                .unwrap(),
+            1,
+            "{obj} is its own leaf type"
+        );
+        assert_eq!(
+            s.eval::<i64>(&format!("return {obj}:IsObjectType('Region')"))
+                .unwrap(),
+            1,
+            "{obj} is a Region"
+        );
+        // 1.12.1 has no LayoutFrame, ScriptObject or Object type at all.
+        for absent in ["LayoutFrame", "ScriptObject", "Object", "Frame", "Font"] {
+            assert!(
+                s.eval::<Option<i64>>(&format!("return {obj}:IsObjectType('{absent}')"))
+                    .unwrap()
+                    .is_none(),
+                "{obj}:IsObjectType('{absent}') must be nil — 1.12 has no such type in the chain"
+            );
+        }
+    }
+    assert!(s
+        .eval::<Option<i64>>("return TITex:IsObjectType('FontString')")
+        .unwrap()
+        .is_none());
+
+    // Case-insensitive and whole-string.
+    for spelling in ["texture", "TEXTURE", "TeXtUrE", "region", "REGION"] {
+        assert_eq!(
+            s.eval::<i64>(&format!("return TITex:IsObjectType('{spelling}')"))
+                .unwrap(),
+            1,
+            "'{spelling}' must match — the compare folds case"
+        );
+    }
+    for partial in ["Tex", "TextureX", "Regio", ""] {
+        assert!(
+            s.eval::<Option<i64>>(&format!("return TITex:IsObjectType('{partial}')"))
+                .unwrap()
+                .is_none(),
+            "'{partial}' must NOT match — whole-string, not a prefix"
+        );
+    }
+
+    assert_eq!(
+        s.eval::<String>("return type(TITex:IsObjectType('Texture'))")
+            .unwrap(),
+        "number",
+        "the reference pushes tag 3 (number); tag 1 (boolean) is never written"
+    );
+    for arg in ["'Texture'", "'nope'"] {
+        assert_eq!(
+            s.arity(&format!("TITex:IsObjectType({arg})")).unwrap(),
+            1,
+            "exactly one value on both the hit and the miss path"
+        );
+    }
+
+    // A number passes `lua_isstring` and never matches a type name.
+    assert!(
+        s.eval::<Option<i64>>("return TITex:IsObjectType(5)")
+            .unwrap()
+            .is_none(),
+        "a number argument is accepted and quietly answers nil, NOT a raise"
+    );
+
+    for bad in ["", "nil", "true", "{}", "print"] {
+        let err = s
+            .run(&format!("TITex:IsObjectType({bad})"))
+            .expect_err(&format!("IsObjectType({bad}) must raise"))
+            .to_string();
+        assert!(
+            err.contains(r#"Usage: TITex:IsObjectType("TYPE")"#),
+            "the raise carries the reference's Usage text and the region's name: {err}"
+        );
+    }
+    let anon = s
+        .run("TIAnon:IsObjectType(nil)")
+        .expect_err("anonymous region raises too")
+        .to_string();
+    assert!(
+        anon.contains(r#"Usage: <unnamed>:IsObjectType("TYPE")"#),
+        "an anonymous region reports <unnamed>, as GetName()'s absence does: {anon}"
+    );
+}
+
+/// Frames also carry 1.12's frame-side pair, `GetFrameType`/`IsFrameType`, beside the region's
+/// `GetObjectType`/`IsObjectType`.
+#[test]
+fn the_frame_side_type_identity_verbs_are_1_12s_own_names() {
+    let s = crate::script::UiScript::new().unwrap();
+    s.run(
+        r#"
+        FTFrame = CreateFrame("Frame", "FTFrame")
+        FTButton = CreateFrame("Button", "FTButton")
+        FTModel = CreateFrame("Model", nil, FTFrame)
+        FTTex = FTFrame:CreateTexture("FTTex", "ARTWORK")
+        "#,
+    )
+    .unwrap();
+
+    // Both read the same per-class type-name slot (`[edx+0x1c]`).
+    for (obj, leaf) in [
+        ("FTFrame", "Frame"),
+        ("FTButton", "Button"),
+        ("FTModel", "Model"),
+    ] {
+        assert_eq!(
+            s.eval::<String>(&format!("return {obj}:GetFrameType()"))
+                .unwrap(),
+            leaf
+        );
+        assert_eq!(
+            s.eval::<String>(&format!("return {obj}:GetObjectType()"))
+                .unwrap(),
+            leaf,
+            "the two names must never disagree — they read one slot"
+        );
+    }
+
+    // How Cartographer's `LookNFeel.lua:368` finds the world map's player arrow.
+    assert!(
+        s.eval::<bool>(r#"return FTModel:GetFrameType() == "Model" and not FTModel:GetName()"#)
+            .unwrap(),
+        "an anonymous Model must answer its type AND a nil name — LookNFeel.lua:368"
+    );
+
+    assert_eq!(
+        s.eval::<i64>("return FTButton:IsFrameType('Button')")
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        s.eval::<i64>("return FTButton:IsFrameType('frame')")
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        s.eval::<i64>("return FTButton:IsFrameType('REGION')")
+            .unwrap(),
+        1
+    );
+    for absent in ["LayoutFrame", "ScriptObject", "Object", "Slider", "Fram"] {
+        assert!(
+            s.eval::<Option<i64>>(&format!("return FTButton:IsFrameType('{absent}')"))
+                .unwrap()
+                .is_none(),
+            "{absent} is not in a Button's chain"
+        );
+    }
+
+    // A region has no frame-side pair: the two registrars are distinct.
+    assert!(s.eval::<bool>("return FTTex.GetFrameType == nil").unwrap());
+    assert!(s.eval::<bool>("return FTTex.IsFrameType == nil").unwrap());
+}
+
+/// A frame's type chain follows the reference's 23-class roster, a hardcoded list per class rather
+/// than a runtime parent walk.
+#[test]
+fn a_frames_type_chain_matches_the_roster() {
+    let s = crate::script::UiScript::new().unwrap();
+    // (CreateFrame kind, GetObjectType string, full chain)
+    let cases: &[(&str, &str, &[&str])] = &[
+        ("Frame", "Frame", &["Frame", "Region"]),
+        ("Button", "Button", &["Button", "Frame", "Region"]),
+        (
+            "CheckButton",
+            "CheckButton",
+            &["CheckButton", "Button", "Frame", "Region"],
+        ),
+        ("EditBox", "EditBox", &["EditBox", "Frame", "Region"]),
+        ("StatusBar", "StatusBar", &["StatusBar", "Frame", "Region"]),
+        ("Slider", "Slider", &["Slider", "Frame", "Region"]),
+        (
+            "ScrollFrame",
+            "ScrollFrame",
+            &["ScrollFrame", "Frame", "Region"],
+        ),
+        (
+            "MessageFrame",
+            "MessageFrame",
+            &["MessageFrame", "Frame", "Region"],
+        ),
+        // Not via MessageFrame, despite the name.
+        (
+            "ScrollingMessageFrame",
+            "ScrollingMessageFrame",
+            &["ScrollingMessageFrame", "Frame", "Region"],
+        ),
+        // Capital HTML, unlike the `SimpleHtml` variant; addons compare the string with `==`.
+        (
+            "SimpleHTML",
+            "SimpleHTML",
+            &["SimpleHTML", "Frame", "Region"],
+        ),
+        (
+            "ColorSelect",
+            "ColorSelect",
+            &["ColorSelect", "Frame", "Region"],
+        ),
+        (
+            "GameTooltip",
+            "GameTooltip",
+            &["GameTooltip", "Frame", "Region"],
+        ),
+        ("Minimap", "Minimap", &["Minimap", "Frame", "Region"]),
+        // A `Frame` subtype, not a `Model` (`0x5ebe70`), whatever the 1.12 template made it.
+        ("Cooldown", "Cooldown", &["Cooldown", "Frame", "Region"]),
+        // `PlayerModel` derives from `Model`, so a `SetUnit` portrait pane has `SetCamera` too;
+        // `DressUpModel`, like `TabardModel`, derives from `PlayerModel`: the roster's maximum
+        // depth, 5.
+        (
+            "PlayerModel",
+            "PlayerModel",
+            &["PlayerModel", "Model", "Frame", "Region"],
+        ),
+        (
+            "DressUpModel",
+            "DressUpModel",
+            &["DressUpModel", "PlayerModel", "Model", "Frame", "Region"],
+        ),
+    ];
+    for (kind, leaf, chain) in cases {
+        s.run(&format!(r#"TC = CreateFrame("{kind}")"#))
+            .unwrap_or_else(|e| panic!("CreateFrame(\"{kind}\"): {e}"));
+        assert_eq!(
+            &s.eval::<String>("return TC:GetObjectType()").unwrap(),
+            leaf,
+            "{kind}:GetObjectType()"
+        );
+        for want in *chain {
+            assert_eq!(
+                s.eval::<i64>(&format!("return TC:IsObjectType('{want}')"))
+                    .unwrap(),
+                1,
+                "{kind} must be a {want}"
+            );
+        }
+        for (other, other_leaf, _) in cases {
+            if chain.contains(other_leaf) {
+                continue;
+            }
+            assert!(
+                s.eval::<Option<i64>>(&format!("return TC:IsObjectType('{other_leaf}')"))
+                    .unwrap()
+                    .is_none(),
+                "{kind}'s chain must NOT contain {other_leaf} (via {other})"
+            );
+        }
+    }
+
+    s.run(r#"TCNamed = CreateFrame("Button", "TCNamed")"#)
+        .unwrap();
+    assert_eq!(
+        s.eval::<String>("return type(TCNamed:IsObjectType('button'))")
+            .unwrap(),
+        "number",
+        "case-folded hit is the number 1"
+    );
+    let err = s
+        .run("TCNamed:IsObjectType({})")
+        .expect_err("a table argument raises")
+        .to_string();
+    assert!(
+        err.contains(r#"Usage: TCNamed:IsObjectType("TYPE")"#),
+        "the frame's Usage text names the frame: {err}"
+    );
+}
+
+/// Every name on the full region table the VM holds is in a leaf list: `script::region` copies
+/// names out of it into the Texture and FontString leaves, and one in neither is unreachable.
+#[test]
+fn every_installed_region_method_lands_in_a_leaf() {
+    use crate::script::{
+        FONTSTRING_ONLY_METHODS, REGION_LEAF_SHARED, REGION_MAP_METHODS, TEXTURE_ONLY_METHODS,
+    };
+    let s = crate::script::UiScript::new().unwrap();
+    let full: mlua::Table = s
+        .lua()
+        .named_registry_value(crate::script::REG_REGION_METHODS_FOR_TEST)
+        .expect("the full region method table");
+
+    let mut known: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    known.extend(REGION_MAP_METHODS);
+    known.extend(REGION_LEAF_SHARED);
+    known.extend(TEXTURE_ONLY_METHODS);
+    known.extend(FONTSTRING_ONLY_METHODS);
+
+    let mut orphans: Vec<String> = Vec::new();
+    for pair in full.pairs::<String, mlua::Value>() {
+        let (name, _) = pair.expect("region method entry");
+        if !known.contains(name.as_str()) {
+            orphans.push(name);
+        }
+    }
+    orphans.sort();
+    assert!(
+        orphans.is_empty(),
+        "installed on the region table but in NO leaf list, so no region can call them: {orphans:?}"
+    );
+}
+
+/// 12340 has no nameplate verb: the plates are the CVars `nameplateShowEnemies` and
+/// `nameplateShowFriends` (`0x51ebbe`, `0x51ec4c`), which the stock V bodies set.
+#[test]
+fn there_is_no_nameplate_verb() {
+    let s = script();
+    for name in [
+        "ShowNameplates",
+        "HideNameplates",
+        "ShowFriendNameplates",
+        "HideFriendNameplates",
+    ] {
+        assert!(
+            s.eval::<bool>(&format!("return {name} == nil")).unwrap(),
+            "{name} is still a global"
+        );
+    }
+}
+
+/// The host seams benilla's own interface used are gone, now that it speaks 1.12 alone: the key
+/// capture, the error-log reads, the chat forwarders and the uncalled binding-set probe.
+#[test]
+fn the_layers_host_seams_are_gone() {
+    let s = script();
+    for name in [
+        "BenillaBindCapture",
+        "BenillaCharacterBindingsExist",
+        "BenillaGetNumScriptErrors",
+        "BenillaGetScriptErrorInfo",
+        "BenillaClearScriptErrors",
+        "SubmitChatInput",
+        "BenillaChatTabPressed",
+    ] {
+        assert!(
+            s.eval::<bool>(&format!("return {name} == nil")).unwrap(),
+            "{name} is still a global"
+        );
+    }
+}

@@ -1,0 +1,325 @@
+//! Characterization of follow (#1284): `FollowUnit` arms and fires inside its call, and every stop
+//! of an armed follow fires `AUTOFOLLOW_END` at its own step.
+
+use benilla_protocol::field::{
+    FIELD_UNIT_FACTIONTEMPLATE, FIELD_UNIT_HEALTH, FIELD_UNIT_LEVEL, FIELD_UNIT_MAXHEALTH,
+};
+use benilla_protocol::messages::ObjectType;
+use benilla_protocol::{EntityKind, ObjectFields, SessionEvent};
+
+use super::characterization_tests::{pin, Rig, OBJECT_TYPE_PLAYER};
+
+const NEAR: u64 = 0x21;
+const FAR: u64 = 0x22;
+
+/// A player in view at `position`.
+fn player(guid: u64, position: [f32; 3]) -> SessionEvent {
+    SessionEvent::ObjectCreate {
+        guid,
+        kind: EntityKind::Player,
+        display_id: None,
+        position,
+        orientation: 0.0,
+        scale: 1.0,
+        speeds: None,
+        mover: None,
+        transport_progress: None,
+        transport: None,
+        spline: None,
+        vehicle: None,
+        attack_target: None,
+        spawned: false,
+        fields: ObjectFields::from_pairs(&[
+            OBJECT_TYPE_PLAYER,
+            (FIELD_UNIT_HEALTH, 100),
+            (FIELD_UNIT_MAXHEALTH, 100),
+            (FIELD_UNIT_LEVEL, 80),
+            (FIELD_UNIT_FACTIONTEMPLATE, 1),
+        ])
+        .into_created(ObjectType::Player),
+    }
+}
+
+fn name_answer(guid: u64, name: &str) -> SessionEvent {
+    SessionEvent::PlayerName {
+        guid,
+        name: name.into(),
+        realm: String::new(),
+        race: 1,
+        class: 1,
+        gender: 0,
+        declensions: None,
+    }
+}
+
+/// `NEAR` 5 yards off and `FAR` 50, both named.
+fn followable() -> Option<Rig> {
+    let mut rig = Rig::login(&[OBJECT_TYPE_PLAYER, (FIELD_UNIT_FACTIONTEMPLATE, 1)])?;
+    rig.packets(
+        vec![
+            name_answer(NEAR, "Galas"),
+            name_answer(FAR, "Erdrin"),
+            player(NEAR, [-8945.0, -132.5, 83.5]),
+            player(FAR, [-8900.0, -132.5, 83.5]),
+        ],
+        2,
+    );
+    rig.take();
+    Some(rig)
+}
+
+/// Run `chunk` with the `World` lent, as a click's script call, and answer `LOG` after it: what a
+/// listener saw inside the call.
+fn call(rig: &mut Rig, chunk: &str) -> String {
+    super::live::with_live_world(rig.app.world_mut(), |s| {
+        s.run(
+            "LOG = {} \
+             if not WATCH then \
+               WATCH = CreateFrame('Frame') \
+               for _, e in ipairs({ 'AUTOFOLLOW_BEGIN', 'AUTOFOLLOW_END', 'UI_ERROR_MESSAGE' }) do \
+                 WATCH:RegisterEvent(e) end \
+               WATCH:SetScript('OnEvent', function(_, e, a1) LOG[#LOG + 1] = e .. ':' .. tostring(a1) end) \
+             end",
+        )?;
+        s.run(chunk)?;
+        s.eval::<String>("return table.concat(LOG, ',')")
+    })
+    .expect("a VM")
+    .expect("the chunk runs")
+}
+
+/// `FollowUnit` (`0x5224c0`) arms inside its call: `AUTOFOLLOW_BEGIN` with the name before the
+/// call returns (`0x72b62a`); following the same player again ends the armed follow first
+/// (`0x727439`), then begins it again.
+#[test]
+fn follow_unit_begins_inside_its_call_and_a_refollow_ends_first() {
+    let Some(mut rig) = followable() else {
+        return;
+    };
+    assert_eq!(
+        call(&mut rig, "FollowUnit('Galas')"),
+        "AUTOFOLLOW_BEGIN:Galas"
+    );
+    assert_eq!(
+        call(&mut rig, "FollowUnit('Galas')"),
+        "AUTOFOLLOW_END:nil,AUTOFOLLOW_BEGIN:Galas"
+    );
+}
+
+/// The leash past 30 yards (`0x715cd0`) runs after the arm's cancel: an armed follow's
+/// `AUTOFOLLOW_END`, then the line, and no `BEGIN`.
+#[test]
+fn a_followee_too_far_ends_the_armed_follow_then_shows_its_line() {
+    let Some(mut rig) = followable() else {
+        return;
+    };
+    call(&mut rig, "FollowUnit('Galas')");
+    let log = call(&mut rig, "FollowUnit('Erdrin')");
+    assert!(
+        log.starts_with("AUTOFOLLOW_END:nil,UI_ERROR_MESSAGE:"),
+        "{log}"
+    );
+    assert!(!log.contains("BEGIN"), "{log}");
+    assert_eq!(
+        call(&mut rig, "FollowUnit('Erdrin')")
+            .matches("END")
+            .count(),
+        0,
+        "nothing armed: the line alone"
+    );
+}
+
+/// A followee gone from view ends the follow at the tick (`0x731832`): one `AUTOFOLLOW_END`, and
+/// none again.
+#[test]
+fn a_followee_gone_ends_the_follow_at_the_tick() {
+    let Some(mut rig) = followable() else {
+        return;
+    };
+    call(&mut rig, "FollowUnit('Galas')");
+    rig.run(1);
+    rig.take();
+    let seen = rig.packets(vec![SessionEvent::ObjectDestroyed(NEAR)], 3);
+    assert_eq!(
+        pin(&seen, &["AUTOFOLLOW_END", "AUTOFOLLOW_BEGIN"], &[]),
+        ["AUTOFOLLOW_END"]
+    );
+}
+
+/// A port's teardown idles an armed follow with no event (`0x6e71bf` -> `0x734b50`, `0x734c06`): the leave runs, the followee despawns and the next body enters, and `AUTOFOLLOW_END` never fires; a follow still armed would end at the despawn's tick.
+#[test]
+fn a_port_idles_an_armed_follow_with_no_end() {
+    let Some(mut rig) = followable() else {
+        return;
+    };
+    call(&mut rig, "FollowUnit('Galas')");
+    rig.run(1);
+    rig.take();
+    let port = SessionEvent::Worldport {
+        map_id: 0,
+        position: [-8949.95, -132.493, 83.5312],
+        orientation: 0.0,
+        needs_ack: true,
+    };
+    let mut seen = rig.packets(vec![port], 3);
+    seen.extend(rig.packets(
+        vec![super::characterization_tests::self_create(&[
+            OBJECT_TYPE_PLAYER,
+        ])],
+        4,
+    ));
+    assert_eq!(
+        pin(
+            &seen,
+            &[
+                "AUTOFOLLOW_END",
+                "PLAYER_LEAVING_WORLD",
+                "PLAYER_ENTERING_WORLD"
+            ],
+            &[],
+        ),
+        ["PLAYER_LEAVING_WORLD", "PLAYER_ENTERING_WORLD"]
+    );
+}
+
+/// Whether each frame's movement idle saw a follow armed, read just ahead of our control.
+#[derive(bevy::prelude::Resource, Default)]
+struct ControlSeesFollow(Vec<bool>);
+
+fn capture_follow(
+    follow: bevy::prelude::Res<crate::player::FollowState>,
+    mut seen: bevy::prelude::ResMut<ControlSeesFollow>,
+) {
+    seen.0.push(follow.guid.is_some());
+}
+
+/// [`followable`] following `NEAR`, with `F6` bound to `MOVEBACKWARD` and `F9` to `TOGGLEAUTORUN`.
+fn following() -> Option<Rig> {
+    use bevy::prelude::IntoScheduleConfigs;
+    let mut rig = followable()?;
+    rig.app.init_resource::<ControlSeesFollow>().add_systems(
+        crate::game_loop::IdleWork(crate::game_loop::IdleHandler::Movement),
+        capture_follow.before(crate::player::PlayerControlSet),
+    );
+    call(
+        &mut rig,
+        r#"SetBinding("F6", "MOVEBACKWARD") SetBinding("F9", "TOGGLEAUTORUN")"#,
+    );
+    call(&mut rig, "FollowUnit('Galas')");
+    rig.run(2);
+    rig.take();
+    Some(rig)
+}
+
+fn control_saw_follow(rig: &Rig) -> bool {
+    *rig.app
+        .world()
+        .resource::<ControlSeesFollow>()
+        .0
+        .last()
+        .expect("the movement idle ran")
+}
+
+/// A move key ends a follow in the press's input pass, after the binding pass (12340 clears inside
+/// the call: `0x5fc200` -> `0x5fbbc0` at `0x5fc234` -> `0x5fae70` at `0x5fbd7f` -> `0x72e5d0` at
+/// `0x5faf70` -> `0x7272c0` at `0x72e606`; #1694 moves it there). `AUTOFOLLOW_END` fires in the
+/// press's frame, and that frame's movement idle (`0x6f1490`) already sees no follow, so its control
+/// reads the key alone.
+#[test]
+fn a_move_key_ends_the_follow_ahead_of_the_movement_idle() {
+    let Some(mut rig) = following() else {
+        return;
+    };
+    assert!(control_saw_follow(&rig), "the follow is armed");
+    super::frame_order_characterization_tests::key_code(&mut rig, bevy::prelude::KeyCode::F6, true);
+    let seen = rig.packets(Vec::new(), 1);
+    assert_eq!(
+        pin(&seen, &["AUTOFOLLOW_END", "AUTOFOLLOW_BEGIN"], &[]),
+        ["AUTOFOLLOW_END"]
+    );
+    assert!(
+        !control_saw_follow(&rig),
+        "the press's movement idle runs with the follow already ended"
+    );
+}
+
+/// Autorun's on edge ends a follow in the press's input pass (12340: `0x5fc190` sets the bit, and
+/// its sync at `0x5fc1ea` starts the move), ahead of the movement idle; its off edge stops the move
+/// and ends nothing.
+#[test]
+fn autoruns_on_edge_ends_the_follow_and_its_off_edge_does_not() {
+    let Some(mut rig) = following() else {
+        return;
+    };
+    rig.app
+        .world_mut()
+        .resource_mut::<crate::player::Player>()
+        .autorun = true;
+    super::frame_order_characterization_tests::key_code(&mut rig, bevy::prelude::KeyCode::F9, true);
+    let seen = rig.packets(Vec::new(), 1);
+    assert!(
+        pin(&seen, &["AUTOFOLLOW_END"], &[]).is_empty(),
+        "the off edge ends nothing"
+    );
+    assert!(control_saw_follow(&rig));
+    super::frame_order_characterization_tests::key_code(
+        &mut rig,
+        bevy::prelude::KeyCode::F9,
+        false,
+    );
+    rig.run(1);
+    rig.app
+        .world_mut()
+        .resource_mut::<crate::player::Player>()
+        .autorun = false;
+    super::frame_order_characterization_tests::key_code(&mut rig, bevy::prelude::KeyCode::F9, true);
+    let seen = rig.packets(Vec::new(), 1);
+    assert_eq!(pin(&seen, &["AUTOFOLLOW_END"], &[]), ["AUTOFOLLOW_END"]);
+    assert!(!control_saw_follow(&rig));
+}
+
+/// Whether each frame's control saw the walk's forward steering, read just ahead of it.
+#[derive(bevy::prelude::Resource, Default)]
+struct ControlSeesSteer(Vec<bool>);
+
+fn capture_steer(
+    player: bevy::prelude::Res<crate::player::Player>,
+    mut seen: bevy::prelude::ResMut<ControlSeesSteer>,
+) {
+    seen.0.push(player.auto_forward());
+}
+
+/// A follow begun between frames walks from the world frame's idle (`0x4f8730`, -1000.0, its walk
+/// `0x7317a0` at `0x6deb8c`), behind the movement idle (`0x6f1490`, 2.0) whose control reads the
+/// walk's steering: the first frame's control has none, the second frame's moves forward.
+#[test]
+fn a_follow_begun_between_frames_reaches_control_in_the_second_frame() {
+    use bevy::prelude::IntoScheduleConfigs;
+    const MID: u64 = 0x23;
+    let Some(mut rig) = Rig::login(&[OBJECT_TYPE_PLAYER, (FIELD_UNIT_FACTIONTEMPLATE, 1)]) else {
+        return;
+    };
+    rig.packets(
+        vec![
+            name_answer(MID, "Meran"),
+            player(MID, [-8935.0, -132.5, 83.5]),
+        ],
+        3,
+    );
+    rig.app.init_resource::<ControlSeesSteer>().add_systems(
+        crate::game_loop::IdleWork(crate::game_loop::IdleHandler::Movement),
+        capture_steer.before(crate::player::PlayerControlSet),
+    );
+    rig.run(1);
+    assert_eq!(
+        call(&mut rig, "FollowUnit('Meran')"),
+        "AUTOFOLLOW_BEGIN:Meran"
+    );
+    let start = rig.app.world().resource::<ControlSeesSteer>().0.len();
+    rig.run(3);
+    assert_eq!(
+        rig.app.world().resource::<ControlSeesSteer>().0[start..],
+        [false, true, true],
+        "control steers from the second frame"
+    );
+}

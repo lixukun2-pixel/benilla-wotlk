@@ -1,0 +1,17 @@
+# benilla's own interface, one layer on the stock one (docs/METHOD.md): every file is ours, from
+# `assets/ui`, and loads in this order after every `FrameXML.toc` row and before the third-party
+# addons. It is listed in no addon list, fires no `ADDON_LOADED` and cannot be switched off; a dev
+# build boots without it under `WOW_STOCK_UI=1`. A test names its files, so it does not grow.
+
+## Interface: 11200
+
+# The script log's scroll parts.
+ScrollTemplates.xml
+# `OpenBackpack` and `CloseBackpack` over every equipped bag, for the vendor and the mailbox.
+ContainerFrameAdapters.xml
+# The pet page's autocast widgets in the pet action button's proportions.
+SpellBookAdapters.xml
+# The `/errors` script error log and our slash commands.
+ScriptLogFrame.xml
+# Our fixes to the stock Lua.
+FrameXMLFixes.xml

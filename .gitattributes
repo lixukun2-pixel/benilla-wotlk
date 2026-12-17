@@ -1,0 +1,4 @@
+# Enforce LF line endings for shell scripts and CI workflows across Windows/Linux checkouts.
+*.sh text eol=lf
+.github/workflows/*.yml text eol=lf
+.github/workflows/*.yaml text eol=lf

@@ -1,0 +1,756 @@
+//! The player's area identity for the UI: the `ZONE_CHANGED` event family and the host globals
+//! behind `GetZoneText`, `GetSubZoneText`, `GetRealZoneText`, `GetMinimapZoneText` and
+//! `GetZonePVPInfo`, all fired from the one updater.
+//!
+//! - A zone id change fires `ZONE_CHANGED_NEW_AREA` alone; else a text change fires
+//!   `ZONE_CHANGED_INDOORS` or `ZONE_CHANGED` by the indoor bit. The first world-enter is a zone
+//!   id change from the zeroed cache.
+//! - The zone is the leaf's single-hop parent (AreaTable field 2, itself when 0).
+//! - The indoor bit is the faces-only down-ray: the surface below is a WMO face whose group lacks
+//!   MOGP `0x8` EXTERIOR.
+//! - Indoor naming: while indoors in the same group the whole updater is skipped. On a change, the
+//!   whole-WMO row overrides the zone slot and nulls the subzone when its name is non-empty and
+//!   differs from the subzone; an unnamed row resolves through its `AreaTableID`, a missing row
+//!   never overrides. Then the group's own row refills the subzone. Both are exact-key lookups.
+//! - `GetRealZoneText` reads the zone name before the indoor override.
+//! - `GetMinimapZoneText` is subzone-else-zone; 12340 has no event of its own for it, and the
+//!   stock minimap repaints on the zone events (`Minimap.xml`).
+//!
+//! On the first world entry the zone updater also sets the world map to the player's zone
+//! (`0x5204f9` into `0x547170`); that half is `crate::ui_world_map`'s first-entry sync.
+//!
+//! Host globals are written before the event fires, so a handler's `GetZoneText()` sees the new
+//! state.
+//!
+//! Deviation: the indoor dedup keys `(WMOID, MOGP uniqueID)`, not the client's raw per-WMO group
+//! index, because the raw index can alias across adjacent buildings.
+//!
+use bevy::prelude::*;
+
+use crate::console::ConsoleCommandApp;
+
+use benilla_formats::{AreaGroupCatalog, AreaTableCatalog};
+
+use crate::net::{ObjectStore, SelfPlayer};
+use crate::target::Factions;
+use benilla_assets::{AssetSet, LockRecover, WorldAssets};
+
+/// The shared `AreaTable.dbc` catalog, read by the world map and this module; absent if the DBC
+/// failed to read.
+#[derive(Resource)]
+pub(crate) struct AreaTableRes(pub(crate) AreaTableCatalog);
+
+fn load_area_table(mut commands: Commands, assets: Option<Res<WorldAssets>>) {
+    let Some(assets) = assets else { return };
+    let loaded = {
+        let mut chain = assets.chain.lock_recover();
+        benilla_formats::load_area_table_catalog(&mut chain)
+    };
+    match loaded {
+        Ok(cat) => {
+            info!("area: {} rows in the shared AreaTable catalog", cat.len());
+            commands.insert_resource(AreaTableRes(cat));
+        }
+        Err(e) => warn!("area: AreaTable catalog failed to load: {e:#}"),
+    }
+}
+
+/// The shared `AreaGroup.dbc` catalog, read by the cast gate and the trade skill's tool line.
+#[derive(Resource)]
+pub(crate) struct AreaGroupsRes(pub(crate) AreaGroupCatalog);
+
+fn load_area_groups(mut commands: Commands, assets: Option<Res<WorldAssets>>) {
+    let Some(assets) = assets else { return };
+    let loaded = {
+        let mut chain = assets.chain.lock_recover();
+        benilla_formats::load_area_groups(&mut chain)
+    };
+    match loaded {
+        Ok(cat) => {
+            debug!("area: {} AreaGroup rows", cat.len());
+            commands.insert_resource(AreaGroupsRes(cat));
+        }
+        Err(e) => warn!("area: AreaGroup catalog failed to load: {e:#}"),
+    }
+}
+
+/// `AttributesExG` bit 22: the cast's flyable test skips the continent leg.
+const ATTR_EX7_ANY_CONTINENT: u32 = 0x0040_0000;
+
+/// `SPELL_FAILED_REQUIRES_AREA`, the shared table's reason; its word names the area.
+const REASON_REQUIRES_AREA: u8 = 0x5d;
+/// `SPELL_FAILED_INCORRECT_AREA`, the shared table's reason.
+const REASON_INCORRECT_AREA: u8 = 0x96;
+
+/// The cast attempt's area leg (`0x739650`), one system parameter; each part is absent without
+/// game data or before the first area resolves, and the spell then passes for the server to judge.
+#[derive(bevy::ecs::system::SystemParam)]
+pub(crate) struct CastAreaGate<'w> {
+    groups: Option<Res<'w, AreaGroupsRes>>,
+    areas: Option<Res<'w, AreaTableRes>>,
+    current: Option<Res<'w, benilla_world::terrain_stream::CurrentArea>>,
+    /// Where the player stands and its book, for the place legs.
+    place: crate::spell::usable::UsablePlaceFeed<'w>,
+    actions: Option<Res<'w, crate::ui_action::PlayerActions>>,
+}
+
+impl CastAreaGate<'_> {
+    /// The place legs' refusal ([`crate::spell::validator::cast_place_refusal`]) at the player's
+    /// place. `AttributesExG & 0x400000` runs the flyable-zone test (`0x7261b0`) with its
+    /// continent leg off, which reads as Cold Weather Flying already known.
+    pub(crate) fn place_refusal(&self, spell: &benilla_formats::SpellDisplay) -> Option<u8> {
+        let knows = self.actions.as_deref().is_some_and(|a| {
+            a.spells
+                .contains(&crate::spell::usable::COLD_WEATHER_FLYING)
+        });
+        let skips_continent = spell.attributes_ex7 & ATTR_EX7_ANY_CONTINENT != 0;
+        crate::spell::validator::cast_place_refusal(
+            spell,
+            self.place.player(knows || skips_continent),
+        )
+    }
+
+    /// The refusal for a spell with a `RequiredAreasID`, and its area word.
+    pub(crate) fn refusal(
+        &self,
+        spell: &benilla_formats::SpellDisplay,
+    ) -> Option<(u8, Option<u32>)> {
+        area_refusal(
+            spell.required_areas_id,
+            self.current.as_deref()?.0?,
+            &self.groups.as_deref()?.0,
+            &self.areas.as_deref()?.0,
+        )
+    }
+}
+
+/// `0x739650`'s area leg: a positive group the area under the player is not in refuses
+/// `REQUIRES_AREA` naming the one area when the walk compared exactly one, else `INCORRECT_AREA`.
+/// An area with no `AreaTable.dbc` row compares nothing, as `0x7199e0` returns before the walk.
+fn area_refusal(
+    group: i32,
+    here: u32,
+    groups: &AreaGroupCatalog,
+    areas: &AreaTableCatalog,
+) -> Option<(u8, Option<u32>)> {
+    if group <= 0 {
+        return None;
+    }
+    let group = group as u32;
+    let walk = areas
+        .get(here)
+        .map(|row| groups.area_in_group(here, row.zone_id, group))
+        .unwrap_or_default();
+    if walk.found {
+        return None;
+    }
+    match groups.get(group) {
+        Some(row) if walk.checked == 1 => Some((REASON_REQUIRES_AREA, Some(row.areas[0]))),
+        _ => Some((REASON_INCORRECT_AREA, None)),
+    }
+}
+
+/// Where the player stands, for the macro conditions `indoors`, `outdoors` and `flyable`.
+#[derive(Resource, Default, PartialEq, Eq)]
+pub(crate) struct PlayerPlace {
+    /// Not outdoors by the object's WMO test (`0x71b7f0`, group flag `0x8`), `WMOAreaTable`'s flag
+    /// `0x4` forcing outdoors.
+    pub(crate) indoors: bool,
+    /// The leaf area's flag `0x400` without `0x20000000` (`0x51a1d0`).
+    pub(crate) flyable_area: bool,
+}
+
+/// The client's zone and area ids (`0xbd080c`, `0xbd0810`), 0 for none: written as the zone update
+/// resolves (`0x5204e4`, `0x5204ea`) and zeroed for each session (`0x52928a`).
+#[derive(Resource, Default, Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct ZoneIds {
+    pub(crate) zone: u32,
+    pub(crate) area: u32,
+}
+
+/// The client's zone-text cache: the compare targets, the minimap line's cache and the indoor dedup
+/// pair. It lives per VM, so every login starts zeroed and its first resolve is a NEW_AREA.
+#[derive(Default)]
+struct ZoneCache {
+    /// `None` until the first resolve.
+    zone_id: Option<u32>,
+    zone_text: String,
+    subzone_text: String,
+    /// The real zone text (`[0xbd0780]`), the channels' zone name.
+    real_zone_text: String,
+    minimap_text: String,
+    /// Whether the last resolve was indoors.
+    indoor: bool,
+    /// The previous hit group (keyed as the module doc's deviation says).
+    wmo_id: u32,
+    wmo_group: u32,
+}
+
+/// One resolve's compare inputs.
+struct ZoneSignal {
+    zone_id: u32,
+    zone_text: String,
+    subzone_text: String,
+    indoor: bool,
+}
+
+/// The event election.
+fn elect_event(cache: &ZoneCache, next: &ZoneSignal) -> Option<&'static str> {
+    if cache.zone_id != Some(next.zone_id) {
+        return Some("ZONE_CHANGED_NEW_AREA");
+    }
+    if cache.zone_text != next.zone_text || cache.subzone_text != next.subzone_text {
+        return Some(if next.indoor {
+            "ZONE_CHANGED_INDOORS"
+        } else {
+            "ZONE_CHANGED"
+        });
+    }
+    None
+}
+
+/// Build 12340 `0x51ba50` suppresses ordinary territory text on a PvE realm, but a zone with
+/// AreaTable flag `0x10` still exposes it.
+fn territory_visible(realm_pvp: bool, zone_flags: u32) -> bool {
+    realm_pvp || zone_flags & 0x10 != 0
+}
+
+/// The zone events' runner, in the idle pass (`0x47f15b`).
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct ZoneEventsSet;
+
+/// What one resolve leaves for the zone feedback's turn.
+struct ZoneStep {
+    /// No zone was cached: the feedback selects the player's map first (`0x5204cd`, `0x5204f9`),
+    /// by the zone it just wrote (`0x5204e4`).
+    select_map: Option<u32>,
+    /// The texts, the chat's zone update and the elected event; `None` where nothing moved.
+    feedback: Option<ZoneFeedback>,
+}
+
+/// The zone feedback's writes and raises, in its order.
+struct ZoneFeedback {
+    texts: benilla_ui::script::ZoneTexts,
+    chat_zone_update: bool,
+    event: Option<&'static str>,
+}
+
+/// The zone update (`0x6d7bb0`) and its feedback (`0x5204c0`), with the `World` lent to each raise:
+/// the map's first selection (`0x5204f9`), the texts, the chat's zone update (`0x520680`), the zone
+/// event (`0x5206a6`), then the usable update (`0x5206d9`). 12340 runs it from the client idle
+/// (`0x403352`); it stays in the render until the area resolves there (#1683).
+fn feed_zone_events(world: &mut World, mut seen: Local<crate::ui_script::VmMemo<()>>) {
+    // A new VM is a new session: the ids and the text cache start zeroed (`0x52928a`).
+    let Some(fresh_vm) = world
+        .get_non_send_resource::<benilla_ui::script::UiScript>()
+        .map(|script| seen.get_reset(script).1)
+    else {
+        return;
+    };
+    let Ok(Some(step)) = world.run_system_cached_with(resolve_zone, fresh_vm) else {
+        return;
+    };
+    if let Some(zone) = step.select_map {
+        crate::ui_script::safe_world::lend(world, |s| s.sync_world_map_to_player_zone(zone));
+    }
+    let Some(feedback) = step.feedback else {
+        return;
+    };
+    crate::ui_script::safe_world::lend(world, |s| s.set_zone_texts(feedback.texts));
+    if feedback.chat_zone_update {
+        crate::ui_chat::zone_update_step(world);
+        crate::ui_script::live::fire_handler_events(world);
+    }
+    if let Some(event) = feedback.event {
+        crate::ui_script::safe_world::raise(world, event, Vec::new());
+    }
+    // The feedback ends in the usable update, which reads the place written by the resolve.
+    crate::ui_action::usable_cache::step(crate::ui_action::usable_cache::Pass::Full)(world);
+    crate::ui_script::live::fire_handler_events(world);
+}
+
+/// Resolves the ids, the place, the texts and the PvP info, and elects the zone event; `None`
+/// where the zone update does not run.
+fn resolve_zone(
+    In(fresh_vm): In<bool>,
+    world: benilla_world::world_point::WorldPoint,
+    areas: Option<Res<AreaTableRes>>,
+    factions: Option<Res<Factions>>,
+    self_store: Query<&ObjectStore, With<SelfPlayer>>,
+    movers: Query<(), With<crate::net::ActiveMover>>,
+    roster: Option<Res<crate::char_select::Roster>>,
+    mut cache: Local<ZoneCache>,
+    mut place: ResMut<PlayerPlace>,
+    mut ids: ResMut<ZoneIds>,
+    cinematic: Option<Res<crate::cinematic::Cinematic>>,
+) -> Option<ZoneStep> {
+    if fresh_vm {
+        *cache = ZoneCache::default();
+        *ids = ZoneIds::default();
+    }
+    let areas = areas?;
+    // The zone update skips with neither the active mover (`0x6d7be2`) nor the active player (`0x6d7c01`) held (`0x6d7c0b`).
+    if movers.is_empty() && self_store.is_empty() {
+        return None;
+    }
+    let leaf = world.area()?;
+    // An unknown id keeps the last state, as the resolver does for areaId 0.
+    let leaf_row = areas.0.get(leaf)?;
+    let zone = if leaf_row.zone_id == 0 {
+        leaf
+    } else {
+        leaf_row.zone_id
+    };
+    let now = ZoneIds { zone, area: leaf };
+    // The cached zone's zero test, ahead of the ids' write (`0x5204cd`, `0x5204e4`).
+    let select_map = (ids.zone == 0).then_some(zone);
+    if *ids != now {
+        *ids = now;
+    }
+    let quiet = Some(ZoneStep {
+        select_map,
+        feedback: None,
+    });
+    let real_zone_text = areas.0.name(zone).unwrap_or_default().to_string();
+    let indoor = world.area_interior().is_some();
+    let fresh = PlayerPlace {
+        indoors: match world.area_interior_rows() {
+            Some((_, group, _)) => group.is_none_or(|row| row.flags & 0x4 == 0),
+            None => indoor,
+        },
+        flyable_area: leaf_row.flags & 0x400 != 0 && leaf_row.flags & 0x2000_0000 == 0,
+    };
+    if *place != fresh {
+        *place = fresh;
+    }
+
+    // The outdoor texts the indoor naming starts from.
+    let mut zone_text = real_zone_text.clone();
+    let mut subzone_text = if leaf == zone {
+        String::new()
+    } else {
+        leaf_row.name.clone()
+    };
+
+    let mut wmo_group = 0u32;
+    if let Some((k, group, default)) = world.area_interior_rows() {
+        // The client keys `[groupRec+0x7c]`, nonzero-gated; see the module doc's deviation.
+        wmo_group = k.group_area_id;
+        if cache.indoor
+            && k.group_area_id != 0
+            && (cache.wmo_id, cache.wmo_group) == (k.wmo_id, wmo_group)
+        {
+            return quiet;
+        }
+        cache.wmo_id = k.wmo_id;
+        // The whole-WMO -1 row. An unnamed one with `AreaTableID` 0 takes the leaf's name, which
+        // is the terrain areaId the client's area-0 arm reads.
+        let a_name = default.as_ref().map(|d| {
+            if !d.name.is_empty() {
+                d.name.clone()
+            } else if d.area_table_id != 0 {
+                areas
+                    .0
+                    .name(d.area_table_id)
+                    .unwrap_or_default()
+                    .to_string()
+            } else {
+                leaf_row.name.clone()
+            }
+        });
+        if let Some(a) = a_name.filter(|n| !n.is_empty()) {
+            if a != subzone_text {
+                zone_text = a;
+                subzone_text = String::new();
+            }
+        }
+        // The hit group's own row refills the subzone.
+        if let Some(b) = group
+            .as_ref()
+            .map(|r| r.name.as_str())
+            .filter(|n| !n.is_empty())
+        {
+            subzone_text = b.to_string();
+        }
+    }
+    let signal = ZoneSignal {
+        zone_id: zone,
+        zone_text,
+        subzone_text,
+        indoor,
+    };
+    let minimap_text = if signal.subzone_text.is_empty() {
+        signal.zone_text.clone()
+    } else {
+        signal.subzone_text.clone()
+    };
+
+    let event = elect_event(&cache, &signal);
+    let minimap_changed = cache.minimap_text != minimap_text;
+    if event.is_none() && !minimap_changed {
+        return quiet;
+    }
+
+    // GetZonePVPInfo (`0x51ba50`): the subzone's flags when there is one, else the zone's, name a
+    // sanctuary (`0x800`), arena (`0x80`) or combat (`0x1000000`) type. Otherwise a territory, on a
+    // PvP realm or in a zone flagged `0x10`: contested on flag `0x40000`, else the zone's
+    // FactionGroupMask against our template's friend then enemy masks (friendly without one),
+    // contested when neither; factionName is FactionGroup.dbc's name for the zone's mask bit.
+    let zone_row = areas.0.get(zone);
+    let subzone = leaf != zone;
+    let flags = if subzone {
+        leaf_row.flags
+    } else {
+        zone_row.map_or(0, |r| r.flags)
+    };
+    let special = if flags & 0x800 != 0 {
+        Some("sanctuary")
+    } else if flags & 0x80 != 0 {
+        Some("arena")
+    } else if flags & 0x100_0000 != 0 {
+        Some("combat")
+    } else {
+        None
+    };
+    let realm_pvp = roster.as_ref().is_some_and(|r| r.realm_is_pvp());
+    let territory = || {
+        let row = zone_row?;
+        let store = self_store.single().ok()?;
+        if !territory_visible(realm_pvp, row.flags) {
+            return None;
+        }
+        let catalog = factions.as_ref().map(|f| f.catalog());
+        let tpl = catalog.and_then(|c| c.template(store.0.unit_faction_template()?));
+        let mask = row.faction_group_mask;
+        let ty = match tpl {
+            _ if flags & 0x4_0000 != 0 => "contested",
+            None => "friendly",
+            Some(t) if mask & t.friend_group_mask != 0 => "friendly",
+            Some(t) if mask & t.enemy_group_mask != 0 => "hostile",
+            Some(_) => "contested",
+        };
+        Some((
+            ty,
+            catalog
+                .and_then(|c| c.faction_group_name(mask))
+                .unwrap_or(""),
+        ))
+    };
+    let (pvp, pvp_subzone) = match special {
+        Some(ty) => (Some((ty, "")), subzone),
+        None => (territory(), false),
+    };
+    let pvp_type = pvp.map_or("", |(ty, _)| ty);
+
+    // A new, non-empty real zone text is stored, then runs the chat's zone update ahead of the
+    // zone event (`0x5205e7`-`0x520680`, `0x5206a6`).
+    let zone_update = !real_zone_text.is_empty()
+        && real_zone_text.to_lowercase() != cache.real_zone_text.to_lowercase();
+    if zone_update {
+        cache.real_zone_text = real_zone_text.clone();
+    }
+    let texts = benilla_ui::script::ZoneTexts {
+        zone: signal.zone_text.clone(),
+        real_zone: real_zone_text,
+        subzone: signal.subzone_text.clone(),
+        minimap: minimap_text.clone(),
+        pvp_type: pvp.map(|(ty, _)| ty.to_string()),
+        pvp_faction: pvp
+            .map(|(_, faction)| faction)
+            .filter(|f| !f.is_empty())
+            .map(str::to_string),
+        pvp_subzone,
+        pvp_poi: leaf_row.flags & 0x8000 != 0,
+    };
+
+    let flags = self_store.single().ok().map(|s| s.0.unit_flags());
+    let (running, waiting) = cinematic
+        .as_deref()
+        .map_or((false, false), |c| (c.is_playing(), c.is_waiting()));
+    let chat_zone_update =
+        zone_update && crate::ui_chat::zone_text_runs_zone_update(flags, running, waiting);
+    if let Some(event) = event {
+        debug!(
+            "area: {event} → zone {:?} / sub {:?} ({pvp_type})",
+            signal.zone_text, signal.subzone_text
+        );
+    }
+    if minimap_changed {
+        debug!("area: minimap zone text → {minimap_text:?}");
+    }
+    cache.zone_id = Some(signal.zone_id);
+    cache.zone_text = signal.zone_text;
+    cache.subzone_text = signal.subzone_text;
+    cache.minimap_text = minimap_text;
+    cache.indoor = signal.indoor;
+    cache.wmo_group = wmo_group;
+    Some(ZoneStep {
+        select_map,
+        feedback: Some(ZoneFeedback {
+            texts,
+            chat_zone_update,
+            event,
+        }),
+    })
+}
+
+/// The shared area catalog and the zone-event feed.
+pub(crate) struct AreaPlugin;
+
+impl Plugin for AreaPlugin {
+    fn build(&self, app: &mut App) {
+        app.init_resource::<PlayerPlace>()
+            .init_resource::<ZoneIds>()
+            .add_systems(
+                Startup,
+                (load_area_table, load_area_groups).after(AssetSet::Open),
+            )
+            .add_systems(
+                PostUpdate,
+                // After the leaf authority: leaf, indoor bit and names must come from one frame, as
+                // in the client's single-pass resolve, or a stale leaf fires a spurious splash.
+                feed_zone_events
+                    .in_set(crate::ui_script::UiPaint)
+                    .in_set(ZoneEventsSet),
+            )
+            .add_systems(
+                Update,
+                // The characters' ambient at our player's area, in the world's update after its
+                // stream (`0x782560` at `0x783434`).
+                follow_character_ambient.in_set(crate::game_loop::WorldStep::World),
+            )
+            .console_command(
+                "characterAmbient",
+                "Multiply the ambient on characters, 0.0 - 1.0 (0 hands it back to the area).",
+                character_ambient_command,
+            );
+    }
+}
+
+/// The world frame's character-ambient step (`0x7831a0`): with a player in the world, the
+/// `AmbientMultiplier` of its area's lighting row eases the factor in. No area row, no change.
+fn follow_character_ambient(
+    time: Res<Time>,
+    current: Option<Res<benilla_world::terrain_stream::CurrentArea>>,
+    areas: Option<Res<AreaTableRes>>,
+    ambient: Option<ResMut<benilla_world::lighting::CharacterAmbient>>,
+) {
+    let (Some(current), Some(areas), Some(mut ambient)) = (current, areas, ambient) else {
+        return;
+    };
+    let Some(row) = current.0.and_then(|id| areas.0.character_ambient_row(id)) else {
+        return;
+    };
+    // Written only on a change: the light packer and the interior refold watch it.
+    let mut next = *ambient;
+    next.follow_area(row.ambient_multiplier, time.delta_secs());
+    if next != *ambient {
+        *ambient = next;
+    }
+}
+
+/// `characterAmbient <v>` (`0x77f750`). Deviation: an argument that does not parse prints the range
+/// line, where the reference's `sscanf` leaves the value undefined.
+fn character_ambient_command(world: &mut World, args: &str) -> Vec<String> {
+    let range = "Ambient multiply range 0.0 - 1.0.".to_string();
+    let Ok(v) = args.trim().parse::<f32>() else {
+        return vec![range];
+    };
+    let Some(mut ambient) = world.get_resource_mut::<benilla_world::lighting::CharacterAmbient>()
+    else {
+        return Vec::new();
+    };
+    match ambient.pin(v) {
+        Ok(()) => Vec::new(),
+        Err(line) => vec![line.to_string()],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// The player's area drives the factor through its lighting row, and the console pins it.
+    #[test]
+    fn the_character_ambient_follows_the_area_and_the_console() {
+        use super::*;
+        use benilla_formats::AreaTableRow;
+        use benilla_world::lighting::CharacterAmbient;
+        use benilla_world::terrain_stream::CurrentArea;
+        let row = |zone_id, m| AreaTableRow {
+            map_id: 530,
+            zone_id,
+            explore_flag: 0,
+            flags: 0,
+            faction_group_mask: 0,
+            exploration_level: 0,
+            name: String::new(),
+            ambient_multiplier: m,
+        };
+        let mut app = App::new();
+        app.init_resource::<Time>()
+            .init_resource::<CharacterAmbient>()
+            .insert_resource(CurrentArea(Some(3538)))
+            .insert_resource(super::AreaTableRes(AreaTableCatalog::from_rows(vec![
+                (3483, row(0, 0.6)),
+                (3538, row(3483, 0.0)),
+            ])))
+            .add_systems(Update, super::follow_character_ambient)
+            .add_plugins(crate::console::ConsolePlugin)
+            .console_command("characterAmbient", "", super::character_ambient_command);
+        let factor = |app: &App| app.world().resource::<CharacterAmbient>().factor;
+        // A long frame lands at once on Hellfire's 1 + 2 × 0.6, read through Honor Hold's parent.
+        app.world_mut()
+            .resource_mut::<Time>()
+            .advance_by(std::time::Duration::from_secs(2));
+        app.update();
+        assert!((factor(&app) - 2.2).abs() < 1e-6, "{}", factor(&app));
+        let out = crate::console::execute(app.world_mut(), "characterAmbient 2");
+        assert_eq!(out, vec!["Ambient multiply range 0.0 - 1.0.".to_string()]);
+        assert!(crate::console::execute(app.world_mut(), "characterAmbient 0.25").is_empty());
+        app.update();
+        assert_eq!(factor(&app), 1.5, "pinned over the area");
+    }
+
+    #[test]
+    fn the_area_leg_names_a_lone_area_and_passes_a_listed_one_or_its_parent() {
+        use benilla_formats::{AreaGroup, AreaTableRow};
+        let area = |zone_id| AreaTableRow {
+            map_id: 0,
+            zone_id,
+            explore_flag: 0,
+            flags: 0,
+            faction_group_mask: 0,
+            exploration_level: 0,
+            name: String::new(),
+            ambient_multiplier: 0.0,
+        };
+        let areas = AreaTableCatalog::from_rows(vec![(50, area(0)), (51, area(50)), (60, area(0))]);
+        let group = |id, listed: &[u32]| {
+            let mut a = [0; 6];
+            a[..listed.len()].copy_from_slice(listed);
+            AreaGroup {
+                id,
+                areas: a,
+                next: 0,
+            }
+        };
+        let groups = AreaGroupCatalog::from_rows([group(1, &[50]), group(2, &[50, 70])]);
+        let refusal = |g, here| super::area_refusal(g, here, &groups, &areas);
+
+        assert_eq!(refusal(0, 60), None, "no requirement");
+        assert_eq!(refusal(1, 50), None, "the area itself");
+        assert_eq!(refusal(1, 51), None, "its parent");
+        assert_eq!(refusal(1, 60), Some((0x5d, Some(50))), "one area compared");
+        assert_eq!(refusal(2, 60), Some((0x96, None)), "two compared");
+        assert_eq!(refusal(9, 60), Some((0x96, None)), "no group row");
+        assert_eq!(refusal(1, 999), Some((0x96, None)), "no area row");
+    }
+
+    use super::*;
+
+    #[test]
+    fn pve_gate_uses_the_shipped_ordinary_and_capital_zone_flags() {
+        let data = benilla_formats::wow_data_or_skip!();
+        let mut chain = benilla_formats::open_chain(&data).expect("open chain");
+        let areas = benilla_formats::load_area_table_catalog(&mut chain).expect("AreaTable");
+        let elwynn = areas.get(12).expect("Elwynn Forest");
+        let stormwind = areas.get(1519).expect("Stormwind City");
+        assert!(!territory_visible(false, elwynn.flags));
+        assert!(territory_visible(true, elwynn.flags));
+        assert!(territory_visible(false, stormwind.flags));
+        assert!(territory_visible(true, stormwind.flags));
+    }
+
+    fn sig(zone_id: u32, zone: &str, sub: &str, indoor: bool) -> ZoneSignal {
+        ZoneSignal {
+            zone_id,
+            zone_text: zone.into(),
+            subzone_text: sub.into(),
+            indoor,
+        }
+    }
+
+    fn cache(zone_id: Option<u32>, zone: &str, sub: &str) -> ZoneCache {
+        ZoneCache {
+            zone_id,
+            zone_text: zone.into(),
+            subzone_text: sub.into(),
+            ..ZoneCache::default()
+        }
+    }
+
+    /// The election.
+    #[test]
+    fn election_matches_the_byte_law() {
+        let c = ZoneCache::default();
+        assert_eq!(
+            elect_event(&c, &sig(12, "Elwynn Forest", "Northshire Valley", false)),
+            Some("ZONE_CHANGED_NEW_AREA")
+        );
+
+        // Zone hop: NEW_AREA alone, though the texts changed too.
+        let c = cache(Some(12), "Elwynn Forest", "");
+        assert_eq!(
+            elect_event(&c, &sig(40, "Westfall", "The Jansen Stead", false)),
+            Some("ZONE_CHANGED_NEW_AREA")
+        );
+
+        let c = cache(Some(12), "Elwynn Forest", "");
+        assert_eq!(
+            elect_event(&c, &sig(12, "Elwynn Forest", "Goldshire", false)),
+            Some("ZONE_CHANGED")
+        );
+
+        // Inn entry: the indoor override changed the zone text.
+        let c = cache(Some(12), "Elwynn Forest", "Goldshire");
+        assert_eq!(
+            elect_event(&c, &sig(12, "Lion's Pride Inn", "", true)),
+            Some("ZONE_CHANGED_INDOORS")
+        );
+
+        let c = cache(Some(12), "Lion's Pride Inn", "");
+        assert_eq!(
+            elect_event(&c, &sig(12, "Elwynn Forest", "Goldshire", false)),
+            Some("ZONE_CHANGED")
+        );
+
+        let c = cache(Some(12), "Elwynn Forest", "Goldshire");
+        assert_eq!(
+            elect_event(&c, &sig(12, "Elwynn Forest", "Goldshire", false)),
+            None
+        );
+    }
+
+    /// The override skip (abbey) and fire (inn) branches on the install's data.
+    #[test]
+    fn indoor_naming_matches_the_byte_law_on_real_data() {
+        let data = benilla_formats::wow_data_or_skip!();
+        let mut chain = benilla_formats::open_chain(&data).expect("chain");
+        let cat = benilla_formats::load_wmo_area_catalog(&mut chain).expect("WMOAreaTable");
+
+        // Abbey (WMO 59, name-set 1): the default name equals the yard subzone, so no override.
+        let default = cat.default_row(59, 1).expect("abbey default row");
+        assert_eq!(default.name, "Northshire Abbey");
+        let group = cat.group_row(59, 1, 1934).expect("abbey main hall row");
+        assert_eq!(group.name, "Main Hall");
+        assert_eq!(
+            group.area_table_id, 24,
+            "the leaf stays Northshire Abbey (24)"
+        );
+        // Rooms have distinct rows, so a room hop re-fires the dedup.
+        let library = cat.group_row(59, 1, 1943).expect("library row");
+        assert_ne!(group.id, library.id, "distinct rows exist per room");
+
+        let unnamed = cat.group_row(59, 1, 1935).expect("unnamed room row");
+        assert!(unnamed.name.is_empty());
+
+        // Goldshire inn (WMO 53, name-set 2): only a whole-WMO row, named unlike the street, so
+        // the override fires and the subzone stays nulled.
+        let inn = cat.default_row(53, 2).expect("the inn's whole-WMO row");
+        assert_eq!(inn.name, "Lion's Pride Inn");
+        assert_eq!(inn.area_table_id, 0);
+        assert!(
+            cat.group_row(53, 2, 0).is_none_or(|g| g.name.is_empty()),
+            "no named group rows — query B leaves the nulled subzone alone"
+        );
+    }
+}

@@ -1,0 +1,154 @@
+//! The message catalog's sound half: the sound branch of the reference's error display.
+//!
+//! Each displayed message is a row of the registry ([`benilla_ui::messages`]), and one comparison
+//! on its type tag `+0x0c` picks the sound (`cmp [row+0xc],0x44`):
+//!
+//! - `== 0x44`: play `+0x08` as a `SoundEntries` name through the by-name kit play, unless it is
+//!   `"NONE"`.
+//! - `!= 0x44`: speak the tag as an error-speech line in the player's race and gender voice
+//!   ([`super::vocal`]).
+//!
+//! The two arms gate differently: a cue is silenced by `MasterSoundEffects` at the mixer, while
+//! speech tests `MasterSoundEffects` and `EnableErrorSpeech` in its own body.
+
+use bevy::prelude::*;
+
+use benilla_ui::messages::MessageRecord;
+
+use crate::net::{ObjectStore, SelfPlayer};
+use benilla_assets::WorldAssets;
+
+use super::kit::{self, KitRef, SoundCategory, SoundKits};
+use super::vocal::{self, VocalSpeech, NO_SPEECH_TAG};
+use super::{AudioListener, SoundConfig, SoundOutput};
+
+/// A displayed line's sound inside its display call (`0x5216f0`), ahead of the line's event: the
+/// row's error speech (`0x52172d` -> `0x986d00`) or its kit by name (`0x521765` -> `0x4c74a0`).
+pub(crate) fn play_line(world: &mut World, key: &'static str) {
+    let Some(record) = benilla_ui::messages::by_key(key) else {
+        return;
+    };
+    note_start(record.key);
+    if let Err(e) = world.run_system_cached_with(play_record, record) {
+        warn!("sound(message): {key} was not played: {e}");
+    }
+}
+
+/// [`play_line`]'s body over the engine's state: a cue by name, or speech by line.
+#[allow(clippy::too_many_arguments)] // the kit player's state and the speaker's
+fn play_record(
+    In(record): In<&'static MessageRecord>,
+    speech: Option<ResMut<VocalSpeech>>,
+    self_q: Query<&ObjectStore, With<SelfPlayer>>,
+    kits: Option<ResMut<SoundKits>>,
+    assets: Option<Res<WorldAssets>>,
+    out: Option<NonSendMut<SoundOutput>>,
+    config: Option<Res<SoundConfig>>,
+    listener: Option<Res<AudioListener>>,
+) {
+    let (Some(mut kits), Some(assets), Some(mut out), Some(config), Some(listener)) =
+        (kits, assets, out, config, listener)
+    else {
+        return;
+    };
+    if record.type_tag == NO_SPEECH_TAG {
+        let Some(name) = record.sound else {
+            return; // a silent row; the generator folds `"NONE"` into `None`
+        };
+        if let Err(e) = kit::play_kit(
+            &mut kits,
+            &assets,
+            &mut out,
+            &config,
+            listener.pos,
+            KitRef::Name(name),
+            None, // 2D: the reference plays UI kits non-positional
+            SoundCategory::Sfx,
+        ) {
+            warn!("sound(message): cue {name:?} for {}: {e:#}", record.key);
+        }
+        return;
+    }
+    // The reference reads the player's sex per play; none yet means no voice.
+    let me = self_q.iter().next();
+    let (Some(sex), Some(mut speech)) = (me.and_then(|s| s.0.unit_gender()), speech) else {
+        return;
+    };
+    // A Death Knight's error speech takes its voice chain (the vocal error play, `0x986d00`).
+    let filter = kit::voice_filter(&out, me);
+    vocal::speak_line(
+        record.type_tag,
+        &mut speech,
+        u32::from(sex),
+        &mut kits,
+        &assets,
+        &mut out,
+        &config,
+        listener.pos,
+        filter,
+    );
+}
+
+/// A displayed line's sound starts: on the tests' record of plays, and on the trace
+/// (`WOW_MOVE_TRACE_TAGS=msg`) with its microsecond, to order it against the line's event.
+fn note_start(key: &str) {
+    #[cfg(test)]
+    super::ui::played::note(format!("Message({key})"));
+    if benilla_assets::trace::enabled_for("msg") {
+        let us = benilla_assets::trace::micros();
+        benilla_assets::trace::line("msg", &format!("sound {key} us={us}"));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use benilla_ui::messages::{by_key, MsgKind};
+
+    use super::NO_SPEECH_TAG;
+
+    /// No row both names a cue and carries a speech line, so the play branches on one test.
+    #[test]
+    fn a_row_is_either_a_cue_or_a_voice_line_never_both() {
+        let mut cues = 0;
+        let mut voices = 0;
+        for r in benilla_ui::messages::CATALOG {
+            if r.type_tag == NO_SPEECH_TAG {
+                cues += usize::from(r.sound.is_some());
+            } else {
+                voices += 1;
+                assert!(
+                    r.sound.is_none(),
+                    "{} is both a cue and a voice line",
+                    r.key
+                );
+            }
+        }
+        assert_eq!((cues, voices), (40, 64));
+    }
+
+    /// The most-heard refusals keep the tags the shipped `VocalUISounds.dbc` voices.
+    #[test]
+    fn the_everyday_refusals_carry_their_voice_lines() {
+        for (key, tag, kind) in [
+            ("ERR_OUT_OF_MANA", 0x0f, MsgKind::Error),
+            ("ERR_OUT_OF_RAGE", 0x3f, MsgKind::Error),
+            ("ERR_OUT_OF_ENERGY", 0x40, MsgKind::Error),
+            ("ERR_SPELL_OUT_OF_RANGE", 0x2e, MsgKind::Error),
+            ("ERR_SPELL_COOLDOWN", 0x0c, MsgKind::Error),
+            ("ERR_ABILITY_COOLDOWN", 0x32, MsgKind::Error),
+            ("ERR_INV_FULL", 0x00, MsgKind::Error),
+            ("ERR_BAG_FULL", 0x1d, MsgKind::Error),
+            ("ERR_NOT_ENOUGH_MONEY", 0x28, MsgKind::Error),
+            ("ERR_ITEM_LOCKED", 0x3d, MsgKind::Error),
+            ("ERR_GENERIC_NO_TARGET", 0x2d, MsgKind::Error),
+            // An info line still speaks, so the play never reads `kind`.
+            ("ERR_TAXINOTENOUGHMONEY", 0x36, MsgKind::Info),
+            // A chat row speaks too.
+            ("ERR_ALREADY_IN_GROUP_S", 0x14, MsgKind::Chat),
+        ] {
+            let r = by_key(key).unwrap_or_else(|| panic!("{key} is not a catalog row"));
+            assert_eq!(r.type_tag, tag, "{key}");
+            assert_eq!(r.kind, kind, "{key}");
+        }
+    }
+}

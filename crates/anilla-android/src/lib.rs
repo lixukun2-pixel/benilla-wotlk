@@ -1,0 +1,198 @@
+//! Android `GameActivity` entry point for `benilla-wotlk` (WoW 3.3.5a, build 12340).
+//!
+//! Responsibilities in M1:
+//! - Expose `#[bevy_main]` so `GameActivity` boots Bevy into `libanilla_android.so`.
+//! - Resolve the writable external app directory (`/Android/data/<pkg>/files`) via
+//!   `bevy::winit::ANDROID_APP`, set `BENILLA_HOME` and `WOW_INSTALL`, and create the expected
+//!   folders (`WoW/`, `benilla-config/`) on first launch.
+//! - Load optional `benilla-config/android-env.txt` (`KEY=VALUE` lines) so server host, login
+//!   credentials, and `$WOW_*` tuning knobs can be edited on-device before a touch launcher exists.
+//! - Apply safe mobile graphics defaults (MSAA off, exterior shadows off, reduced clutter/farclip,
+//!   0.75 render scale) unless overridden in `android-env.txt`.
+
+use benilla_app::BuildId;
+use bevy::prelude::*;
+
+/// Android entry point invoked by `GameActivity` via `android-activity`.
+///
+/// On desktop targets this compiles cleanly as a regular library function so `cargo check` /
+/// `cargo test --workspace` stays green everywhere.
+#[bevy_main]
+pub fn main() {
+    #[cfg(target_os = "android")]
+    prepare_android_environment();
+
+    let exit = benilla_app::run_with(
+        BuildId {
+            version: env!("CARGO_PKG_VERSION"),
+            describe: env!("BENILLA_GIT_DESCRIBE"),
+            sha: env!("BENILLA_GIT_SHA"),
+            short: env!("BENILLA_GIT_SHORT"),
+            date: env!("BENILLA_GIT_DATE"),
+            profile: env!("BENILLA_PROFILE"),
+            project_dir: env!("BENILLA_PROJECT_DIR"),
+            standalone: false,
+            ..Default::default()
+        },
+        |app| {
+            app.add_plugins(AndroidM1Plugin);
+        },
+    );
+
+    if !matches!(exit, benilla_app::AppExit::Success) {
+        eprintln!("anilla-android: exited with {exit:?}");
+    }
+}
+
+/// Minimal M1 Bevy plugin: observes Android lifecycle transitions and logs diagnostics.
+struct AndroidM1Plugin;
+
+impl Plugin for AndroidM1Plugin {
+    fn build(&self, app: &mut App) {
+        app.add_systems(Update, log_android_lifecycle);
+    }
+}
+
+fn log_android_lifecycle(mut events: MessageReader<bevy::window::AppLifecycle>) {
+    for ev in events.read() {
+        info!("anilla-android: lifecycle -> {ev:?}");
+    }
+}
+
+#[cfg(target_os = "android")]
+fn prepare_android_environment() {
+    use std::fs;
+    use std::path::{Path, PathBuf};
+
+    // Disable ANSI color codes so Android logcat output stays readable.
+    set_env_default("NO_COLOR", "1");
+
+    let root = bevy::winit::ANDROID_APP.get().and_then(|app| {
+        app.external_data_path()
+            .or_else(|| app.internal_data_path())
+    });
+
+    let Some(root) = root else {
+        eprintln!("anilla-android: AndroidApp returned no data path");
+        apply_mobile_defaults();
+        return;
+    };
+
+    let config_dir = root.join("benilla-config");
+    let wow_dir = root.join("WoW");
+    let _ = fs::create_dir_all(&config_dir);
+    let _ = fs::create_dir_all(&wow_dir);
+
+    std::env::set_var("BENILLA_HOME", &config_dir);
+
+    // Load user overrides from `<files>/benilla-config/android-env.txt` before applying defaults.
+    let env_file = config_dir.join("android-env.txt");
+    ensure_sample_env_file(&env_file);
+    load_env_file(&env_file);
+
+    // Resolve the 3.3.5a client install folder unless `android-env.txt` already set one.
+    if std::env::var_os("WOW_INSTALL").is_none() && std::env::var_os("WOW_DATA").is_none() {
+        if let Some(install_root) = detect_install_root(&root, &wow_dir) {
+            std::env::set_var("WOW_INSTALL", &install_root);
+        } else {
+            write_setup_hint(&root, &wow_dir);
+            // Explicitly signal no install so `benilla-formats` does not probe read-only APK paths.
+            std::env::set_var("WOW_INSTALL", "");
+        }
+    }
+
+    apply_mobile_defaults();
+
+    fn detect_install_root(root: &Path, wow_dir: &Path) -> Option<PathBuf> {
+        if wow_dir.join("Data").is_dir() {
+            return Some(wow_dir.to_path_buf());
+        }
+        if root.join("Data").is_dir() {
+            return Some(root.to_path_buf());
+        }
+        None
+    }
+}
+
+#[cfg(target_os = "android")]
+fn apply_mobile_defaults() {
+    // Conservative M1 mobile defaults to prevent Adreno/Mali GPU panics (MSAA / shadow maps) and
+    // reduce RAM pressure while BLP textures software-decode to RGBA8.
+    set_env_default("WOW_MSAA", "1");
+    set_env_default("WOW_EXT_SHADOW", "0");
+    set_env_default("WOW_CLUTTER_DENSITY", "0");
+    set_env_default("WOW_FARCLIP", "350");
+    set_env_default("WOW_RENDER_SCALE", "0.75");
+    set_env_default("WOW_TEXTURE_FILTERING", "0");
+}
+
+#[cfg(target_os = "android")]
+fn set_env_default(key: &str, value: &str) {
+    if std::env::var_os(key).is_none() {
+        std::env::set_var(key, value);
+    }
+}
+
+#[cfg(target_os = "android")]
+fn ensure_sample_env_file(path: &std::path::Path) {
+    if path.exists() {
+        return;
+    }
+    let sample = "\
+# aNilla-wotlk (Android M1) 启动参数配置
+# 取消对应行首的 # 即可生效，修改后完全关闭并重新打开 App：
+#
+# WOW_HOST=192.168.1.100:3724
+# WOW_USER=your_account
+# WOW_PASS=your_password
+# WOW_CHAR=YourCharacter
+#
+# 画质与显存保护（默认值，可按机型调整）：
+# WOW_MSAA=1
+# WOW_EXT_SHADOW=0
+# WOW_CLUTTER_DENSITY=0
+# WOW_FARCLIP=350
+# WOW_RENDER_SCALE=0.75
+# WOW_TEXTURE_FILTERING=0
+";
+    let _ = std::fs::write(path, sample);
+}
+
+#[cfg(target_os = "android")]
+fn write_setup_hint(root: &std::path::Path, wow_dir: &std::path::Path) {
+    let hint = format!(
+        "请将正版 WoW 3.3.5a (build 12340) 客户端的 Data 文件夹（以及可选的 Wow.exe）拷贝到以下目录：\n\
+         {}\n\n\
+         拷贝完成后目录结构应为：\n\
+         {}/Data/common.MPQ\n\
+         {}/Data/<语言目录>/locale-<语言>.MPQ\n\
+         {}/Wow.exe  (仅当目标服务器开启 Warden 时需要)\n\n\
+         服务器地址和画质参数可在 benilla-config/android-env.txt 中配置。\n",
+        wow_dir.display(),
+        wow_dir.display(),
+        wow_dir.display(),
+        wow_dir.display(),
+    );
+    let _ = std::fs::write(root.join("README_PUT_WOW_HERE.txt"), hint);
+}
+
+#[cfg(target_os = "android")]
+fn load_env_file(path: &std::path::Path) {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return;
+    };
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        let key = k.trim();
+        let val = v.trim().trim_matches('"');
+        if !key.is_empty() {
+            std::env::set_var(key, val);
+        }
+    }
+}

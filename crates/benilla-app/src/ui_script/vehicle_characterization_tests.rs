@@ -1,0 +1,602 @@
+//! Characterization of vehicles (#1287): the seat events, the mover's slider events and the vehicle
+//! data events, each with the vehicle verbs' answers at it, through whole frames with the stock UI.
+//! The vehicles are the install's own rows: the Wintergrasp Demolisher (106: a mechanical control
+//! seat with the vehicle UI, two passenger seats) and the Traveler's Tundra Mammoth (312: a player
+//! vehicle with two passenger seats).
+
+use benilla_protocol::field::{
+    FIELD_UNIT_CHARM, FIELD_UNIT_CHARMEDBY, FIELD_UNIT_FACTIONTEMPLATE, FIELD_UNIT_HEALTH,
+    FIELD_UNIT_LEVEL, FIELD_UNIT_MAXHEALTH,
+};
+use benilla_protocol::messages::ObjectType;
+use benilla_protocol::{EntityKind, ObjectFields, SessionEvent};
+use bevy::prelude::*;
+
+use super::characterization_tests::{pin, self_values, Rig, Seen, ME, OBJECT_TYPE_PLAYER};
+
+/// A Wintergrasp Demolisher (`Vehicle.dbc` 106).
+const DEMOLISHER: u64 = 0xF150_0000_0000_0106;
+const DEMOLISHER_ID: u32 = 106;
+/// The Traveler's Tundra Mammoth (`Vehicle.dbc` 312), a player's own vehicle.
+const MAMMOTH_ID: u32 = 312;
+/// A party member.
+const P1: u64 = 0x21;
+
+/// Every vehicle event.
+const EVENTS: &[&str] = &[
+    "UNIT_ENTERING_VEHICLE",
+    "UNIT_ENTERED_VEHICLE",
+    "UNIT_EXITING_VEHICLE",
+    "UNIT_EXITED_VEHICLE",
+    "VEHICLE_PASSENGERS_CHANGED",
+    "VEHICLE_UPDATE",
+    "VEHICLE_ANGLE_SHOW",
+    "VEHICLE_POWER_SHOW",
+    "VEHICLE_ANGLE_UPDATE",
+    "PLAYER_GAINS_VEHICLE_DATA",
+    "PLAYER_LOSES_VEHICLE_DATA",
+];
+
+/// The seat verbs read at each event.
+const SEAT_VERBS: &[&str] = &[
+    "veh", "inveh", "ctlveh", "vui", "vskin", "vseats", "canexit", "vehui",
+];
+
+/// The mover's aim verbs.
+const AIM_VERBS: &[&str] = &["aimadj", "poweradj", "aimang"];
+
+/// A creature at our feet holding vehicle `id`, charmed by `charmer`.
+fn vehicle_create(guid: u64, id: u32, charmer: u64) -> SessionEvent {
+    SessionEvent::ObjectCreate {
+        guid,
+        kind: EntityKind::Unit,
+        display_id: None,
+        position: [-8949.95, -132.493, 83.5312],
+        orientation: 0.0,
+        scale: 1.0,
+        speeds: None,
+        mover: None,
+        transport_progress: None,
+        transport: None,
+        spline: None,
+        vehicle: Some((id, 0.0)),
+        attack_target: None,
+        spawned: false,
+        fields: ObjectFields::from_pairs(&[
+            (2, 0x9),
+            (FIELD_UNIT_HEALTH, 100),
+            (FIELD_UNIT_MAXHEALTH, 100),
+            (FIELD_UNIT_LEVEL, 80),
+            (FIELD_UNIT_FACTIONTEMPLATE, 1),
+            (FIELD_UNIT_CHARMEDBY, charmer as u32),
+            (FIELD_UNIT_CHARMEDBY + 1, (charmer >> 32) as u32),
+        ])
+        .into_created(ObjectType::Unit),
+    }
+}
+
+/// A player in view beside us.
+fn player_create(guid: u64) -> SessionEvent {
+    SessionEvent::ObjectCreate {
+        guid,
+        kind: EntityKind::Player,
+        display_id: None,
+        position: [-8948.0, -132.493, 83.5312],
+        orientation: 0.0,
+        scale: 1.0,
+        speeds: None,
+        mover: None,
+        transport_progress: None,
+        transport: None,
+        spline: None,
+        vehicle: None,
+        attack_target: None,
+        spawned: false,
+        fields: ObjectFields::from_pairs(&[
+            OBJECT_TYPE_PLAYER,
+            (FIELD_UNIT_HEALTH, 100),
+            (FIELD_UNIT_MAXHEALTH, 100),
+            (FIELD_UNIT_LEVEL, 80),
+            (FIELD_UNIT_FACTIONTEMPLATE, 1),
+        ])
+        .into_created(ObjectType::Player),
+    }
+}
+
+/// Our `UNIT_FIELD_CHARM`.
+fn charm(guid: u64) -> SessionEvent {
+    self_values(&[
+        (FIELD_UNIT_CHARM, guid as u32),
+        (FIELD_UNIT_CHARM + 1, (guid >> 32) as u32),
+    ])
+}
+
+fn control(mover: u64) -> SessionEvent {
+    SessionEvent::ClientControl {
+        mover,
+        allow_move: true,
+    }
+}
+
+/// A party of us and `P1`.
+fn party() -> SessionEvent {
+    SessionEvent::GroupList {
+        group_type: 0,
+        own_flags: 0,
+        own_roles: 0,
+        members: vec![benilla_protocol::messages::GroupMemberEntry {
+            name: "Galas".into(),
+            guid: P1,
+            status: 1,
+            flags: 0,
+            roles: 0,
+        }],
+        leader: ME,
+        loot: Some(benilla_protocol::messages::GroupLootInfo {
+            method: 3,
+            master: 0,
+            threshold: 2,
+        }),
+        difficulties: None,
+        lfg_restricted: false,
+        lfg_status: 0,
+        lfg_slot: 0,
+        battleground: false,
+        group_guid: 0,
+        counter: 0,
+    }
+}
+
+/// Each section's label, then its lines.
+fn sections(parts: &[(&str, Vec<String>)]) -> Vec<String> {
+    parts
+        .iter()
+        .flat_map(|(label, lines)| std::iter::once(format!("-- {label}")).chain(lines.clone()))
+        .collect()
+}
+
+/// The entity `guid` names.
+fn entity(rig: &Rig, guid: u64) -> Entity {
+    *rig.app
+        .world()
+        .resource::<crate::net::GuidIndex>()
+        .0
+        .get(&guid)
+        .expect("held")
+}
+
+/// `guid`'s movement transport becomes seat `seat` of `vehicle`, or nothing, as a transport change
+/// with no server move lands; then `frames` frames.
+fn ride(rig: &mut Rig, guid: u64, on: Option<(u64, i8)>, frames: usize) -> Vec<Seen> {
+    let e = entity(rig, guid);
+    rig.take();
+    match on {
+        Some((vehicle, seat)) => {
+            rig.app
+                .world_mut()
+                .entity_mut(e)
+                .insert(crate::transport::TransportRider {
+                    transport_guid: vehicle,
+                    local_pos: [0.0; 3],
+                    local_orientation: 0.0,
+                    seat,
+                });
+        }
+        None => {
+            rig.app
+                .world_mut()
+                .entity_mut(e)
+                .remove::<crate::transport::TransportRider>();
+        }
+    }
+    rig.run(frames);
+    rig.take()
+}
+
+/// Run `chunk` with the `World` lent, as a click's script call, and answer what it returns.
+fn call(rig: &mut Rig, chunk: &str) -> String {
+    super::live::with_live_world(rig.app.world_mut(), |s| s.eval::<String>(chunk))
+        .expect("a VM")
+        .expect("the chunk runs")
+}
+
+/// A Demolisher in view, ours to take.
+fn demolisher_rig() -> Option<Rig> {
+    let mut rig = Rig::login(&[OBJECT_TYPE_PLAYER])?;
+    rig.packets(vec![vehicle_create(DEMOLISHER, DEMOLISHER_ID, ME)], 2);
+    Some(rig)
+}
+
+/// Boarding the Demolisher's control seat: the seat's events, then the mover handed to the
+/// vehicle; leaving it: the mover handed back, then the seat's events. Against the feeds this
+/// replaced, each seat change we make as the mover first runs the state setter's slider update for
+/// our own body, which holds no vehicle: both shows bare and no angle (`0x748eae` -> `0x74c5a0`).
+/// The mover's events fire from its setter (`0x729010` -> `0x747f40`), as they did.
+#[test]
+fn boarding_and_leaving_a_demolisher() {
+    let Some(mut rig) = demolisher_rig() else {
+        return;
+    };
+    let verbs: Vec<&str> = SEAT_VERBS.iter().chain(AIM_VERBS).copied().collect();
+    let board = ride(&mut rig, ME, Some((DEMOLISHER, 0)), 2);
+    let take = rig.packets(vec![charm(DEMOLISHER), control(DEMOLISHER)], 3);
+    let give = rig.packets(vec![charm(0), control(ME)], 3);
+    let leave = ride(&mut rig, ME, None, 2);
+    let lines = |seen: &[Seen]| pin(seen, EVENTS, &verbs);
+    let at = |event: &str, verbs: &str| format!("{event} | {verbs}");
+    let seated = "veh=0xF150000000000106 inveh=1 ctlveh=false vui=true vskin=Mechanical vseats=3 \
+                  canexit=1 vehui=1 aimadj=1 poweradj=nil aimang=0.000";
+    let driving = seated.replace("ctlveh=false", "ctlveh=true");
+    let out = "veh=nil inveh=nil ctlveh=false vui=false vskin=nil vseats=0 canexit=nil vehui=0 \
+               aimadj=nil poweradj=nil aimang=0.000";
+    assert_eq!(
+        sections(&[
+            ("board", lines(&board)),
+            ("take", lines(&take)),
+            ("give", lines(&give)),
+            ("leave", lines(&leave)),
+        ]),
+        [
+            "-- board".to_string(),
+            at("VEHICLE_ANGLE_SHOW", seated),
+            at("VEHICLE_POWER_SHOW", seated),
+            at(
+                "UNIT_ENTERING_VEHICLE player true Mechanical VehicleMount true 222",
+                seated,
+            ),
+            at(
+                "UNIT_ENTERED_VEHICLE player true Mechanical VehicleMount true 222",
+                seated,
+            ),
+            at("VEHICLE_PASSENGERS_CHANGED", seated),
+            "-- take".to_string(),
+            at("VEHICLE_UPDATE", &driving),
+            at("VEHICLE_ANGLE_SHOW 1", &driving),
+            at("VEHICLE_POWER_SHOW", &driving),
+            at("VEHICLE_ANGLE_UPDATE -0.12500537931919 0", &driving),
+            "-- give".to_string(),
+            at("VEHICLE_UPDATE", seated),
+            at("VEHICLE_ANGLE_SHOW", seated),
+            at("VEHICLE_POWER_SHOW", seated),
+            "-- leave".to_string(),
+            at("VEHICLE_ANGLE_SHOW", out),
+            at("VEHICLE_POWER_SHOW", out),
+            at("UNIT_EXITING_VEHICLE player", out),
+            at("UNIT_EXITED_VEHICLE player VehicleDismount", out),
+            at("VEHICLE_PASSENGERS_CHANGED", out),
+        ]
+    );
+}
+
+/// A player vehicle's data, gained and lost by `SMSG_PLAYER_VEHICLE_DATA` (`0x716db0`).
+#[test]
+fn a_player_vehicle_s_data_comes_and_goes() {
+    let Some(mut rig) = Rig::login(&[OBJECT_TYPE_PLAYER]) else {
+        return;
+    };
+    let verbs = &["vseats", "vseat2", "inveh"];
+    let gain = rig.packets(
+        vec![SessionEvent::PlayerVehicleData {
+            guid: ME,
+            vehicle_id: MAMMOTH_ID,
+        }],
+        2,
+    );
+    let lose = rig.packets(
+        vec![SessionEvent::PlayerVehicleData {
+            guid: ME,
+            vehicle_id: 0,
+        }],
+        2,
+    );
+    assert_eq!(
+        sections(&[
+            ("gain", pin(&gain, EVENTS, verbs)),
+            ("lose", pin(&lose, EVENTS, verbs)),
+        ]),
+        [
+            "-- gain",
+            "PLAYER_GAINS_VEHICLE_DATA player 225 | vseats=2 vseat2=None/nil inveh=nil",
+            "-- lose",
+            "PLAYER_LOSES_VEHICLE_DATA player | vseats=0 vseat2=nil inveh=nil",
+        ]
+    );
+}
+
+/// A party member boarding and leaving our mammoth's first seat. Against the feeds this replaced,
+/// each change on our vehicle, which is the mover, first runs the state setter's slider update for
+/// it (`0x748eae` -> `0x74c5a0`): a record that neither aims nor powers shows both bare, and the
+/// angle over ±π/2 follows, since the mover holds a vehicle (`0x5fa910`).
+#[test]
+fn a_party_member_boards_our_mammoth() {
+    let Some(mut rig) = Rig::login(&[OBJECT_TYPE_PLAYER]) else {
+        return;
+    };
+    rig.packets(
+        vec![
+            party(),
+            player_create(P1),
+            SessionEvent::PlayerVehicleData {
+                guid: ME,
+                vehicle_id: MAMMOTH_ID,
+            },
+        ],
+        2,
+    );
+    let verbs = &["vseats", "vseat2", "p1veh", "p1vui"];
+    let on = ride(&mut rig, P1, Some((ME, 0)), 2);
+    let off = ride(&mut rig, P1, None, 2);
+    let on_seat = "vseats=2 vseat2=None/nil p1veh=1 p1vui=false";
+    let off_seat = "vseats=2 vseat2=None/nil p1veh=nil p1vui=false";
+    let at = |event: &str, verbs: &str| format!("{event} | {verbs}");
+    assert_eq!(
+        sections(&[
+            ("on", pin(&on, EVENTS, verbs)),
+            ("off", pin(&off, EVENTS, verbs))
+        ]),
+        [
+            "-- on".to_string(),
+            at("VEHICLE_ANGLE_SHOW", on_seat),
+            at("VEHICLE_POWER_SHOW", on_seat),
+            at("VEHICLE_ANGLE_UPDATE 0.5 0", on_seat),
+            at("UNIT_ENTERING_VEHICLE party1 false   false 225", on_seat),
+            at("UNIT_ENTERED_VEHICLE party1 false   false 225", on_seat),
+            at("VEHICLE_PASSENGERS_CHANGED", on_seat),
+            "-- off".to_string(),
+            at("VEHICLE_ANGLE_SHOW", off_seat),
+            at("VEHICLE_POWER_SHOW", off_seat),
+            at("VEHICLE_ANGLE_UPDATE 0.5 0", off_seat),
+            at("UNIT_EXITING_VEHICLE party1", off_seat),
+            at("UNIT_EXITED_VEHICLE party1 ", off_seat),
+            at("VEHICLE_PASSENGERS_CHANGED", off_seat),
+        ]
+    );
+}
+
+/// A `/reload` with a vehicle held runs the world entry's vehicle step (`0x52829e` -> `0x757180`):
+/// the bare shows, then the gain again, which the feed this replaced never re-fired on a reload.
+#[test]
+fn a_reload_in_a_vehicle_hides_the_sliders_and_gains_it_again() {
+    let Some(mut rig) = Rig::login(&[OBJECT_TYPE_PLAYER]) else {
+        return;
+    };
+    rig.packets(
+        vec![SessionEvent::PlayerVehicleData {
+            guid: ME,
+            vehicle_id: MAMMOTH_ID,
+        }],
+        2,
+    );
+    super::live::with_live_world(rig.app.world_mut(), |s| s.run("ReloadUI()"))
+        .unwrap()
+        .unwrap();
+    rig.run(4);
+    let seen = rig.take();
+    assert_eq!(
+        pin(
+            &seen,
+            &[
+                "PLAYER_ENTERING_WORLD",
+                "VEHICLE_ANGLE_SHOW",
+                "VEHICLE_POWER_SHOW",
+                "PLAYER_GAINS_VEHICLE_DATA"
+            ],
+            &["vseats"]
+        ),
+        [
+            "PLAYER_ENTERING_WORLD | vseats=2",
+            "VEHICLE_ANGLE_SHOW | vseats=2",
+            "VEHICLE_POWER_SHOW | vseats=2",
+            "PLAYER_GAINS_VEHICLE_DATA player 225 | vseats=2",
+        ]
+    );
+}
+
+/// The verbs that ask or set act inside their call: the launch power (`0x5f9f10`), and the exit
+/// (`0x5fb660` -> `0x74c7f0`), the controlled vehicle's dismiss with our pose, sent before the call
+/// returns; the feed this replaced sent it a frame later.
+#[test]
+fn the_exit_and_the_power_act_inside_their_call() {
+    let Some((mut rig, rx)) = Rig::login_tapped(Vec::new(), &[OBJECT_TYPE_PLAYER]) else {
+        return;
+    };
+    rig.packets(vec![vehicle_create(DEMOLISHER, DEMOLISHER_ID, ME)], 2);
+    ride(&mut rig, ME, Some((DEMOLISHER, 0)), 2);
+    rig.packets(vec![charm(DEMOLISHER), control(DEMOLISHER)], 3);
+    rx.try_iter().count();
+    let power = call(
+        &mut rig,
+        "VehicleAimSetNormPower(0.5) return string.format('%.2f', VehicleAimGetNormPower())",
+    );
+    let exit = call(&mut rig, "VehicleExit() return 'x'");
+    let sent: Vec<String> = rx
+        .try_iter()
+        .filter_map(|c| match c {
+            crate::net::ClientCommand::Vehicle(v) => Some(format!("{v:?}")),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        sections(&[("power", vec![power]), ("exit", vec![exit]), ("sent", sent)]),
+        [
+            "-- power",
+            "0.50",
+            "-- exit",
+            "x",
+            "-- sent",
+            "Controlled { mover: 17388398161277485318, flags: MoveFlags(0x00000000), flags2: 0, pos: \
+             [-8949.95, -132.493, 83.5312], pitch: 0.0, orientation: 0.0, seat: None }",
+        ]
+    );
+}
+
+/// A member out of view whose party stats move its seat: the dispatch's seat arm (`0x6cf740`)
+/// runs on the stored record's change, its seat id against the new one (`0x6cfd79` -> `0x6cba60`),
+/// not on the packet's flag. A first seat of 0 and a seat sent again are no change; a seat id
+/// enters the seat with no vehicle record (`0x6cf988`); a full packet without the seat zeroes the
+/// record, which leaves it (`0x6cf9a3`). The feeds this replaced fired nothing. `UnitInVehicle`
+/// reads the record's status bit, which these packets leave.
+#[test]
+fn an_unheld_member_s_seat_from_the_party_stats() {
+    let Some(mut rig) = Rig::login(&[OBJECT_TYPE_PLAYER]) else {
+        return;
+    };
+    rig.packets(vec![party()], 2);
+    let stats = |full: bool, seat: Option<u32>| SessionEvent::PartyMemberStats {
+        guid: P1,
+        full,
+        info: Box::new(benilla_protocol::messages::PartyMemberStatsInfo {
+            vehicle_seat: seat,
+            ..Default::default()
+        }),
+    };
+    let verbs = &["p1veh", "p1vui"];
+    let none = rig.packets(vec![stats(true, Some(0))], 2);
+    let on = rig.packets(vec![stats(false, Some(1554))], 2);
+    let again = rig.packets(vec![stats(false, Some(1554))], 2);
+    let off = rig.packets(vec![stats(true, None)], 2);
+    assert_eq!(
+        sections(&[
+            ("none", pin(&none, EVENTS, verbs)),
+            ("on", pin(&on, EVENTS, verbs)),
+            ("again", pin(&again, EVENTS, verbs)),
+            ("off", pin(&off, EVENTS, verbs)),
+        ]),
+        [
+            "-- none",
+            "-- on",
+            "UNIT_ENTERING_VEHICLE party1 true Mechanical VehicleMount true 0 | p1veh=nil p1vui=true",
+            "UNIT_ENTERED_VEHICLE party1 true Mechanical VehicleMount true 0 | p1veh=nil p1vui=true",
+            "-- again",
+            "-- off",
+            "UNIT_EXITING_VEHICLE party1 | p1veh=nil p1vui=false",
+            "UNIT_EXITED_VEHICLE party1  | p1veh=nil p1vui=false",
+        ]
+    );
+}
+
+/// The seat's zoom as each frame's movement idle saw it, read just ahead of our control.
+#[derive(bevy::prelude::Resource, Default)]
+struct ControlSeesZoom(Vec<String>);
+
+fn zoom_line(zoom: &crate::player::camera_zoom::VehicleSeatZoom) -> String {
+    format!("{:?} {:?} {}", zoom.range, zoom.ask, zoom.vehicle)
+}
+
+fn capture_zoom(
+    zoom: bevy::prelude::Res<crate::player::camera_zoom::VehicleSeatZoom>,
+    mut seen: bevy::prelude::ResMut<ControlSeesZoom>,
+) {
+    seen.0.push(zoom_line(&zoom));
+}
+
+/// A seat's zoom reaches our control a frame after the seat sets it: the vehicle camera's state is
+/// the camera update's (`0x607b00` calls `0x606f90` at `0x607b71`, it `0x600970` at `0x606fe0`, it
+/// `0x75af40` at `0x600984`), in the world update, and the movement idle (`0x6f1490`) that runs our
+/// control comes ahead of the world update.
+#[test]
+fn a_seats_zoom_reaches_our_control_the_next_frame() {
+    use bevy::prelude::IntoScheduleConfigs;
+    let Some(mut rig) = demolisher_rig() else {
+        return;
+    };
+    rig.app.init_resource::<ControlSeesZoom>().add_systems(
+        crate::game_loop::IdleWork(crate::game_loop::IdleHandler::Movement),
+        capture_zoom.before(crate::player::PlayerControlSet),
+    );
+    let at_end = |rig: &Rig| {
+        zoom_line(
+            rig.app
+                .world()
+                .resource::<crate::player::camera_zoom::VehicleSeatZoom>(),
+        )
+    };
+    let before = at_end(&rig);
+    ride(&mut rig, ME, Some((DEMOLISHER, 0)), 0);
+    // Each frame: what control read, and the seat's zoom at the frame's end.
+    let mut frames = Vec::new();
+    for _ in 0..6 {
+        rig.run(1);
+        let control = rig
+            .app
+            .world()
+            .resource::<ControlSeesZoom>()
+            .0
+            .last()
+            .cloned()
+            .expect("the movement idle ran");
+        frames.push((control, at_end(&rig)));
+    }
+    let first = frames
+        .iter()
+        .position(|f| f.1 != before)
+        .unwrap_or_else(|| panic!("the seat sets its zoom: {frames:?}"));
+    assert_eq!(
+        frames[first].0, before,
+        "control reads the old zoom: {frames:?}"
+    );
+    assert_eq!(
+        frames[first + 1].0,
+        frames[first].1,
+        "the next frame's control reads the seat's: {frames:?}"
+    );
+}
+
+/// A seat change whose motion runs out posts its events from the passengers' walk (`0x74b130` at
+/// `0x4fa7ae`, `0x74b0b0` -> `0x74af70`), in the world update, after the frame's `OnUpdate` pass
+/// (`0x4a8720` paints the UI's layer update ahead of the world's).
+#[test]
+fn a_seat_change_that_runs_out_posts_after_the_frames_on_update() {
+    let Some(mut rig) = demolisher_rig() else {
+        return;
+    };
+    ride(&mut rig, ME, Some((DEMOLISHER, 0)), 2);
+    call(
+        &mut rig,
+        r#"local f = CreateFrame("Frame")
+        f:SetScript("OnUpdate", function() CHARZ_LOG[#CHARZ_LOG + 1] = "ONUPDATE\t\t" end)
+        return "" "#,
+    );
+    rig.run(1);
+    // Our exit's motion, due already.
+    let e = entity(&rig, ME);
+    let seat = *rig
+        .app
+        .world()
+        .get::<crate::vehicle::Passenger>(e)
+        .expect("seated");
+    // Off the transport, as the exit's packet leaves it, so the passengers' track keeps the motion.
+    rig.app
+        .world_mut()
+        .entity_mut(e)
+        .remove::<crate::transport::TransportRider>();
+    rig.app.world_mut().entity_mut(e).insert((
+        crate::vehicle::Passenger { state: 5, ..seat },
+        crate::vehicle::Transit {
+            start_s: 0.0,
+            end_s: Some(0.0),
+            from: None,
+            gravity: 0.0,
+            arc_scale: 0.0,
+        },
+    ));
+    rig.take();
+    rig.run(1);
+    let seen = rig.take();
+    assert_eq!(
+        pin(
+            &seen,
+            &[
+                "ONUPDATE",
+                "UNIT_EXITED_VEHICLE",
+                "VEHICLE_PASSENGERS_CHANGED"
+            ],
+            &[]
+        ),
+        [
+            "ONUPDATE",
+            "UNIT_EXITED_VEHICLE player VehicleDismount",
+            "VEHICLE_PASSENGERS_CHANGED"
+        ]
+    );
+}

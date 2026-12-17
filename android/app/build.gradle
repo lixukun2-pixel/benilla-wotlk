@@ -1,0 +1,48 @@
+plugins {
+    alias(libs.plugins.android.application)
+}
+
+android {
+    namespace 'com.anilla.wotlk'
+    compileSdk 34
+
+    defaultConfig {
+        applicationId "com.anilla.wotlk"
+        // Android 8.0+: Vulkan 1.1, AAudio/Oboe, Bionic POSIX/localeconv, adaptive icons.
+        minSdk 26
+        targetSdk 34
+        versionCode 1
+        versionName "0.1.0-m1"
+
+        ndk {
+            abiFilters 'arm64-v8a'
+        }
+    }
+
+    buildTypes {
+        debug {
+            // Note: Rust `libanilla_android.so` is compiled with `--profile play` (-O3),
+            // so debug APKs run at near-release speed while remaining auto-signed and logcat-debuggable.
+            debuggable true
+        }
+        release {
+            minifyEnabled false
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+
+    buildFeatures {
+        prefab true
+    }
+}
+
+dependencies {
+    implementation libs.appcompat
+    implementation libs.material
+    implementation libs.games.activity
+}

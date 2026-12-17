@@ -1,0 +1,537 @@
+//! The melee impact frame. At receive a resolved attacker caches the swing record
+//! (`attacker+0xb98`, one slot, overwritten) and plays its clip; the victim's feedback fires once,
+//! when the clip crosses a `$AH0`-`$AH3` or `$CAH` key, its `UNIT_COMBAT` at that key (`0x755e40`). `$HIT` is no impact key: it re-fires only
+//! the flinch and rides hit-reaction clips. `$CPP` plays the victim's defense clip and clears
+//! `HitInfo & 0x2` in the record, so no flinch or blood, unless an impact key consumed the record
+//! first. A whiff plays the rest of the attacker's swing at half speed (bone 0 at 0.5). A
+//! superseding swing or `SMSG_ATTACKSTOP` flushes the old record as floating text only, a
+//! `text_only` [`SwingImpact`]. A clip with no impact key never fires: there is no timer fallback.
+
+use bevy::prelude::*;
+
+use super::events::AnimSoundEvent;
+use super::SwingMessage;
+use crate::net::ObjectStore;
+
+/// The victim dispatcher's lootable gate (`UNIT_DYNAMIC_FLAGS` bit `0x1`): the dispatcher bails
+/// before every consequence it owns, the floating number included, so a corpse you can loot shows
+/// no hits. The supersede and attack-stop flushes call the number emitter directly and the whiff
+/// slow-down is outside the dispatcher, so only a full dispatch is gated.
+pub(crate) fn lootable_victim(stores: &Query<&ObjectStore>, victim: Option<Entity>) -> bool {
+    victim.is_some_and(|v| stores.get(v).is_ok_and(|s| s.0.unit_lootable()))
+}
+
+/// A melee swing's impact moment, at the clip's attack-hit key or a flush.
+#[derive(Message, Clone, Copy)]
+pub(crate) struct SwingImpact {
+    pub(crate) swing: SwingMessage,
+    /// A supersede or attack-stop flush (the `0x14a` overwrite): floating text only.
+    pub(crate) text_only: bool,
+    /// The `$AH0`-`$AH3` digit: picks the attacker's `CreatureSoundData.CustomAttack` column and
+    /// latches `SWINGNOHITSOUND` in place of the weapon-impact sound. `None` for `$CAH`, the
+    /// receive-time fallback and flushes.
+    pub(crate) natural: Option<u8>,
+    /// The firing tag's world point, which the reference carries from the tag handler into both
+    /// weapon-sound legs; `None` when no tag fired.
+    pub(crate) pos: Option<Vec3>,
+}
+
+/// The victim's defense clip (`$CPP`), resolved in the driver by [`super::select::defense_anim`],
+/// which requires the victim alive, as the client does.
+#[derive(Message, Clone, Copy)]
+pub(crate) struct DefenseAnim {
+    pub(crate) victim: Entity,
+    pub(crate) victim_state: u32,
+}
+
+/// The whiff slow-down: the attacker's swing runs at half speed for its remainder.
+#[derive(Message, Clone, Copy)]
+pub(crate) struct SwingSlowdown(pub(crate) Entity);
+
+/// A swing awaiting its clip's keys (`attacker+0xb98`); `defended` latches the one `$CPP`, so a
+/// variation wrap cannot defend it twice.
+pub(crate) struct PendingSwing {
+    pub(crate) swing: SwingMessage,
+    defended: bool,
+}
+
+/// Pending swing records, one per attacker (`attacker+0xb98`).
+#[derive(Resource, Default)]
+pub(crate) struct PendingImpacts(pub(crate) bevy::ecs::entity::EntityHashMap<PendingSwing>);
+
+/// The reference's attack-hit tags: `$AH0`-`$AH3`, or `$CAH`, which every character attack clip
+/// authors beside an inert `$HIT`; never `$HIT`. The inner value is [`SwingImpact::natural`].
+fn impact_tag(ident: &[u8; 4]) -> Option<Option<u8>> {
+    match ident {
+        b"$AH0" => Some(Some(0)),
+        b"$AH1" => Some(Some(1)),
+        b"$AH2" => Some(Some(2)),
+        b"$AH3" => Some(Some(3)),
+        b"$CAH" => Some(None),
+        _ => None,
+    }
+}
+
+/// The whiff gate: miss, dodge or evade; a parry or block still makes contact.
+fn is_whiff(victim_state: u32) -> bool {
+    matches!(victim_state, 0 | 2 | 6)
+}
+
+/// The round's record flushed as text only (`0x756180`).
+fn flushed(swing: SwingMessage) -> SwingImpact {
+    SwingImpact {
+        swing,
+        text_only: true,
+        natural: None,
+        pos: None,
+    }
+}
+
+/// The handler's round for a resolved attacker (`0x756800`): the record it held flushes first
+/// (`0x756180`), then `swing` waits for its clip's key; the flushed record, if one waited.
+pub(crate) fn cache_swing(
+    pending: &mut PendingImpacts,
+    swing: SwingMessage,
+) -> Option<SwingImpact> {
+    let old = pending.0.insert(
+        swing.attacker,
+        PendingSwing {
+            swing,
+            defended: false,
+        },
+    )?;
+    if benilla_assets::trace::enabled() {
+        benilla_assets::trace::line(
+            "fct",
+            &format!(
+                "flush supersede atk={:?} dmg={}",
+                swing.attacker, old.swing.damage
+            ),
+        );
+    }
+    Some(flushed(old.swing))
+}
+
+/// `SMSG_ATTACKSTOP`'s flush of the attacker's record (`0x756770` -> `0x756180`); death and stun
+/// arrive as it.
+pub(crate) fn flush_swing(pending: &mut PendingImpacts, attacker: Entity) -> Option<SwingImpact> {
+    let p = pending.0.remove(&attacker)?;
+    if benilla_assets::trace::enabled() {
+        benilla_assets::trace::line(
+            "fct",
+            &format!("flush stop atk={:?} dmg={}", attacker, p.swing.damage),
+        );
+    }
+    Some(flushed(p.swing))
+}
+
+/// Fire the cached swings on their impact keys, the victim's `UNIT_COMBAT` at the key
+/// (`0x755e40` -> `0x755a60`). Runs after the scene walk's keys ([`crate::scene_keys`]) so a key fires the
+/// frame it is crossed. The keys' `UNIT_COMBAT` fire inside the step, in key order, as the victim
+/// round raises them (`0x755a60`).
+pub(crate) fn route_swing_impacts(world: &mut World) {
+    crate::script_calls::raising_step(world, route_swing_impacts_body);
+}
+
+/// [`route_swing_impacts`]'s body: what it raises fires as the step returns.
+fn route_swing_impacts_body(
+    mut events: MessageReader<AnimSoundEvent>,
+    mut pending: ResMut<PendingImpacts>,
+    entities: Query<(), With<crate::net::NetEntity>>,
+    stores: Query<&ObjectStore>,
+    guids: Query<&crate::net::Guid>,
+    mut out: MessageWriter<SwingImpact>,
+    mut defenses: MessageWriter<DefenseAnim>,
+    mut slows: MessageWriter<SwingSlowdown>,
+    mut ui: Option<ResMut<crate::ui_script::live::UiEvents>>,
+) {
+    for ev in events.read() {
+        if let Some(natural) = impact_tag(&ev.ident) {
+            // The key consumes the record.
+            if let Some(p) = pending.0.remove(&ev.entity) {
+                if benilla_assets::trace::enabled() {
+                    benilla_assets::trace::line(
+                        "fct",
+                        &format!(
+                            "impact tag={} atk={:?} dmg={}",
+                            String::from_utf8_lossy(&ev.ident),
+                            ev.entity,
+                            p.swing.damage
+                        ),
+                    );
+                }
+                if is_whiff(p.swing.victim_state) {
+                    // Not behind the lootable gate: the slow-down is outside the dispatcher.
+                    slows.write(SwingSlowdown(ev.entity));
+                }
+                // A lootable victim takes nothing, not even the number; the record is consumed all
+                // the same, as the reference's tag handler clears it whatever the dispatcher does.
+                if lootable_victim(&stores, p.swing.victim) {
+                    continue;
+                }
+                if let (Some(ui), Some(victim)) = (
+                    ui.as_deref_mut(),
+                    p.swing.victim.and_then(|v| guids.get(v).ok()),
+                ) {
+                    crate::ui_unit::melee_unit_combat(ui, victim.0, &p.swing);
+                }
+                out.write(SwingImpact {
+                    swing: p.swing,
+                    text_only: false,
+                    natural,
+                    pos: ev.pos,
+                });
+            } else if benilla_assets::trace::enabled() {
+                benilla_assets::trace::line(
+                    "fct",
+                    &format!(
+                        "impact tag={} atk={:?} NO-PENDING",
+                        String::from_utf8_lossy(&ev.ident),
+                        ev.entity
+                    ),
+                );
+            }
+        } else if &ev.ident == b"$CPP" {
+            // The defense edits the cached record and never consumes it.
+            if let Some(p) = pending.0.get_mut(&ev.entity) {
+                if !p.defended {
+                    p.defended = true;
+                    if matches!(p.swing.victim_state, 2 | 3 | 5 | 8) {
+                        if let Some(victim) = p.swing.victim {
+                            defenses.write(DefenseAnim {
+                                victim,
+                                victim_state: p.swing.victim_state,
+                            });
+                        }
+                        // 0x75650d clears 0x2 in the hit info (attacker+0xba8): a defended hit never flinches or bleeds.
+                        p.swing.hit_info &= !0x2;
+                    }
+                }
+            }
+        }
+    }
+    // A despawned attacker's record drops without a flush, as the client's destructor clears it.
+    if !pending.0.is_empty() {
+        pending.0.retain(|e, _| entities.contains(*e));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use bevy::ecs::message::MessageCursor;
+
+    use super::*;
+
+    fn swing(attacker: Entity, victim: Option<Entity>, victim_state: u32) -> SwingMessage {
+        SwingMessage {
+            attacker,
+            victim,
+            hit_info: 0x2,
+            victim_state,
+            damage: if victim_state == 1 { 42 } else { 0 },
+            displayed: true,
+            school: 1,
+            seq: 1,
+        }
+    }
+
+    fn app() -> App {
+        let mut app = App::new();
+        app.init_resource::<PendingImpacts>();
+        app.add_message::<SwingMessage>();
+        app.add_message::<AnimSoundEvent>();
+        app.add_message::<SwingImpact>();
+        app.add_message::<DefenseAnim>();
+        app.add_message::<SwingSlowdown>();
+        app.add_systems(Update, route_swing_impacts);
+        app
+    }
+
+    /// The handler's round: the record cached, a superseded one flushed as its impact.
+    fn send(app: &mut App, s: SwingMessage) {
+        let flushed = cache_swing(&mut app.world_mut().resource_mut::<PendingImpacts>(), s);
+        if let Some(impact) = flushed {
+            app.world_mut().write_message(impact);
+        }
+    }
+
+    /// `SMSG_ATTACKSTOP`'s flush, as its handler runs it.
+    fn stop(app: &mut App, attacker: Entity) {
+        let flushed = flush_swing(
+            &mut app.world_mut().resource_mut::<PendingImpacts>(),
+            attacker,
+        );
+        if let Some(impact) = flushed {
+            app.world_mut().write_message(impact);
+        }
+    }
+
+    fn unit(app: &mut App) -> Entity {
+        app.world_mut()
+            .spawn(crate::net::NetEntity {
+                kind: benilla_protocol::EntityKind::Unit,
+                display_id: None,
+                scale: 1.0,
+            })
+            .id()
+    }
+
+    fn tag(app: &mut App, entity: Entity, ident: [u8; 4]) {
+        app.world_mut().write_message(AnimSoundEvent {
+            entity,
+            ident,
+            data: 0,
+            anim_id: 0,
+            pos: None,
+        });
+        app.update();
+    }
+
+    /// The impacts since the last call; one cursor per test, as a fresh one would re-read the
+    /// previous frame.
+    #[allow(clippy::type_complexity)]
+    fn drain(
+        app: &mut App,
+        cursor: &mut MessageCursor<SwingImpact>,
+    ) -> Vec<(u32, u32, bool, Option<u8>)> {
+        let msgs = app.world().resource::<Messages<SwingImpact>>();
+        cursor
+            .read(msgs)
+            .map(|i| {
+                (
+                    i.swing.hit_info,
+                    i.swing.victim_state,
+                    i.text_only,
+                    i.natural,
+                )
+            })
+            .collect()
+    }
+
+    fn drain_defenses(app: &mut App, cursor: &mut MessageCursor<DefenseAnim>) -> Vec<u32> {
+        let msgs = app.world().resource::<Messages<DefenseAnim>>();
+        cursor.read(msgs).map(|d| d.victim_state).collect()
+    }
+
+    fn drain_slows(app: &mut App, cursor: &mut MessageCursor<SwingSlowdown>) -> usize {
+        let msgs = app.world().resource::<Messages<SwingSlowdown>>();
+        cursor.read(msgs).count()
+    }
+
+    /// `UNIT_DYNAMIC_FLAGS`'s UpdateField index; bit `0x1` is LOOTABLE.
+    const FIELD_DYNAMIC_FLAGS: u16 = benilla_protocol::field::FIELD_UNIT_DYNAMIC_FLAGS;
+
+    /// Give `entity` a store carrying `flags` in `UNIT_DYNAMIC_FLAGS`.
+    fn dynamic_flags(app: &mut App, entity: Entity, flags: u32) {
+        app.world_mut()
+            .entity_mut(entity)
+            .insert(crate::net::ObjectStore(
+                benilla_protocol::messages::ObjectFields::from_pairs(&[(
+                    FIELD_DYNAMIC_FLAGS,
+                    flags,
+                )]),
+            ));
+    }
+
+    /// The lootable gate drops the whole dispatch; the tag still consumes the record.
+    #[test]
+    fn a_lootable_victim_takes_no_full_dispatch() {
+        let mut app = app();
+        let (attacker, victim) = (unit(&mut app), unit(&mut app));
+        dynamic_flags(&mut app, victim, 0x1);
+        let mut cursor = MessageCursor::<SwingImpact>::default();
+        send(&mut app, swing(attacker, Some(victim), 1));
+        app.update();
+        drain(&mut app, &mut cursor);
+
+        tag(&mut app, attacker, *b"$CAH");
+        assert!(
+            drain(&mut app, &mut cursor).is_empty(),
+            "a lootable victim gets nothing — not even the number",
+        );
+        assert!(
+            !app.world()
+                .resource::<PendingImpacts>()
+                .0
+                .contains_key(&attacker),
+            "the record is still consumed by the tag",
+        );
+    }
+
+    #[test]
+    fn a_non_lootable_victim_still_takes_the_full_dispatch() {
+        let mut app = app();
+        let (attacker, victim) = (unit(&mut app), unit(&mut app));
+        dynamic_flags(&mut app, victim, 0x20); // dead-looking, not lootable
+        let mut cursor = MessageCursor::<SwingImpact>::default();
+        send(&mut app, swing(attacker, Some(victim), 1));
+        app.update();
+        drain(&mut app, &mut cursor);
+
+        tag(&mut app, attacker, *b"$CAH");
+        assert_eq!(drain(&mut app, &mut cursor), vec![(0x2, 1, false, None)]);
+    }
+
+    /// The flushes call the number emitter directly.
+    #[test]
+    fn a_lootable_victim_still_gets_the_supersede_and_stop_flushes() {
+        let mut app = app();
+        let (attacker, victim) = (unit(&mut app), unit(&mut app));
+        dynamic_flags(&mut app, victim, 0x1);
+        let mut cursor = MessageCursor::<SwingImpact>::default();
+
+        // The second swing supersedes the first, which flushes as text only.
+        send(&mut app, swing(attacker, Some(victim), 1));
+        app.update();
+        drain(&mut app, &mut cursor);
+        send(&mut app, swing(attacker, Some(victim), 1));
+        app.update();
+        assert_eq!(
+            drain(&mut app, &mut cursor),
+            vec![(0x2, 1, true, None)],
+            "the superseded record still texts, gate or no gate",
+        );
+
+        // `SMSG_ATTACKSTOP` flushes the survivor the same way.
+        stop(&mut app, attacker);
+        app.update();
+        assert_eq!(drain(&mut app, &mut cursor), vec![(0x2, 1, true, None)]);
+    }
+
+    /// The whiff slow-down is not the dispatcher's, so the gate does not stop it.
+    #[test]
+    fn the_whiff_slowdown_survives_the_lootable_gate() {
+        let mut app = app();
+        let (attacker, victim) = (unit(&mut app), unit(&mut app));
+        dynamic_flags(&mut app, victim, 0x1);
+        let mut impacts = MessageCursor::<SwingImpact>::default();
+        let mut slows = MessageCursor::<SwingSlowdown>::default();
+        send(&mut app, swing(attacker, Some(victim), 2)); // dodged
+        app.update();
+        drain(&mut app, &mut impacts);
+        drain_slows(&mut app, &mut slows);
+
+        tag(&mut app, attacker, *b"$CAH");
+        assert_eq!(
+            drain_slows(&mut app, &mut slows),
+            1,
+            "the whiff still slows"
+        );
+        assert!(
+            drain(&mut app, &mut impacts).is_empty(),
+            "but nothing dispatches"
+        );
+    }
+
+    /// The first `$AH`/`$CAH` fires a swing in full, once; `$HIT` and `$CSS` never do.
+    #[test]
+    fn impact_fires_full_on_ah_or_cah_never_on_hit() {
+        let mut app = app();
+        let mut cursor = MessageCursor::<SwingImpact>::default();
+        let a = unit(&mut app);
+        send(&mut app, swing(a, None, 1));
+        app.update();
+        tag(&mut app, a, *b"$CSS");
+        tag(&mut app, a, *b"$HIT");
+        assert_eq!(
+            drain(&mut app, &mut cursor),
+            vec![],
+            "$HIT must not fire it"
+        );
+        tag(&mut app, a, *b"$CAH");
+        assert_eq!(drain(&mut app, &mut cursor), vec![(0x2, 1, false, None)]);
+        app.update();
+        assert!(drain(&mut app, &mut cursor).is_empty(), "fires once");
+    }
+
+    /// `$CPP` first: the defense fires once, the record loses `0x2`, and the impact still fires.
+    #[test]
+    fn cpp_defends_clears_flinch_then_impact_texts() {
+        let mut app = app();
+        let mut cursor = MessageCursor::<SwingImpact>::default();
+        let mut d_cursor = MessageCursor::<DefenseAnim>::default();
+        let a = unit(&mut app);
+        let v = unit(&mut app);
+        send(&mut app, swing(a, Some(v), 3));
+        app.update();
+        tag(&mut app, a, *b"$CPP");
+        assert_eq!(drain_defenses(&mut app, &mut d_cursor), vec![3]);
+        tag(&mut app, a, *b"$CPP");
+        assert_eq!(
+            drain_defenses(&mut app, &mut d_cursor),
+            Vec::<u32>::new(),
+            "defended latch: a second $CPP is a no-op"
+        );
+        tag(&mut app, a, *b"$AH0");
+        assert_eq!(
+            drain(&mut app, &mut cursor),
+            vec![(0x0, 3, false, Some(0))],
+            "the impact fires with the flinch bit cleared"
+        );
+    }
+
+    #[test]
+    fn impact_first_consumes_no_late_defense() {
+        let mut app = app();
+        let mut cursor = MessageCursor::<SwingImpact>::default();
+        let mut d_cursor = MessageCursor::<DefenseAnim>::default();
+        let a = unit(&mut app);
+        let v = unit(&mut app);
+        send(&mut app, swing(a, Some(v), 5));
+        app.update();
+        tag(&mut app, a, *b"$CAH");
+        assert_eq!(drain(&mut app, &mut cursor), vec![(0x2, 5, false, None)]);
+        tag(&mut app, a, *b"$CPP");
+        assert_eq!(
+            drain_defenses(&mut app, &mut d_cursor),
+            Vec::<u32>::new(),
+            "consumed record: no late defense"
+        );
+    }
+
+    #[test]
+    fn whiff_slows_on_impact_tag() {
+        let mut app = app();
+        let mut s_cursor = MessageCursor::<SwingSlowdown>::default();
+        let a = unit(&mut app);
+        let v = unit(&mut app);
+        send(&mut app, swing(a, Some(v), 2));
+        app.update();
+        tag(&mut app, a, *b"$AH1");
+        assert_eq!(drain_slows(&mut app, &mut s_cursor), 1, "a dodge slows");
+        send(&mut app, swing(a, Some(v), 1));
+        app.update();
+        tag(&mut app, a, *b"$AH1");
+        assert_eq!(drain_slows(&mut app, &mut s_cursor), 0, "a hit never slows");
+    }
+
+    /// The superseding swing still waits for its own key and fires in full.
+    #[test]
+    fn superseded_swing_flushes_text_only() {
+        let mut app = app();
+        let mut cursor = MessageCursor::<SwingImpact>::default();
+        let a = unit(&mut app);
+        send(&mut app, swing(a, None, 1));
+        app.update();
+        send(&mut app, swing(a, None, 5));
+        app.update();
+        assert_eq!(drain(&mut app, &mut cursor), vec![(0x2, 1, true, None)]);
+        tag(&mut app, a, *b"$AH1");
+        assert_eq!(drain(&mut app, &mut cursor), vec![(0x2, 5, false, Some(1))]);
+    }
+
+    /// An untagged record with no stop waits: there is no timer fallback.
+    #[test]
+    fn attack_stop_flushes_text_only() {
+        let mut app = app();
+        let mut cursor = MessageCursor::<SwingImpact>::default();
+        let a = unit(&mut app);
+        send(&mut app, swing(a, None, 1));
+        app.update();
+        app.update();
+        assert!(drain(&mut app, &mut cursor).is_empty(), "no timer fallback");
+        stop(&mut app, a);
+        app.update();
+        assert_eq!(drain(&mut app, &mut cursor), vec![(0x2, 1, true, None)]);
+    }
+}

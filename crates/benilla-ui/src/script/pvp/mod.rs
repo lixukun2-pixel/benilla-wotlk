@@ -1,0 +1,540 @@
+//! `TogglePVP`, `SetPVP` and the honor bindings: the PvP window's honor pane, the inspect PvP
+//! tab, and the rank any unit frame can read off another player.
+//!
+//! The local player's counters are private descriptor fields the app pushes as a [`HonorState`];
+//! another player's arrive as a `MSG_INSPECT_HONOR_STATS` reply ([`InspectHonorData`]), whose
+//! presence is `HasInspectHonorData`. With nothing held every getter answers zeros at full width,
+//! as the reference reads zero-initialised slots ungated. In 3.3.5a `UnitPVPRank` (`0x611c40`)
+//! always returns 0.
+//!
+//! The internal rank (0 none, 1..=4 dishonorable, 5..=18 Scout or Private to High Warlord or
+//! Grand Marshal, 19 the racial "Leader") keys the `PVP_RANK_<rank>_<team>` GlobalStrings; the
+//! visual rank indexes the badge texture, and every conversion goes through [`visual_rank`].
+//!
+//! Rank titles are read off the VM's globals, which the install's `GlobalStrings.lua` fills: the
+//! key is `"PVP_RANK_%d_%d"` with team 0 Horde and 1 Alliance. There is no `PVP_RANK_0_*`, and the
+//! panes fall back to `NONE` on its nil.
+
+use mlua::{Lua, MultiValue, Value};
+
+use super::binding_abi::{number_arg, string_arg};
+
+/// The local player's honor snapshot, decoded by the app from the private 3.3.5a honor fields.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HonorState {
+    /// `PLAYER_FIELD_KILLS` low half: today's honorable kills (`GetPVPSessionStats`, `0x611a20`).
+    pub today_hk: u16,
+    /// `PLAYER_FIELD_TODAY_CONTRIBUTION`: today's honor.
+    pub today_honor: u32,
+    /// `PLAYER_FIELD_KILLS` high half: yesterday's honorable kills (`0x611ad0`).
+    pub yesterday_hk: u16,
+    /// `PLAYER_FIELD_YESTERDAY_CONTRIBUTION`.
+    pub yesterday_honor: u32,
+    /// `PLAYER_FIELD_LIFETIME_HONORABLE_KILLS` (`0x611b80`).
+    pub lifetime_hk: u32,
+    /// `PLAYER_FIELD_BYTES` byte 3: the highest lifetime rank, internal scale. Carried raw: only
+    /// `GetPVPLifetimeStats` hides a value below 5.
+    pub highest_rank: u8,
+    /// `PLAYER_FIELD_HONOR_CURRENCY` and `_ARENA_CURRENCY`, the point balances.
+    pub honor_currency: u32,
+    pub arena_currency: u32,
+}
+
+/// The honor-point cap `GetHonorCurrency` answers second (`0x60fc40`).
+const HONOR_CURRENCY_MAX: f64 = 75_000.0;
+/// The arena-point cap `GetArenaCurrency` answers second (`0x60fcc0`).
+const ARENA_CURRENCY_MAX: f64 = 10_000.0;
+
+/// One `MSG_INSPECT_HONOR_STATS` reply as the app decoded it (`0x5e7a50`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct InspectHonorData {
+    /// The player the reply was for, the app's key; never returned to Lua.
+    pub guid: u64,
+    pub today_hk: u16,
+    pub today_honor: u32,
+    pub yesterday_hk: u16,
+    pub yesterday_honor: u32,
+    pub lifetime_hk: u32,
+    /// The reply's highest lifetime rank, `GetInspectHonorData`'s sixth return, unfiltered.
+    pub highest_rank: u8,
+}
+
+/// An inspected arena team as `MSG_INSPECT_ARENA_TEAMS` wrote it (`0x5e7b57`), joined with the cache when called (`0x5e8030`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct InspectArenaTeamWords {
+    pub team_id: u32,
+    pub rating: u32,
+    /// The reply's third to sixth words, in their order.
+    pub games: u32,
+    pub wins: u32,
+    pub played: u32,
+    pub personal_rating: u32,
+}
+
+impl super::UiScript {
+    /// A test's `TogglePVP` sends, made where no view has a wire, taken.
+    #[cfg(any(test, feature = "fixtures"))]
+    pub fn take_pvp_toggles(&mut self) -> u32 {
+        self.take_calls_where(|c| {
+            matches!(
+                c,
+                crate::script::ScriptCall::Send(crate::script::VerbSend::TogglePvp)
+            )
+            .then_some(())
+        })
+        .len() as u32
+    }
+
+    /// A test's `SetPVP` bytes, made where no view has a wire, taken.
+    #[cfg(any(test, feature = "fixtures"))]
+    pub fn take_pvp_sets(&mut self) -> Vec<u8> {
+        self.take_calls_where(|c| match c {
+            crate::script::ScriptCall::Send(crate::script::VerbSend::SetPvp(byte)) => Some(*byte),
+            _ => None,
+        })
+    }
+
+    /// A test's inspect honor reply, read where no view is lent; `Some` is latched.
+    #[cfg(any(test, feature = "fixtures"))]
+    pub fn set_inspect_honor(&mut self, data: Option<InspectHonorData>) {
+        self.model_mut().fixture_inspect_honor = data;
+    }
+
+    /// A rank's localized title for the app's `SMSG_PVP_CREDIT` chat line, `None` if missing or
+    /// empty. Gendered, unlike the pane's: the credit formatter resolves through the gendered
+    /// lookup (`0x50b7ab`). No range check, so rank 19 names "Leader"; `rank` is the signed
+    /// internal rank the credit carries (`0x50b78b`).
+    ///
+    /// The caller owns two facts: the gender is the local player's while the team is the victim's,
+    /// and a negative rank skips this lookup altogether (`0x50b717`).
+    pub fn pvp_rank_title(&self, rank: i32, team: u8, female: bool) -> Option<String> {
+        rank_title_gendered(
+            self.lua(),
+            RankTitle {
+                rank,
+                // Past `i8` names no key, the lookup's own miss.
+                team: i8::try_from(team).ok()?,
+                female,
+            },
+        )
+    }
+}
+
+/// Internal rank to visual rank: 5..=18 subtract 4, and 1..=4 subtract 5 to give -4..=-1. The
+/// server's `visualRank` negates instead (`HonorMgr.cpp:991`), so the two disagree on ranks 1..=4;
+/// this is the client's. Only 1..=18 reach it, as `GetPVPRankInfo` gates first.
+fn visual_rank(rank: i64) -> i64 {
+    if rank >= 5 {
+        rank - 4
+    } else {
+        rank - 5
+    }
+}
+
+/// Our honor block, read off the active player when called.
+fn honor(_lua: &Lua) -> Option<HonorState> {
+    crate::script::live::read_live(|l| l.honor()).flatten()
+}
+
+fn read(lua: &Lua) -> mlua::AppDataRef<'_, crate::script::ModelCell> {
+    lua.app_data_ref::<crate::script::ModelCell>()
+        .expect("model app_data")
+}
+
+/// The inspected honor cells and their latch, read at the call (`0x5e7780`, `0x5e77c0`); with
+/// no view lent, a test's reply.
+fn inspect_honor(lua: &Lua) -> (bool, InspectHonorData) {
+    crate::script::live::read_live(|l| l.inspect_honor())
+        .flatten()
+        .unwrap_or_else(|| {
+            let fixture = read(lua).fixture_inspect_honor;
+            (fixture.is_some(), fixture.unwrap_or_default())
+        })
+}
+
+/// A GlobalString off the VM's globals, `None` when absent or empty, as `GetPVPRankInfo` tests
+/// both.
+fn global_string(lua: &Lua, key: &str) -> Option<String> {
+    lua.globals()
+        .get::<Option<String>>(key)
+        .ok()
+        .flatten()
+        .filter(|s| !s.is_empty())
+}
+
+/// A unit's PvP team digit, the reference's tri-state from its race (`ChrRaces` to
+/// `FactionTemplate`, group mask `& 4` then `& 2`): 0 Horde, 1 Alliance, -1 no side; resolved by
+/// the app as [`UnitState::pvp_team`](super::UnitState). Not `faction_group`, the live faction
+/// template: a vmangos GM's template 35 has no side while his race keeps one. -1 misses every key.
+fn team_of(u: &super::UnitState) -> i64 {
+    i64::from(u.pvp_team)
+}
+
+/// `GetPVPRankInfo`'s second argument as a team digit, the engine's three-way dispatch: a number is
+/// the digit itself, truncated; a string is that unit's [`team_of`], or 0 if it names nothing or a
+/// non-player; anything else is the local player's, or 0 with no player. That 0 is the team
+/// register's initial value, so a miss names off the Horde list, as in the reference. An unknown
+/// token raises, as the reference does.
+fn team_arg(lua: &Lua, v: Value) -> mlua::Result<i64> {
+    // `lua_isnumber` before `lua_isstring`, which is what puts a numeric string on the number arm.
+    if let Some(n) = lua.coerce_number(v.clone())? {
+        return Ok(i64::from(n as i64 as i32));
+    }
+    let Some(token) = lua.coerce_string(v)? else {
+        // Absent, boolean or table: the local player.
+        let model = lua
+            .app_data_ref::<crate::script::ModelCell>()
+            .expect("model app_data");
+        return Ok(model.unit("player").map_or(0, |u| team_of(&u)));
+    };
+    let token = Some(token.to_str()?.to_owned());
+    let model = lua
+        .app_data_ref::<crate::script::ModelCell>()
+        .expect("model app_data");
+    Ok(token
+        .as_ref()
+        .and_then(|t| model.unit(t))
+        // The reference's player gate (`shr edx,4; test dl,1`), applied here unlike in
+        // `UnitPVPRank`: on this arm nothing else tells a creature, which has a race too, from a
+        // player.
+        .filter(|u| u.is_player)
+        .map_or(0, |u| team_of(&u)))
+}
+
+/// `PVP_RANK_<internal>_<team>`, ungendered: `GetPVPRankInfo`'s global-string lookup of
+/// `(key, -1, 0)`, so the panes show a female character the default title. Do not gender it: that
+/// would diverge from the reference.
+fn rank_title_ungendered(lua: &Lua, rank: i64, team: i64) -> Option<String> {
+    global_string(lua, &format!("PVP_RANK_{rank}_{team}"))
+}
+
+/// The `PVP_RANK_<rank>_<team>[_FEMALE]` inputs, kept together because the live lookup and the
+/// world-text pass's builder key on the same three.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct RankTitle {
+    /// Internal rank (`PLAYER_BYTES_3` byte 3 for `UnitPVPRank`, or the signed wire rank on
+    /// `SMSG_PVP_CREDIT` at `0x50b78b`); 19 is the racial "Leader" the keys still name.
+    pub rank: i32,
+    /// The team digit from the race: 0 Horde, 1 Alliance, -1 no side.
+    pub team: i8,
+    /// Female takes the `_FEMALE` twin and falls back to the base key.
+    pub female: bool,
+}
+
+/// The same title gendered: it passes 2 (male) or 3 (female) to the global-string lookup, which
+/// asks FrameXML's `GetText` to append `_FEMALE` for 3 (the engine never builds that key), and
+/// retries ungendered on a miss. The credit line's lookup.
+fn rank_title_gendered(lua: &Lua, title: RankTitle) -> Option<String> {
+    rank_title(&|key| global_string(lua, key), title)
+}
+
+/// [`rank_title_gendered`]'s key construction over a string lookup, so a caller with no VM (the
+/// world-text pass) resolves the same `_FEMALE` twin and fallback.
+pub(crate) fn rank_title(
+    lookup: &impl Fn(&str) -> Option<String>,
+    title: RankTitle,
+) -> Option<String> {
+    title
+        .female
+        .then(|| lookup(&format!("PVP_RANK_{}_{}_FEMALE", title.rank, title.team)))
+        .flatten()
+        .or_else(|| lookup(&format!("PVP_RANK_{}_{}", title.rank, title.team)))
+}
+
+/// Fill a two-`%s` C format string, the install's template (enUS `UNIT_PVP_NAME` is `"%s %s"`);
+/// `%%` is a literal `%` and any other specifier passes through. Deviation: a third `%s` gets an
+/// empty string, because the reference pushes two varargs and would read uninitialised stack.
+pub(super) fn format_two_strings(fmt: &str, a: &str, b: &str) -> String {
+    let mut out = String::with_capacity(fmt.len() + a.len() + b.len());
+    let mut args = [a, b].into_iter();
+    let mut chars = fmt.chars();
+    while let Some(c) = chars.next() {
+        if c != '%' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('s') => out.push_str(args.next().unwrap_or("")),
+            Some('%') => out.push('%'),
+            Some(other) => {
+                out.push('%');
+                out.push(other);
+            }
+            None => out.push('%'),
+        }
+    }
+    out
+}
+
+/// The unit's chosen title (`0x72a290`) with titles on, the name `UnitPVPName` and the unit
+/// tooltip's first line (`0x6219a0`) show: a player's chosen title filled with `name`, else `name`.
+pub(super) fn pvp_name(lua: &Lua, u: &super::UnitState, name: &str) -> String {
+    if !u.is_player {
+        return name.to_owned();
+    }
+    super::title::chosen_title_name(
+        super::title::live_title_row,
+        u.chosen_title,
+        u.sex == 3,
+        u.pvp_medal,
+        name,
+        |key| global_string(lua, key),
+    )
+    .unwrap_or_else(|| name.to_owned())
+}
+
+/// Register the PvP + honor globals.
+/// `PLAYER_FLAGS_PVP_TIMER`: the server's five-minute flag after PvP is turned off.
+pub const PLAYER_FLAGS_PVP_TIMER: u32 = 0x0004_0000;
+
+pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
+    let g = lua.globals();
+
+    // TogglePVP() (`0x516840`): the empty `CMSG_TOGGLE_PVP`; `SlashCmdList["PVP"]` calls it.
+    g.set(
+        "TogglePVP",
+        lua.create_function(|lua, ()| {
+            super::live::send_in_call(lua, crate::script::VerbSend::TogglePvp);
+            Ok(())
+        })?,
+    )?;
+
+    // GetPVPTimer() (`0x51bd00`): the toggle timer plus 1000 ms, 0 without the active player (`0x51bd34`).
+    g.set(
+        "GetPVPTimer",
+        lua.create_function(|_, ()| {
+            let timer = crate::script::live::read_live(|l| l.pvp_toggle_timer()).flatten();
+            Ok(timer.map_or(0.0, |t| f64::from(t.wrapping_add(1000))))
+        })?,
+    )?;
+
+    // IsPVPTimerRunning() (`0x51bd60`): `PLAYER_FLAGS_PVP_TIMER` (`0x40000`), 1 or nil.
+    g.set(
+        "IsPVPTimerRunning",
+        lua.create_function(|lua, ()| {
+            let model = read(lua);
+            let flags = model.unit("player").map_or(0, |u| u.player_flags);
+            Ok(super::binding_abi::flag(
+                flags & PLAYER_FLAGS_PVP_TIMER != 0,
+            ))
+        })?,
+    )?;
+
+    // SetPVP(state) (`0x5168b0`): the one-byte form, the number truncated to a byte and 0 for
+    // anything else; the unit menu's Enable/Disable PvP pass 1 and nil.
+    g.set(
+        "SetPVP",
+        lua.create_function(|lua, state: Option<Value>| {
+            let byte = match state.and_then(|v| lua.coerce_number(v).ok().flatten()) {
+                Some(n) => super::binding_abi::ftol(n) as u8,
+                None => 0,
+            };
+            super::live::send_in_call(lua, crate::script::VerbSend::SetPvp(byte));
+            Ok(())
+        })?,
+    )?;
+
+    // ── The self getters ─────────────────────────────────────────────────────────────────────
+    // Two values each and zeros with no player (`0x611a20`, `0x611ad0`, `0x611b80`).
+
+    g.set(
+        "GetPVPSessionStats",
+        lua.create_function(|lua, ()| {
+            let h = honor(lua).unwrap_or_default();
+            Ok((i64::from(h.today_hk), i64::from(h.today_honor)))
+        })?,
+    )?;
+
+    g.set(
+        "GetPVPYesterdayStats",
+        lua.create_function(|lua, ()| {
+            let h = honor(lua).unwrap_or_default();
+            Ok((i64::from(h.yesterday_hk), i64::from(h.yesterday_honor)))
+        })?,
+    )?;
+
+    // GetPVPLifetimeStats() → hk, highestRank; a rank below 5 answers 0 (`0x611bd3`).
+    g.set(
+        "GetPVPLifetimeStats",
+        lua.create_function(|lua, ()| {
+            let h = honor(lua).unwrap_or_default();
+            let highest = if h.highest_rank >= 5 {
+                h.highest_rank
+            } else {
+                0
+            };
+            Ok((i64::from(h.lifetime_hk), i64::from(highest)))
+        })?,
+    )?;
+
+    // GetPVPRankProgress() (`0x608560`): a constant 0 in 3.3.5a.
+    g.set("GetPVPRankProgress", lua.create_function(|_, ()| Ok(0.0))?)?;
+
+    // GetHonorCurrency() and GetArenaCurrency() → the balance and the cap, 0 with no player.
+    g.set(
+        "GetHonorCurrency",
+        lua.create_function(|lua, ()| {
+            let h = honor(lua).unwrap_or_default();
+            Ok((f64::from(h.honor_currency), HONOR_CURRENCY_MAX))
+        })?,
+    )?;
+    g.set(
+        "GetArenaCurrency",
+        lua.create_function(|lua, ()| {
+            let h = honor(lua).unwrap_or_default();
+            Ok((f64::from(h.arena_currency), ARENA_CURRENCY_MAX))
+        })?,
+    )?;
+
+    // GetPVPRankInfo(rank [, unit]) → rankName, rankNumber: the title and the visual rank for an
+    // internal rank, always two values; every failure answers `nil, 0`, which both panes turn into
+    // `NONE`. The reference accepts [1, 18], signed, so rank 19, "Leader", is refused although its
+    // GlobalStrings exist and the server sends it. The second argument is `team_arg`'s three-way
+    // dispatch.
+    g.set(
+        "GetPVPRankInfo",
+        lua.create_function(|lua, (rank, unit): (Value, Value)| {
+            let rank = i64::from(number_arg(
+                lua,
+                rank,
+                "Usage: GetPVPRankInfo(rank [, unit])",
+            )?);
+            let team = team_arg(lua, unit)?;
+            // The range gate first: outside [1, 18] no key is even built.
+            let name = if (1..=18).contains(&rank) {
+                rank_title_ungendered(lua, rank, team)
+            } else {
+                None
+            };
+            let Some(name) = name else {
+                return Ok(MultiValue::from_vec(vec![Value::Nil, Value::Integer(0)]));
+            };
+            Ok(MultiValue::from_vec(vec![
+                Value::String(lua.create_string(&name)?),
+                Value::Integer(visual_rank(rank)),
+            ]))
+        })?,
+    )?;
+
+    // UnitPVPRank(unit) (`0x611c40`): 3.3.5a has no current PvP rank; validates a string
+    // argument (raising `Usage: UnitPVPRank("unit")` otherwise) and always pushes 0.
+    g.set(
+        "UnitPVPRank",
+        lua.create_function(|lua, token: Value| {
+            let _ = string_arg(lua, token, "Usage: UnitPVPRank(\"unit\")")?;
+            Ok(0i64)
+        })?,
+    )?;
+
+    // UnitPVPName(unit) (`0x60e9a0`): the chosen title with titles on (`0x72a290`), a player's
+    // chosen title around the name and a medal line, else the plain name. No snapshot or an
+    // unresolved name answers nil.
+    g.set(
+        "UnitPVPName",
+        lua.create_function(|lua, token: Value| {
+            let token = Some(string_arg(lua, token, "Usage: UnitPVPName(\"unit\")")?);
+            let unit = {
+                let model = lua
+                    .app_data_ref::<crate::script::ModelCell>()
+                    .expect("model app_data");
+                token
+                    .as_ref()
+                    .and_then(|t| model.unit(t))
+                    .map(std::borrow::Cow::into_owned)
+            };
+            let Some(u) = unit else {
+                return Ok(Value::Nil);
+            };
+            let Some(name) = u.name.clone() else {
+                return Ok(Value::Nil);
+            };
+            let decorated = pvp_name(lua, &u, &name);
+            Ok(Value::String(lua.create_string(&decorated)?))
+        })?,
+    )?;
+
+    // ── The inspect half ─────────────────────────────────────────────────────────────────────
+
+    // RequestInspectHonorData() (`0x5eac90` -> `0x5e9140`): with no reply latched, none pending and
+    // a target held, `MSG_INSPECT_HONOR_STATS` and `MSG_INSPECT_ARENA_TEAMS` for the target and the
+    // pending latch, inside the call. Zero return values.
+    g.set(
+        "RequestInspectHonorData",
+        lua.create_function(|_, ()| {
+            crate::script::live::write_live(|l| l.request_inspect_honor());
+            Ok(())
+        })?,
+    )?;
+
+    // HasInspectHonorData() (`0x5e7780`) → 1 or nil: the reply's latch.
+    g.set(
+        "HasInspectHonorData",
+        lua.create_function(|lua, ()| Ok(super::binding_abi::flag(inspect_honor(lua).0)))?,
+    )?;
+
+    // GetInspectHonorData() (`0x5e77c0`) → todayHK, todayHonor, yesterdayHK, yesterdayHonor,
+    // lifetimeHK, lifetimeHighestRank: the cells as the last reply left them, with no latch check.
+    g.set(
+        "GetInspectHonorData",
+        lua.create_function(|lua, ()| {
+            let d = inspect_honor(lua).1;
+            Ok(MultiValue::from_vec(vec![
+                Value::Number(f64::from(d.today_hk)),
+                Value::Number(f64::from(d.today_honor)),
+                Value::Number(f64::from(d.yesterday_hk)),
+                Value::Number(f64::from(d.yesterday_honor)),
+                Value::Number(f64::from(d.lifetime_hk)),
+                Value::Number(f64::from(d.highest_rank)),
+            ]))
+        })?,
+    )?;
+
+    // GetInspectArenaTeamData(index) (`0x5e8030`): eighteen values, nothing for an empty slot or
+    // a team the cache has not answered.
+    g.set(
+        "GetInspectArenaTeamData",
+        lua.create_function(|lua, index: Value| {
+            let index = super::binding_abi::number_arg(
+                lua,
+                index,
+                "Usage: GetInspectArenaTeamData(index)",
+            )?;
+            // The 0-based slot below 3 with a team id, then the team cache's record, asked with
+            // the inspect callback on a miss (`0x5e8030`).
+            let Some((t, r)) = usize::try_from(index)
+                .ok()
+                .and_then(|i| i.checked_sub(1))
+                .filter(|&i| i < 3)
+                .and_then(|i| crate::script::live::write_live(|l| l.inspect_arena_team(i)))
+                .flatten()
+                .flatten()
+            else {
+                return Ok(MultiValue::new());
+            };
+            let n = |v: u32| Value::Number(f64::from(v as i32));
+            let rgb = |c: u32| {
+                [16, 8, 0].map(|s| Value::Number(f64::from((c >> s) & 0xFF) * 0.003_921_568_9))
+            };
+            let mut out = vec![
+                Value::String(lua.create_string(&r.name)?),
+                n(r.team_type),
+                n(t.rating),
+                n(t.games),
+                n(t.wins),
+                n(t.played),
+                n(t.personal_rating),
+            ];
+            out.extend(rgb(r.background_color));
+            out.push(n(r.emblem_style));
+            out.extend(rgb(r.emblem_color));
+            out.push(n(r.border_style));
+            out.extend(rgb(r.border_color));
+            Ok(MultiValue::from_vec(out))
+        })?,
+    )?;
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;

@@ -1,0 +1,716 @@
+//! A server path on the unit we drive (an `SMSG_MONSTER_MOVE` naming it: a charge, a taxi, a
+//! fear's run): built on the mover's own block (`0x73c8e0`), moved by its update (`0x6f09f0`,
+//! each step through the frame `0x762e00`) while the input yields to it (`0x5fa060`), and owed back
+//! as `CMSG_MOVE_SPLINE_DONE` when it ends or is put at its end (`0x6eae70` -> `0x71f210`).
+
+use crate::creature_anim::move_flags::MoveFlags;
+use benilla_assets::coords::bevy_to_wow;
+use benilla_movement::math::Vec3 as MVec3;
+use benilla_movement::spline::Path;
+use benilla_movement::world::FacetSource;
+use bevy::prelude::*;
+
+use crate::creature_anim::{move_flags, BodyTwist, MovementState};
+use crate::net::{
+    ClientCommand, DrivenCreate, DrivenMove, Embodied, GuidIndex, NetCommands, ObjectStore, Spline,
+    SplineStopped,
+};
+
+use super::driven::{self, Asked, Deck, VerbInput};
+use super::{movement_net, Player};
+
+/// The yaw of a pure-Y facing rotation, as the net bridge and `sample_splines` write it; Bevy yaw
+/// equals the WoW orientation, so this is both `face_yaw` and the wire orientation.
+pub(super) fn yaw_of(rotation: Quat) -> f32 {
+    rotation.to_euler(EulerRot::YXZ).0
+}
+
+/// What the path's frame needs from the world: the streamed facets, the transports and the
+/// other units a final facing may face.
+#[derive(bevy::ecs::system::SystemParam)]
+pub(super) struct RideWorld<'w, 's> {
+    facets: benilla_world::terrain_stream::WorldFacets<'w>,
+    transports: super::TransportQuery<'w, 's>,
+    index: Res<'w, GuidIndex>,
+    others: Query<'w, 's, &'static Transform, Without<Embodied>>,
+}
+
+impl RideWorld<'_, '_> {
+    /// Where the unit `guid` names stands, WoW axes.
+    fn target(&self, guid: u64) -> Option<MVec3> {
+        let t = self
+            .index
+            .0
+            .get(&guid)
+            .and_then(|&e| self.others.get(e).ok())?;
+        let [x, y, z] = bevy_to_wow(t.translation);
+        Some(MVec3::new(x, y, z))
+    }
+}
+
+/// Builds each monster move on the unit we drive onto its block, then runs the block's path for
+/// the frame and mirrors it into [`Player`] and the body; a path that ends or never starts is
+/// acked. Runs just before `control`, which yields to the ride (`Player::server_riding`).
+#[allow(clippy::type_complexity)] // a Bevy query's component tuple
+pub(super) fn drive_self_ride(
+    time: Res<Time>,
+    net: Res<NetCommands>,
+    mut commands: Commands,
+    mut player: ResMut<Player>,
+    mut moves: MessageReader<DrivenMove>,
+    mut created: MessageReader<DrivenCreate>,
+    world: RideWorld,
+    mut q: Query<
+        (
+            Entity,
+            &mut Transform,
+            Option<&Spline>,
+            Option<&SplineStopped>,
+            Option<&mut MovementState>,
+            Option<&mut BodyTwist>,
+            Option<&ObjectStore>,
+        ),
+        With<Embodied>,
+    >,
+) {
+    let now_ms = time.elapsed().as_millis() as u32;
+    // A free-fly detach abandons the ride (the server still ends it).
+    if player.detached {
+        moves.clear();
+        created.clear();
+        let p = &mut *player;
+        p.held_rides.clear();
+        if p.driven.path.take().is_some() {
+            p.driven.block.release_path();
+        }
+        p.server_riding = false;
+        return;
+    }
+    // Until we drive a body, a path is held, not lost: the server resumes a taxi in the packet
+    // after the world verify, while we still load.
+    let body = q.single_mut();
+    if !player.active || body.is_err() {
+        hold(&mut player, &mut created, &mut moves, now_ms);
+        return;
+    }
+    let Ok((entity, mut transform, spline, stopped, motion, twist, store)) = body else {
+        return;
+    };
+    let decks = driven::decks(&world.transports);
+    // A teleport since last frame voids the path and owes no ack: the server ignores a done while
+    // its teleport is pending, and mirroring the stale path would undo the snap.
+    if std::mem::take(&mut player.ride_abort) {
+        let p = &mut *player;
+        if p.driven.path.take().is_some() {
+            p.driven.block.release_path();
+        }
+        if spline.is_some() {
+            commands.entity(entity).remove::<Spline>();
+        }
+        if stopped.is_some() {
+            commands.entity(entity).remove::<SplineStopped>();
+        }
+        if p.server_riding {
+            p.server_riding = false;
+            p.move_flags = MoveFlags::empty();
+            p.airborne_since = None;
+            p.vel_y = 0.0;
+            p.horiz_vel = Vec3::ZERO;
+        }
+    }
+    let target = |g: u64| world.target(g);
+    let mut source = world.facets.source();
+    // Held paths first, each built as of its arrival, then this frame's.
+    hold(&mut player, &mut created, &mut moves, now_ms);
+    take_held(&mut player, &decks, &mut source, &target, &net);
+    let riding = player.driven.path.is_some();
+    if riding || player.server_riding {
+        let ghost = store.is_some_and(|s| s.0.player_flags() & 0x10 != 0);
+        ride_frame(
+            &mut player,
+            now_ms,
+            ghost,
+            &decks,
+            &mut source,
+            &target,
+            &net,
+        );
+        let p = &*player;
+        let b = &p.driven.block;
+        transform.translation = p.pos;
+        // A swimmer or flyer on its path draws its pitch (`0x71fd80` -> `0x719a90`); any other
+        // tilt is the block's floor normal, which a flying path banks (`0x98ca00`).
+        let afloat =
+            b.flags & (benilla_movement::flags::SWIMMING | benilla_movement::flags::FLYING) != 0;
+        transform.rotation = crate::creature_anim::smoothed_swim_rotation(
+            p.face_yaw,
+            if afloat { b.pitch } else { 0.0 },
+            0.0,
+        );
+        if let Some(mut motion) = motion {
+            motion.speed = b.move_speed(false) as f32;
+            motion.vertical_speed = p.vel_y;
+            motion.landed = false;
+            motion.flags = p.move_flags;
+            motion.stand_state = 0;
+        }
+        // Moving forward puts the body on the aim (the `flags & 0x2003` snap), so no
+        // counter-twist; `control`, the gap's normal owner, is parked behind the ride guard.
+        if let Some(mut twist) = twist {
+            twist.yaw_gap = 0.0;
+        }
+        if !player.server_riding && spline.is_some() {
+            commands.entity(entity).remove::<Spline>();
+        }
+        return;
+    }
+    // A vehicle seat's path, on the rider's legacy walk: mirrored, and acked at its end.
+    legacy_seat_ride(
+        &mut player,
+        &mut commands,
+        entity,
+        &transform,
+        spline,
+        stopped,
+        &net,
+    );
+}
+
+/// A path named on the unit we drive: our create's, or a monster move's.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum HeldRide {
+    Create(benilla_protocol::CreateSpline),
+    Move(DrivenMove),
+}
+
+/// Queues this frame's paths with their arrival time, creates ahead of moves as they are read.
+fn hold(
+    player: &mut Player,
+    created: &mut MessageReader<DrivenCreate>,
+    moves: &mut MessageReader<DrivenMove>,
+    now_ms: u32,
+) {
+    let held = &mut player.held_rides;
+    held.extend(
+        created
+            .read()
+            .map(|c| (now_ms, HeldRide::Create(c.0.clone()))),
+    );
+    held.extend(moves.read().map(|m| (now_ms, HeldRide::Move(m.clone()))));
+}
+
+/// Builds the held paths in arrival order, each as of its arrival time.
+fn take_held(
+    player: &mut Player,
+    decks: &[Deck],
+    world: &mut dyn FacetSource,
+    target: &dyn Fn(u64) -> Option<MVec3>,
+    net: &NetCommands,
+) {
+    for (at, ride) in std::mem::take(&mut player.held_rides) {
+        match ride {
+            HeldRide::Create(c) => {
+                // `0x6f1240`: our own create's path, as it copies any unit's.
+                let d = &mut player.driven;
+                let p = crate::net::created_path(&mut d.block, &c, at);
+                p.sync(&mut d.block);
+                d.path = Some(p);
+                d.input = VerbInput {
+                    walking: d.input.walking,
+                    ..VerbInput::default()
+                };
+            }
+            HeldRide::Move(m) => take_move(player, &m, at, decks, world, target, net),
+        }
+    }
+}
+
+/// A monster move on the unit we drive (`0x73c8e0`): the packet's transport forced on
+/// (`0x73c926`), the path built against the block and started, or the block put at its end; a
+/// path that does not start is dropped from our block and owed back at once (`0x6f11b0` ->
+/// `0x6eae70`).
+fn take_move(
+    player: &mut Player,
+    m: &DrivenMove,
+    now_ms: u32,
+    decks: &[Deck],
+    world: &mut dyn FacetSource,
+    target: &dyn Fn(u64) -> Option<MVec3>,
+    net: &NetCommands,
+) {
+    let d = &mut player.driven;
+    d.take_transport(m.transport.unwrap_or(0), decks);
+    let mut body = crate::net::UnitBody {
+        block: d.block,
+        path: d.path.take(),
+        lists: std::mem::take(&mut d.lists),
+        listed: true,
+        ..Default::default()
+    };
+    let fallback = m.target.map(|[x, y, z]| MVec3::new(x, y, z));
+    crate::net::body_monster_move(
+        &mut body,
+        m.start,
+        m.spline_id,
+        m.stop,
+        m.flags,
+        m.duration_ms,
+        &m.waypoints,
+        m.facing,
+        m.arc,
+        None,
+        now_ms,
+        |g| target(g).or(fallback),
+        world,
+    );
+    d.block = body.block;
+    d.lists = body.lists;
+    d.path = body.path;
+    super::move_trace::ride_built(m, d.path.as_ref(), &d.block);
+    if d.path.as_ref().is_some_and(Path::live) {
+        // `0x73d18b`: the input re-syncs onto the mover, whose path refuses its moves
+        // (`0x5fa060`); the keys it held are let go and taken up again when the path ends.
+        d.input = VerbInput {
+            walking: d.input.walking,
+            ..VerbInput::default()
+        };
+        player.server_riding = true;
+        return;
+    }
+    if let Some(p) = d.path.take() {
+        let b = driven::drop_path(&mut d.block);
+        player.server_riding = false;
+        mirror(player, decks);
+        send_done(net, player, p.id, &b, decks);
+    }
+}
+
+/// The path's frame: the block's update (`0x6f09f0`) plots it and moves the body; the block goes
+/// back into [`Player`], and a path that ran out is owed back (`0x6eae70`).
+fn ride_frame(
+    player: &mut Player,
+    now_ms: u32,
+    ghost: bool,
+    decks: &[Deck],
+    world: &mut dyn FacetSource,
+    target: &dyn Fn(u64) -> Option<MVec3>,
+    net: &NetCommands,
+) {
+    let mover = benilla_movement::query::Mover {
+        locally_controlled: true,
+        active_mover: true,
+        ghost,
+    };
+    let mut asked = Asked::default();
+    super::move_trace::block("in", now_ms, &player.driven.block);
+    player
+        .driven
+        .update(now_ms, world, mover, decks, &mut asked, target);
+    super::move_trace::block("out", now_ms, &player.driven.block);
+    super::move_trace::ride(now_ms, player.driven.path.as_ref(), &player.driven.block);
+    mirror(player, decks);
+    if let Some((id, b)) = asked.spline_done {
+        player.server_riding = false;
+        send_done(net, player, id, &b, decks);
+        // `0x71f280`: the input takes up the keys still held from the next frame.
+        let walking = player.driven.input.walking;
+        player.driven.input = VerbInput {
+            walking,
+            ..VerbInput::default()
+        };
+    } else {
+        player.server_riding = player.driven.path.is_some();
+    }
+}
+
+/// The block back into [`Player`]: the pose, the deck, the flags the stream and the animation
+/// read, the fall and the speed.
+fn mirror(p: &mut Player, decks: &[Deck]) {
+    let b = p.driven.block;
+    let bf = b.flags;
+    p.pos = p.driven.world_pos(decks);
+    p.face_yaw = p.driven.world_facing(decks);
+    p.model_yaw = p.face_yaw;
+    p.driven.wrote = Some((p.pos, p.face_yaw));
+    p.mover_pitch = b.pitch;
+    p.swimming = bf & benilla_movement::flags::SWIMMING != 0;
+    p.flying = bf & benilla_movement::flags::FLYING != 0;
+    let falling = bf & benilla_movement::flags::FALLING != 0;
+    p.airborne_since = None;
+    p.vel_y = if falling {
+        -(benilla_movement::fall::fall_speed(&b) as f32)
+    } else {
+        0.0
+    };
+    p.horiz_vel = Vec3::ZERO;
+    p.ride = decks
+        .iter()
+        .find(|d| d.guid == b.transport)
+        .map(|d| super::state::PlayerRide {
+            entity: d.entity,
+            guid: d.guid,
+            local_pos: benilla_assets::coords::wow_to_bevy([
+                b.position.x,
+                b.position.y,
+                b.position.z,
+            ]),
+            boat_yaw: d.yaw,
+        });
+    // The word the stream last sent stays the path's until `control` streams the stop the done
+    // leaves (`0x6eb2ae`).
+    if p.driven.path.is_some() {
+        p.move_flags = movement_net::outbound_flags(bf, b.transport != 0);
+    }
+}
+
+/// `CMSG_MOVE_SPLINE_DONE` for path `id` with the status the dropped path left (`0x71f210`).
+fn send_done(
+    net: &NetCommands,
+    p: &Player,
+    id: u32,
+    b: &benilla_movement::block::MoveBlock,
+    decks: &[Deck],
+) {
+    use benilla_movement::flags as bf;
+    let flags = movement_net::outbound_flags(b.flags, b.transport != 0);
+    let deck = decks.iter().find(|d| d.guid == b.transport);
+    let facing = b.facing + deck.map_or(0.0, |d| d.matrix.rows[0][1].atan2(d.matrix.rows[0][0]));
+    let transport = deck.map(|d| benilla_protocol::TransportPose {
+        guid: d.guid,
+        pos: benilla_protocol::wire::Vector3d {
+            x: b.position.x,
+            y: b.position.y,
+            z: b.position.z,
+        },
+        orientation: b.facing.rem_euclid(std::f32::consts::TAU),
+        seat: -1,
+    });
+    super::move_trace::ride_done(id, b);
+    let _ = net.0.send(ClientCommand::MoveSplineDone {
+        flags,
+        flags2: p.move_flags2(),
+        pos: bevy_to_wow(driven::world_of(b, decks)),
+        orientation: facing.rem_euclid(std::f32::consts::TAU),
+        pitch: if movement_net::pitches(flags, p.move_flags2()) {
+            b.pitch
+        } else {
+            0.0
+        },
+        fall_time: b.fall_time_ms,
+        jump: (b.flags & bf::FALLING != 0).then_some(benilla_protocol::JumpInfo {
+            zspeed: b.fall_velocity,
+            cos_angle: b.move_dir_2d.x,
+            sin_angle: b.move_dir_2d.y,
+            xy_speed: b.current_speed,
+        }),
+        transport,
+        spline_id: id,
+    });
+}
+
+/// A vehicle seat's path on the unit we drive, which the vehicle's rider walk still moves: its
+/// pose mirrored into [`Player`] each frame, and its end, or a stop with no walk, acked with the
+/// newest id.
+fn legacy_seat_ride(
+    player: &mut Player,
+    commands: &mut Commands,
+    entity: Entity,
+    transform: &Transform,
+    spline: Option<&Spline>,
+    stopped: Option<&SplineStopped>,
+    net: &NetCommands,
+) {
+    match spline {
+        Some(spline) => {
+            let yaw = yaw_of(transform.rotation);
+            player.pos = transform.translation;
+            player.face_yaw = yaw;
+            player.model_yaw = yaw;
+            player.server_riding = true;
+            player.ride_spline_id = spline.id;
+            player.move_flags = move_flags::FORWARD;
+        }
+        None if player.server_riding => {
+            player.pos = transform.translation;
+            player.face_yaw = yaw_of(transform.rotation);
+            player.model_yaw = player.face_yaw;
+            player.server_riding = false;
+            player.move_flags = MoveFlags::empty();
+            player.airborne_since = None;
+            player.vel_y = 0.0;
+            player.horiz_vel = Vec3::ZERO;
+            let spline_id = stopped.map_or(player.ride_spline_id, |s| s.0);
+            if stopped.is_some() {
+                commands.entity(entity).remove::<SplineStopped>();
+            }
+            seat_done(
+                net,
+                player,
+                bevy_to_wow(player.pos),
+                player.face_yaw,
+                spline_id,
+            );
+        }
+        None if stopped.is_some() => {
+            let id = stopped.expect("checked above").0;
+            commands.entity(entity).remove::<SplineStopped>();
+            seat_done(
+                net,
+                player,
+                bevy_to_wow(transform.translation),
+                yaw_of(transform.rotation),
+                id,
+            );
+        }
+        None => {}
+    }
+}
+
+/// The seat path's `CMSG_MOVE_SPLINE_DONE`, at rest.
+fn seat_done(net: &NetCommands, p: &Player, pos: [f32; 3], facing: f32, id: u32) {
+    let _ = net.0.send(ClientCommand::MoveSplineDone {
+        flags: MoveFlags::empty(),
+        flags2: p.move_flags2(),
+        pos,
+        orientation: facing,
+        pitch: p.wire_pitch(),
+        fall_time: 0,
+        jump: None,
+        transport: None,
+        spline_id: id,
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use benilla_movement::math::{Bounds, Facet, Plane};
+
+    /// A floor at z = 0 under the whole test.
+    fn floor(_: &Bounds, _: &Bounds, _: u32, f: &mut Vec<Facet>, i: &mut Vec<u64>) -> bool {
+        f.push(Facet {
+            plane: Plane::new(MVec3::new(0.0, 0.0, 1.0), 0.0),
+            v: [
+                MVec3::new(-1000.0, -1000.0, 0.0),
+                MVec3::new(1000.0, -1000.0, 0.0),
+                MVec3::new(0.0, 1000.0, 0.0),
+            ],
+        });
+        i.push(1);
+        true
+    }
+
+    /// Our body standing at `at` on the floor, its clock at 1000 ms.
+    fn standing(at: MVec3) -> Player {
+        let mut p = Player {
+            active: true,
+            ..Default::default()
+        };
+        let b = &mut p.driven.block;
+        b.run_speed = 7.0;
+        b.walk_speed = 2.5;
+        b.run_back_speed = 4.5;
+        b.collision_radius = 0.3;
+        b.collision_height = 2.0;
+        b.step_height = 1.0;
+        b.turn_rate = std::f32::consts::PI;
+        b.position = at;
+        b.update_anchors(false);
+        p.driven.last_ms = Some(1000);
+        p
+    }
+
+    fn path(id: u32, start: [f32; 3], to: [f32; 3], duration_ms: u32) -> DrivenMove {
+        DrivenMove {
+            transport: None,
+            start,
+            spline_id: id,
+            stop: false,
+            flags: 0,
+            duration_ms,
+            waypoints: vec![to],
+            facing: benilla_protocol::MonsterMoveFacing::None,
+            target: None,
+            arc: None,
+        }
+    }
+
+    fn take(p: &mut Player, m: &DrivenMove, net: &NetCommands) {
+        let mut world = floor;
+        take_move(p, m, 1000, &[], &mut world, &|_| None, net);
+    }
+
+    fn net() -> (NetCommands, crossbeam_channel::Receiver<ClientCommand>) {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        (NetCommands(tx), rx)
+    }
+
+    fn done_of(
+        rx: &crossbeam_channel::Receiver<ClientCommand>,
+    ) -> Option<(u32, [f32; 3], MoveFlags)> {
+        rx.try_iter().find_map(|c| match c {
+            ClientCommand::MoveSplineDone {
+                spline_id,
+                pos,
+                flags,
+                ..
+            } => Some((spline_id, pos, flags)),
+            _ => None,
+        })
+    }
+
+    /// The path runs on the block, the input yields to it, and its end drops it and acks it
+    /// with the stopped status (`0x6eb0b0` -> `0x6eae70` -> `0x71f210`).
+    #[test]
+    fn a_path_walks_the_block_and_its_end_is_acked_once() {
+        let (net, rx) = net();
+        let mut p = standing(MVec3::new(0.0, 0.0, 0.0));
+        p.driven.input.fwd = 1;
+        take(&mut p, &path(7, [0.0; 3], [10.0, 0.0, 0.0], 2000), &net);
+        assert!(p.server_riding && p.driven.path.as_ref().is_some_and(Path::live));
+        assert_eq!(p.driven.input.fwd, 0, "the held key is let go to the path");
+        assert_eq!(p.driven.block.flags & benilla_movement::flags::FORWARD, 1);
+        let mut world = floor;
+        let mut t = 1000;
+        while p.server_riding {
+            t += 100;
+            ride_frame(&mut p, t, false, &[], &mut world, &|_| None, &net);
+            assert!(t < 4000, "the path ends");
+        }
+        let (id, pos, flags) = done_of(&rx).expect("the end is acked");
+        assert_eq!(id, 7);
+        assert!(
+            (pos[0] - 10.0).abs() < 1e-3 && pos[1].abs() < 1e-3,
+            "{pos:?}"
+        );
+        assert!(
+            !flags.intersects(move_flags::FORWARD),
+            "the done carries the stop"
+        );
+        assert!(p.driven.path.is_none() && p.driven.block.spline.is_none());
+        // The stream's word is still the path's, so `control` streams the stop next.
+        assert!(p.move_flags.intersects(move_flags::FORWARD));
+        ride_frame(&mut p, t + 100, false, &[], &mut world, &|_| None, &net);
+        assert!(done_of(&rx).is_none(), "acked once");
+    }
+
+    /// A path that arrives before we drive is built as of its arrival: a taxi the server resumes
+    /// while we load is ridden from where it stands at the seat, not restarted (`0x73c8e0`).
+    #[test]
+    fn a_path_held_before_the_seat_runs_from_its_arrival() {
+        let (net, rx) = net();
+        let mut p = standing(MVec3::new(0.0, 0.0, 0.0));
+        p.held_rides.push((
+            1000,
+            HeldRide::Move(path(3, [0.0; 3], [10.0, 0.0, 0.0], 2000)),
+        ));
+        let mut world = floor;
+        take_held(&mut p, &[], &mut world, &|_| None, &net);
+        assert!(p.held_rides.is_empty());
+        assert!(p.server_riding && p.driven.path.as_ref().is_some_and(Path::live));
+        // Seated 800 ms after it arrived: 800 of its 2000 ms are already behind it.
+        ride_frame(&mut p, 1800, false, &[], &mut world, &|_| None, &net);
+        assert!(
+            (p.driven.block.position.x - 4.0).abs() < 0.05,
+            "{:?}",
+            p.driven.block.position
+        );
+        assert!(done_of(&rx).is_none());
+    }
+
+    /// A body short of the path's start by under a yard walks from its own foot on the path, not
+    /// from the packet's start (`0x7180c0`).
+    #[test]
+    fn a_path_starts_where_the_body_stands_on_it() {
+        let (net, _rx) = net();
+        let mut p = standing(MVec3::new(2.0, 0.3, 0.0));
+        take(&mut p, &path(1, [0.0; 3], [10.0, 0.0, 0.0], 2000), &net);
+        let c = &p.driven.path.as_ref().expect("a path").curve;
+        assert_eq!(c.points[1], MVec3::new(2.0, 0.0, 0.0));
+    }
+
+    /// A charge faster than four times the run speed runs at the cap (`0x73cfbe`).
+    #[test]
+    fn a_fast_path_is_slowed_to_the_cap() {
+        let (net, _rx) = net();
+        let mut p = standing(MVec3::new(0.0, 0.0, 0.0));
+        // 42 yd in 1000 ms on a 7 yd/s runner: 28 yd/s, 1500 ms.
+        take(&mut p, &path(1, [0.0; 3], [42.0, 0.0, 0.0], 1000), &net);
+        assert_eq!(p.driven.path.as_ref().expect("a path").duration_ms, 1500);
+    }
+
+    /// A stop where the body stands, or a path too short to walk, ends at once and is acked in
+    /// the same handler (`0x6f11b0` -> `0x6eae70`).
+    #[test]
+    fn a_path_that_does_not_start_is_acked_at_once() {
+        let (net, rx) = net();
+        let mut p = standing(MVec3::new(0.0, 0.0, 0.0));
+        let mut stop = path(3, [0.5, 0.0, 0.0], [0.0; 3], 0);
+        stop.stop = true;
+        take(&mut p, &stop, &net);
+        assert_eq!(done_of(&rx).map(|d| d.0), Some(3));
+        assert!(!p.server_riding && p.driven.path.is_none());
+        take(&mut p, &path(4, [0.0; 3], [0.1, 0.0, 0.0], 100), &net);
+        assert_eq!(
+            done_of(&rx).map(|d| d.0),
+            Some(4),
+            "a 0.1 yd path is not walked"
+        );
+    }
+
+    /// Our create's path on a block that never moves, as AzerothCore sends a vehicle exit the
+    /// character never finished (logged back in after closing the client in a seat):
+    /// `SPLINE_ENABLED` alone and a 1 ms exit at 0 ms. The update takes the still body off the
+    /// movers list, which stops the path and acks it (`0x6f0b74` -> `0x6eaf50` -> `0x6eae70`),
+    /// so the input takes the body back; nothing plots it, so it would otherwise hold for good.
+    #[test]
+    fn a_created_path_on_a_still_block_is_stopped_and_acked() {
+        let (net, rx) = net();
+        let mut p = standing(MVec3::new(5.0, 5.0, 0.0));
+        let at = [5.0, 5.0, 0.0];
+        let exit = benilla_protocol::CreateSpline {
+            path: vec![at, at],
+            id: 969_546_607,
+            time_passed_ms: 0,
+            duration_ms: 1,
+            flying: false,
+            cyclic: false,
+            enter_cycle: false,
+            duration_mods: [1.0, 1.0],
+            phantoms: [at, at],
+            run_mode: true,
+            arc: None,
+            facing_fixed: false,
+            falling: false,
+            final_facing: benilla_protocol::MonsterMoveFacing::Angle(2.1),
+            catmull_rom: false,
+            flags: 0x0102_0000,
+            effect_start_ms: 0,
+        };
+        p.held_rides.push((1000, HeldRide::Create(exit)));
+        let mut world = floor;
+        take_held(&mut p, &[], &mut world, &|_| None, &net);
+        assert!(p.driven.path.as_ref().is_some_and(Path::live));
+        assert_eq!(
+            p.driven.block.flags & benilla_movement::flags::KEEPS_LISTED,
+            0
+        );
+        ride_frame(&mut p, 1100, false, &[], &mut world, &|_| None, &net);
+        assert_eq!(done_of(&rx).map(|d| d.0), Some(969_546_607));
+        assert!(!p.server_riding, "the input has the body again");
+        assert!(p.driven.path.is_none() && p.driven.block.spline.is_none());
+        ride_frame(&mut p, 1200, false, &[], &mut world, &|_| None, &net);
+        assert!(done_of(&rx).is_none(), "acked once");
+    }
+
+    /// A new path in flight replaces the old with no ack for it (`0x6eb680` -> `0x6eaf50`).
+    #[test]
+    fn a_new_path_replaces_the_old_without_an_ack() {
+        let (net, rx) = net();
+        let mut p = standing(MVec3::new(0.0, 0.0, 0.0));
+        take(&mut p, &path(1, [0.0; 3], [10.0, 0.0, 0.0], 2000), &net);
+        take(&mut p, &path(2, [0.0; 3], [0.0, 10.0, 0.0], 2000), &net);
+        assert!(done_of(&rx).is_none());
+        assert_eq!(p.driven.path.as_ref().map(|p| p.id), Some(2));
+    }
+}

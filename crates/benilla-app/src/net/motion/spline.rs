@@ -1,0 +1,1666 @@
+//! The server-authored path walk ([`Spline`], `SMSG_MONSTER_MOVE`): the descriptor the animation
+//! reads, and the pose of a deck path or a body the movement layer does not move.
+
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
+
+use benilla_assets::coords::{bevy_to_wow, wow_to_bevy};
+use benilla_protocol::{CreateSpline, EntityKind, MonsterMoveFacing, SplineArc, SplineCycle};
+use bevy::prelude::*;
+
+use crate::entities::CollisionHeight;
+use crate::player::swim_enter_depth;
+
+use super::super::{NetEntity, ObjectStore};
+
+/// A server-dictated path (`SMSG_MONSTER_MOVE`) in raw WoW coordinates, walked at constant speed
+/// over `duration` from `start`; present only while the unit is on it. Sparse, as it comes and
+/// goes with every path.
+#[derive(Component, Debug, Clone)]
+#[component(storage = "SparseSet")]
+pub(crate) struct Spline {
+    pub(crate) points: Vec<[f32; 3]>,
+    pub(crate) start: Instant,
+    pub(crate) duration: Duration,
+    /// The server's spline id, echoed in `CMSG_MOVE_SPLINE_DONE` when the spline drives our own
+    /// body; the server accepts only its newest id (vmangos `MovementHandler.cpp:807`).
+    pub(crate) id: u32,
+    /// The `FLYING` bit was clear: a walk, drawn level; a flying path takes its attitude.
+    pub(crate) grounded: bool,
+    /// The transport of a deck path (`SMSG_MONSTER_MOVE_TRANSPORT`), whose points are deck-local:
+    /// sampled into the rider's [`crate::transport::TransportRider`] pose.
+    pub(crate) deck: Option<u64>,
+    /// `SPLINEFLAG_PARABOLIC`: the jump arc over the path, airborne from its effect start
+    /// (`0x98ca00`), off the terrain and in the Fall or Jump special.
+    pub(crate) arc: Option<SplineArc>,
+    /// `SPLINEFLAG_ORIENTATION_FIXED` (`0x4000`): the facing is not taken from the path tangent
+    /// (`0x98cbd8`), so a knockback flies backwards.
+    pub(crate) facing_fixed: bool,
+    /// `SPLINEFLAG_FALLING` (`0x200`), with the Z the drop starts from: the unit's own Z when the
+    /// path lands, where 12340 keeps an older fall start (`0x98838a`; `docs/DEVIATIONS.md`, "Bugs
+    /// in 12340"). Z drops from it by the fall curve from rest and stops at the end's
+    /// (`0x987d20`) and the facing stays (`0x98ca00`).
+    pub(crate) fall_from: Option<f32>,
+    /// Catmull-Rom evaluation, else straight segments: `flags & 0x42000` (`0x6f15c3`, `0x98c7b0`).
+    pub(crate) catmull_rom: bool,
+    /// The facing the unit takes when the walk ends (`0x6eb0b0`'s done branch).
+    pub(crate) end_facing: MonsterMoveFacing,
+    /// `SPLINEFLAG_CYCLIC`: the walk loops ([`Spline::wrap`]) and never ends; `None` runs once.
+    pub(crate) cycle: Option<Cycle>,
+}
+
+/// A looping [`Spline`]'s state (`0x98ca00`).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Cycle {
+    /// `SPLINEFLAG_ENTER_CYCLE`: the first wrap drops the path's entry (`0x98c940`).
+    pub(crate) enter: bool,
+    /// The Catmull-Rom control before the path; without one the first point doubles.
+    pub(crate) lead: Option<[f32; 3]>,
+    /// The Catmull-Rom control past the path; without one the last point doubles.
+    pub(crate) tail: Option<[f32; 3]>,
+    /// The running lap's duration modifier (`spline+0x204`).
+    pub(crate) duration_mod: f32,
+    /// The next lap's, adopted at the wrap (`spline+0x208`).
+    pub(crate) duration_mod_next: f32,
+}
+
+impl From<SplineCycle> for Cycle {
+    fn from(c: SplineCycle) -> Self {
+        Self {
+            enter: c.enter,
+            lead: None,
+            tail: c.tail,
+            duration_mod: 1.0,
+            duration_mod_next: 1.0,
+        }
+    }
+}
+
+/// The id of a spline the server ended with a stop, owed in `CMSG_MOVE_SPLINE_DONE`. vmangos arms
+/// the pending ack for a player or a player-possessed unit (`MoveSplineInit.cpp:131`,
+/// `Unit.cpp:9325`) and drops every movement packet from it until an ack carries this id, not the
+/// interrupted path's (`MovementHandler.cpp:295`). [`crate::player::server_ride`] consumes it.
+#[derive(Component, Debug, Clone, Copy)]
+pub(crate) struct SplineStopped(pub(crate) u32);
+
+impl Spline {
+    /// Average speed in yd/s (path length over duration); [`crate::creature_anim`] picks Walk or
+    /// Run from it.
+    pub(crate) fn speed(&self) -> f32 {
+        let length: f32 = self
+            .points
+            .windows(2)
+            .map(|w| {
+                let (dx, dy, dz) = (w[1][0] - w[0][0], w[1][1] - w[0][1], w[1][2] - w[0][2]);
+                (dx * dx + dy * dy + dz * dz).sqrt()
+            })
+            .sum();
+        length / self.lap().as_secs_f32().max(1e-3)
+    }
+
+    /// One lap's length: the duration under its modifier, rounded to ms (`0x98ca5b`).
+    pub(crate) fn lap(&self) -> Duration {
+        match &self.cycle {
+            Some(c) => {
+                let ms = self.duration.as_millis() as f32 * c.duration_mod;
+                Duration::from_millis((ms + 0.5) as u64)
+            }
+            None => self.duration,
+        }
+    }
+
+    /// Whether the walk is over: no lap left, or a one-shot past its lap (`0x98ca97`, `0x98cac7`).
+    fn finished(&self, now: Instant) -> bool {
+        let lap = self.lap();
+        lap.is_zero() || (self.cycle.is_none() && now.saturating_duration_since(self.start) >= lap)
+    }
+
+    /// Runs off the laps `now` has passed, each adopting the next modifier (`0x98cad5`).
+    pub(super) fn wrap(&mut self, now: Instant) {
+        loop {
+            let lap = self.lap();
+            if lap.is_zero() || now.saturating_duration_since(self.start) < lap {
+                return;
+            }
+            self.start += lap;
+            let Some(cycle) = self.cycle.as_mut() else {
+                return;
+            };
+            // The entry drops out, the point before the new start its lead, both modifiers at 1.
+            if std::mem::take(&mut cycle.enter) {
+                cycle.duration_mod_next = 1.0;
+                if self.points.len() > 2 {
+                    self.points.remove(0);
+                    cycle.lead = Some(self.points[self.points.len() - 2]);
+                }
+            }
+            cycle.duration_mod = std::mem::replace(&mut cycle.duration_mod_next, 1.0);
+        }
+    }
+
+    /// `SMSG_FLIGHT_SPLINE_SYNC`: the next lap's modifier, toward the server (`0x98b5d0`).
+    pub(crate) fn sync_next_lap(&mut self, progress: f32, now: Instant) {
+        let elapsed_ms = now.saturating_duration_since(self.start).as_secs_f32() * 1000.0;
+        let duration_ms = self.duration.as_millis() as f32;
+        if let Some(cycle) = self.cycle.as_mut() {
+            cycle.duration_mod_next =
+                next_lap_modifier(progress, elapsed_ms, duration_ms, cycle.duration_mod);
+        }
+    }
+
+    /// Elapsed over the lap, clamped to `0..=1`; past a cyclic lap's end it reads on (`0x98ccc2`).
+    fn progress(&self, now: Instant) -> f32 {
+        let t = now.saturating_duration_since(self.start).as_secs_f32()
+            / self.lap().as_secs_f32().max(1e-3);
+        let t = if self.cycle.is_some() && t > 1.0 {
+            t - 1.0
+        } else {
+            t
+        };
+        t.clamp(0.0, 1.0)
+    }
+
+    /// The arc's height over the path at `now` (`0x987d20`): `(T − s)·a/2·e −
+    /// a/2·e²`, `e` the seconds past the effect start `s`, zero outside it.
+    fn arc_height(&self, now: Instant) -> f32 {
+        let Some((e, arc)) = self.arc_elapsed(now) else {
+            return 0.0;
+        };
+        let a = arc.vertical_acceleration;
+        (self.arc_span(arc) * a * 0.5 - 0.5 * a * e) * e
+    }
+
+    /// The seconds the arc has flown at `now`, while it flies: past its effect start, before the
+    /// path's end.
+    fn arc_elapsed(&self, now: Instant) -> Option<(f32, SplineArc)> {
+        let arc = self.arc?;
+        let t = now.saturating_duration_since(self.start);
+        let start = Duration::from_millis(u64::from(arc.effect_start_ms));
+        (t > start && t < self.duration).then(|| ((t - start).as_secs_f32(), arc))
+    }
+
+    /// The arc's flight time `T − s` in seconds.
+    fn arc_span(&self, arc: SplineArc) -> f32 {
+        self.duration.as_secs_f32() - arc.effect_start_ms as f32 * 0.001
+    }
+
+    /// A falling path's Z at `now` (`0x987d20`): the fall start's Z less the fall from rest
+    /// ([`fall_distance`]), never below the end's; the path's own Z at the first instant and past
+    /// the end, as the reference returns its input there. `None` for any other path.
+    fn fall_z(&self, now: Instant) -> Option<f32> {
+        let from = self.fall_from?;
+        let last = self.points.last()?;
+        let t = now.saturating_duration_since(self.start);
+        if t.is_zero() || t >= self.duration {
+            return None;
+        }
+        Some((from - fall_distance(t.as_secs_f32())).max(last[2]))
+    }
+
+    /// Whether a falling path is still above its end: the reference marks the path done once Z
+    /// meets the end (`0x98ca00`).
+    pub(crate) fn falling_in_air(&self, now: Instant) -> bool {
+        let end = self.points.last().map(|p| p[2]);
+        self.fall_z(now).zip(end).is_some_and(|(z, end)| z > end)
+    }
+
+    /// The vertical speed (yd/s, up, so negative) of a falling path still above its end: the
+    /// fall from rest (`0x986f00`), `g·t` up to terminal speed. `None` once landed or for any
+    /// other path.
+    pub(crate) fn fall_vertical_speed(&self, now: Instant) -> Option<f32> {
+        use crate::player::{GRAVITY, TERMINAL_VELOCITY};
+        if !self.falling_in_air(now) {
+            return None;
+        }
+        let t = now.saturating_duration_since(self.start).as_secs_f32();
+        Some(-(GRAVITY * t).min(TERMINAL_VELOCITY))
+    }
+
+    /// The vertical speed (yd/s, up) while the arc flies, else `None`: the reference's in-air bit
+    /// (`0x6e96c0`), which keeps the unit falling for the animation and off the terrain.
+    pub(crate) fn airborne(&self, now: Instant) -> Option<f32> {
+        let (e, arc) = self.arc_elapsed(now)?;
+        let a = arc.vertical_acceleration;
+        Some(self.arc_span(arc) * a * 0.5 - a * e)
+    }
+
+    /// Elapsed over duration, clamped to `0..=1`; the inspector's motion line reads it.
+    pub(crate) fn elapsed_frac(&self) -> f32 {
+        self.progress(Instant::now())
+    }
+
+    /// Raw-WoW position, facing (`None` when vertical) and pitch `asin(dz/len)` at `now`, at
+    /// constant speed. Segments are located by chord length here in both modes; the reference uses
+    /// the chord on a linear path only and a Catmull-Rom segment's length in 20 steps. The evaluator
+    /// lerps a linear path and runs a uniform Catmull-Rom on a [`Spline::catmull_rom`] one.
+    pub(crate) fn sample(&self, now: Instant) -> ([f32; 3], Option<f32>, f32) {
+        let pts = self.points.as_slice();
+        if pts.len() < 2 {
+            return (pts.first().copied().unwrap_or([0.0; 3]), None, 0.0);
+        }
+        let seg = |a: [f32; 3], b: [f32; 3]| {
+            let (dx, dy, dz) = (b[0] - a[0], b[1] - a[1], b[2] - a[2]);
+            (dx * dx + dy * dy + dz * dz).sqrt()
+        };
+        let lengths: Vec<f32> = pts.windows(2).map(|w| seg(w[0], w[1])).collect();
+        let total: f32 = lengths.iter().sum();
+        if total <= f32::EPSILON {
+            return (pts[0], None, 0.0);
+        }
+        let ends = self.cycle.as_ref().map_or([None; 2], |c| [c.lead, c.tail]);
+        let mut want = self.progress(now) * total;
+        for (i, &len) in lengths.iter().enumerate() {
+            if want <= len || i + 1 == lengths.len() {
+                let t = if len > f32::EPSILON {
+                    (want / len).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let (pos, dir) = if !self.catmull_rom {
+                    let (a, b) = (pts[i], pts[i + 1]);
+                    let pos = [
+                        a[0] + (b[0] - a[0]) * t,
+                        a[1] + (b[1] - a[1]) * t,
+                        a[2] + (b[2] - a[2]) * t,
+                    ];
+                    let dir = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+                    (pos, dir)
+                } else {
+                    catmull_rom(pts, ends, i, t)
+                };
+                let (dx, dy, dz) = (dir[0], dir[1], dir[2]);
+                // A falling path keeps the facing, as a fixed one does (`0x98ca00`).
+                let facing =
+                    (!self.facing_fixed && self.fall_from.is_none() && dx * dx + dy * dy > 1e-6)
+                        .then(|| dy.atan2(dx));
+                let z = self.fall_z(now).unwrap_or(pos[2] + self.arc_height(now));
+                let pos = [pos[0], pos[1], z];
+                let dlen = (dx * dx + dy * dy + dz * dz).sqrt();
+                let pitch = if dlen > f32::EPSILON {
+                    (dz / dlen).clamp(-1.0, 1.0).asin()
+                } else {
+                    0.0
+                };
+                return (pos, facing, pitch);
+            }
+            want -= len;
+        }
+        (*pts.last().unwrap(), None, 0.0)
+    }
+
+    /// The flying `(pitch, bank)` in radians: pitch is the tangent's climb; bank is
+    /// `2·sign(cross)·acos(t̂·d̂)` between the XY tangent and the XY direction to the point 1000 ms
+    /// ahead (0 under the `2.384e-7` eps), held to ±π/2 (`0x98ca00` through `0x482940`),
+    /// unsmoothed. Only a walk the movement layer does not move reads it.
+    pub(crate) fn flight_attitude(&self, now: Instant) -> (f32, f32) {
+        let (pos, facing, pitch) = self.sample(now);
+        let Some(f) = facing else {
+            return (pitch, 0.0);
+        };
+        let (look, ..) = self.sample(now + Duration::from_millis(1000));
+        let (dx, dy) = (look[0] - pos[0], look[1] - pos[1]);
+        let dlen = (dx * dx + dy * dy).sqrt();
+        if dlen <= 2.384e-7 {
+            return (pitch, 0.0);
+        }
+        let (tx, ty) = (f.cos(), f.sin());
+        let (ux, uy) = (dx / dlen, dy / dlen);
+        let dot = (tx * ux + ty * uy).clamp(-1.0, 1.0);
+        let cross = tx * uy - ty * ux;
+        let theta = if cross < 0.0 { -dot.acos() } else { dot.acos() } * 2.0;
+        let bank = theta.clamp(-std::f32::consts::FRAC_PI_2, std::f32::consts::FRAC_PI_2);
+        (pitch, bank)
+    }
+}
+
+/// How far a body falls from rest in `t` seconds (`0x986f00` with no start speed): `g/2·t²` up to
+/// terminal speed, then linear at it.
+fn fall_distance(t: f32) -> f32 {
+    use crate::player::{GRAVITY, TERMINAL_VELOCITY};
+    if GRAVITY * t > TERMINAL_VELOCITY {
+        let accel = TERMINAL_VELOCITY / GRAVITY;
+        return TERMINAL_VELOCITY * (t - accel) + 0.5 * GRAVITY * accel * accel;
+    }
+    0.5 * GRAVITY * t * t
+}
+
+/// Uniform Catmull-Rom position and tangent on `pts[i] → pts[i+1]`; a missing end control doubles.
+fn catmull_rom(
+    pts: &[[f32; 3]],
+    ends: [Option<[f32; 3]>; 2],
+    i: usize,
+    u: f32,
+) -> ([f32; 3], [f32; 3]) {
+    let p0 = match i {
+        0 => ends[0].unwrap_or(pts[0]),
+        _ => pts[i - 1],
+    };
+    let p1 = pts[i];
+    let p2 = pts[i + 1];
+    let p3 = pts
+        .get(i + 2)
+        .copied()
+        .or(ends[1])
+        .unwrap_or(pts[pts.len() - 1]);
+    let (u2, u3) = (u * u, u * u * u);
+    let mut pos = [0.0f32; 3];
+    let mut dir = [0.0f32; 3];
+    for a in 0..3 {
+        // The standard uniform C-R basis: p(u) = ½·(2P₁ + (−P₀+P₂)u + (2P₀−5P₁+4P₂−P₃)u² +
+        // (−P₀+3P₁−3P₂+P₃)u³); dir is its analytic d/du.
+        let c1 = p2[a] - p0[a];
+        let c2 = 2.0 * p0[a] - 5.0 * p1[a] + 4.0 * p2[a] - p3[a];
+        let c3 = -p0[a] + 3.0 * p1[a] - 3.0 * p2[a] + p3[a];
+        pos[a] = 0.5 * (2.0 * p1[a] + c1 * u + c2 * u2 + c3 * u3);
+        dir[a] = 0.5 * (c1 + 2.0 * c2 * u + 3.0 * c3 * u2);
+    }
+    (pos, dir)
+}
+
+/// The [`Spline`] for one `SMSG_MONSTER_MOVE` along `path` (`[start, …, endpoint]`), or `None`
+/// for a stop, a zero duration or a path under two points.
+pub(in crate::net) fn monster_move_spline(
+    path: Vec<[f32; 3]>,
+    spline_id: u32,
+    stop: bool,
+    duration_ms: u32,
+    flying: bool,
+    deck: Option<u64>,
+    arc: Option<SplineArc>,
+    facing_fixed: bool,
+    fall_from: Option<f32>,
+    end_facing: MonsterMoveFacing,
+    cycle: Option<SplineCycle>,
+) -> Option<Spline> {
+    if stop || duration_ms == 0 || path.len() < 2 {
+        return None;
+    }
+    Some(Spline {
+        points: path,
+        start: Instant::now(),
+        duration: Duration::from_millis(u64::from(duration_ms)),
+        id: spline_id,
+        // `flying` is the decoder's `Flying | Catmullrom`.
+        grounded: !flying,
+        catmull_rom: flying,
+        end_facing,
+        deck,
+        arc,
+        facing_fixed,
+        fall_from,
+        cycle: cycle.map(Cycle::from),
+    })
+}
+
+/// The [`Spline`] a unit is already riding in its create block, back-dated by
+/// [`CreateSpline::time_passed_ms`]; `None` for a degenerate path, a zero duration, a finished
+/// one-shot, or anything under `WOW_CREATE_SPLINE=off`.
+pub(in crate::net) fn create_spline(spline: CreateSpline) -> Option<Spline> {
+    if !create_spline_enabled()
+        || spline.duration_ms == 0
+        || spline.path.len() < 2
+        || (!spline.cyclic && spline.time_passed_ms >= spline.duration_ms)
+    {
+        return None;
+    }
+    let passed = Duration::from_millis(u64::from(spline.time_passed_ms));
+    let fall_from = spline.falling.then(|| spline.path[0][2]);
+    let cycle = spline.cyclic.then_some(Cycle {
+        enter: spline.enter_cycle,
+        lead: Some(spline.phantoms[0]),
+        tail: Some(spline.phantoms[1]),
+        duration_mod: spline.duration_mods[0],
+        duration_mod_next: spline.duration_mods[1],
+    });
+    Some(Spline {
+        points: spline.path,
+        // `checked_sub`: a spline older than the monotonic clock's origin would panic on `-`.
+        start: Instant::now()
+            .checked_sub(passed)
+            .unwrap_or_else(Instant::now),
+        duration: Duration::from_millis(u64::from(spline.duration_ms)),
+        id: spline.id,
+        grounded: !spline.flying,
+        catmull_rom: spline.catmull_rom,
+        end_facing: spline.final_facing,
+        // The create block's spline tail names no transport; its path is in world coordinates.
+        deck: None,
+        arc: spline.arc,
+        facing_fixed: spline.facing_fixed,
+        // Deviation: 12340 takes a created unit's fall start from its movement block, its Z plus
+        // the fall over the block's fall time (`0x988990`); the path's first point is where that
+        // drop began.
+        fall_from,
+        cycle,
+    })
+}
+
+/// One `csp` trace line per create block with a live spline, in either `WOW_CREATE_SPLINE` leg;
+/// `left` is the yards still ahead at create time.
+pub(in crate::net) fn trace_create_spline(guid: u64, spline: Option<&CreateSpline>) {
+    if !benilla_assets::trace::enabled() {
+        return;
+    }
+    let Some(s) = spline else { return };
+    let length: f32 = s
+        .path
+        .windows(2)
+        .map(|w| {
+            let (dx, dy, dz) = (w[1][0] - w[0][0], w[1][1] - w[0][1], w[1][2] - w[0][2]);
+            (dx * dx + dy * dy + dz * dz).sqrt()
+        })
+        .sum();
+    let ridden = s.time_passed_ms as f32 / s.duration_ms.max(1) as f32;
+    let left = length * (1.0 - ridden).clamp(0.0, 1.0);
+    benilla_assets::trace::line(
+        "csp",
+        &format!(
+            "{guid:#x} nodes={} len={length:.2} left={left:.2} t={}/{} world {} end={:?}{}{}{}",
+            s.path.len(),
+            s.time_passed_ms,
+            s.duration_ms,
+            if s.catmull_rom { "catmull" } else { "linear" },
+            s.final_facing,
+            if s.flying { " flying" } else { "" },
+            if s.cyclic { " cyclic" } else { "" },
+            if create_spline_enabled() {
+                ""
+            } else {
+                " DROPPED(WOW_CREATE_SPLINE=off)"
+            },
+        ),
+    );
+}
+
+/// One `mmv` trace line per `SMSG_MONSTER_MOVE`: the jump to the new path's start, `xy` the
+/// desync and `z` only our terrain against the wire's; `arc=` a parabola's acceleration.
+pub(in crate::net) fn trace_move_snap(
+    guid: u64,
+    from: Option<[f32; 3]>,
+    start: [f32; 3],
+    stop: bool,
+    duration_ms: u32,
+    arc: Option<SplineArc>,
+    facing_fixed: bool,
+    falling: bool,
+) {
+    if !benilla_assets::trace::enabled() {
+        return;
+    }
+    let snap = from.map_or("xy=? z=?".to_string(), |f| {
+        let (dx, dy, dz) = (start[0] - f[0], start[1] - f[1], start[2] - f[2]);
+        format!("xy={:.2} z={dz:+.2}", (dx * dx + dy * dy).sqrt())
+    });
+    benilla_assets::trace::line(
+        "mmv",
+        &format!(
+            "{guid:#x} {snap} start=[{:.2},{:.2},{:.2}] dur={duration_ms}{}{}{}{}",
+            start[0],
+            start[1],
+            start[2],
+            if stop { " stop" } else { "" },
+            arc.map_or(String::new(), |a| format!(
+                " arc={:.2}@{}",
+                a.vertical_acceleration, a.effect_start_ms
+            )),
+            if facing_fixed { " fixed" } else { "" },
+            if falling { " fall" } else { "" },
+        ),
+    );
+}
+
+/// `WOW_CREATE_SPLINE=off` drops every create-block spline, freezing a unit at first sight until
+/// its next `SMSG_MONSTER_MOVE`: an A/B lever for [`create_spline`].
+fn create_spline_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("WOW_CREATE_SPLINE").is_ok_and(|v| matches!(v.as_str(), "off" | "0"))
+    })
+}
+
+/// Writes every path-walking entity's translation and rotation from its [`Spline`] each frame;
+/// scale is left alone.
+#[allow(clippy::type_complexity)] // one Bevy system's full input set
+pub(in crate::net) fn sample_splines(
+    mut commands: Commands,
+    mut q: Query<(
+        Entity,
+        &mut Spline,
+        &mut Transform,
+        Has<CreatureSwimming>,
+        // For the `spl` trace only; the sampler never gates on it.
+        Option<&super::super::Guid>,
+        // A deck path's destination; `transport::compose_riders` carries it to the world later.
+        Option<&mut crate::transport::TransportRider>,
+        // A unit the movement layer moves: its walk only tells the animation.
+        Has<super::UnitBody>,
+        // The unit we drive, whose path off a vehicle is the mover's own block's.
+        Has<crate::net::Embodied>,
+    )>,
+    mut trace_next: Local<f32>,
+    time: Res<Time>,
+) {
+    let now = Instant::now();
+    // The `spl` trace ticks once a second for the whole population, so its lines share an instant.
+    let tracing = benilla_assets::trace::enabled_for("spl");
+    let tick = tracing && time.elapsed_secs() >= *trace_next;
+    if tick {
+        *trace_next = time.elapsed_secs() + SPL_TRACE_SECS;
+    }
+    for (entity, mut spline, mut t, swimming, guid, rider, bodied, driven) in &mut q {
+        if (bodied || driven) && spline.deck.is_none() {
+            continue;
+        }
+        // Written only on a wrap: `Mut` stays clean for a walker.
+        if spline.cycle.is_some() && now.saturating_duration_since(spline.start) >= spline.lap() {
+            spline.wrap(now);
+            if tracing {
+                benilla_assets::trace::line(
+                    "spl",
+                    &format!(
+                        "{:#x} WRAP lap={:.3} nodes={} mods={:?}",
+                        guid.map_or(0, |g| g.0),
+                        spline.lap().as_secs_f32(),
+                        spline.points.len(),
+                        spline.cycle.map(|c| [c.duration_mod, c.duration_mod_next]),
+                    ),
+                );
+            }
+        }
+        let (wow_pos, facing, pitch) = spline.sample(now);
+        // A deck path's sample is the rider's transport-local pose, composed later this frame.
+        if let Some(deck) = spline.deck {
+            // Written as a world pose it would sit near the map origin, so a missing or mismatched
+            // rider freezes the unit for the frame instead.
+            let done = spline.finished(now);
+            if let Some(mut rider) = rider.filter(|r| r.transport_guid == deck) {
+                rider.local_pos = wow_pos;
+                if let Some(f) = facing {
+                    rider.local_orientation = f;
+                }
+                // A deck path's end angle is deck-local, like its points.
+                if let (true, MonsterMoveFacing::Angle(a)) = (done, spline.end_facing) {
+                    rider.local_orientation = a;
+                }
+            }
+            if done {
+                commands.entity(entity).try_remove::<Spline>();
+            }
+            continue;
+        }
+        // The transform as the last frame left it: a `was=` that is not last frame's sample means
+        // another system writes this transform.
+        let was = tick.then(|| bevy_to_wow(t.translation));
+        t.translation = wow_to_bevy(wow_pos);
+        if let Some(f) = facing {
+            // A flying spline takes the full attitude, a swimming unit its travel pitch, a walker
+            // none; roll composes innermost, about the travel axis.
+            let (pitch, bank) = if !spline.grounded {
+                spline.flight_attitude(now)
+            } else if swimming {
+                (pitch, 0.0)
+            } else {
+                (0.0, 0.0)
+            };
+            t.rotation = if pitch != 0.0 || bank != 0.0 {
+                Quat::from_rotation_y(f)
+                    * Quat::from_rotation_x(pitch)
+                    * Quat::from_rotation_z(bank)
+            } else {
+                Quat::from_rotation_y(f)
+            };
+        }
+        if let Some(was) = was {
+            trace_ride(guid.map_or(0, |g| g.0), &spline, wow_pos, was, now);
+        }
+        // A finished path drops its spline: `creature_anim` reads the spline's presence as moving.
+        if spline.finished(now) {
+            // The done branch stops the move (`0x6eb0b0` → `0x98bd10` clears forward and back), so
+            // the per-frame draw (`0x71fd80`) puts the body level from this frame; the pitch is kept
+            // but not drawn.
+            let level = Quat::from_rotation_y(super::yaw_of(t.rotation));
+            if t.rotation != level {
+                t.rotation = level;
+            }
+            if tracing {
+                benilla_assets::trace::line(
+                    "spl",
+                    &format!("{:#x} DONE — spline dropped", guid.map_or(0, |g| g.0)),
+                );
+            }
+            // try_: a streamed unit can despawn in the same frame, before the commands apply.
+            commands.entity(entity).try_remove::<Spline>();
+            if !matches!(spline.end_facing, MonsterMoveFacing::None) {
+                commands
+                    .entity(entity)
+                    .try_insert(super::facing::WalkEndFacing(spline.end_facing));
+            }
+        }
+    }
+}
+
+/// `0x98b5d0`: the progress gap, wrapped into half a lap, re-times the next lap within `0.5..=2`.
+pub(super) fn next_lap_modifier(
+    progress: f32,
+    elapsed_ms: f32,
+    duration_ms: f32,
+    modifier: f32,
+) -> f32 {
+    let lap = duration_ms * modifier;
+    if lap < 0.01 {
+        return 1.0;
+    }
+    let mut delta = progress - elapsed_ms / lap;
+    if delta > 0.5 {
+        delta -= 1.0;
+    }
+    if delta < -0.5 {
+        delta += 1.0;
+    }
+    ((duration_ms - (delta * duration_ms).trunc()) / duration_ms).clamp(0.5, 2.0)
+}
+
+/// How often the `spl` tag samples a live ride; one second keeps a busy zone off the trace mutex.
+const SPL_TRACE_SECS: f32 = 1.0;
+
+/// One `spl` trace line per live [`Spline`] per [`SPL_TRACE_SECS`]: what is drawn, and in `was=`
+/// how far the transform had moved from it coming in.
+fn trace_ride(guid: u64, spline: &Spline, pos: [f32; 3], was: [f32; 3], now: Instant) {
+    let elapsed = now.saturating_duration_since(spline.start).as_secs_f32();
+    let (dx, dy, dz) = (pos[0] - was[0], pos[1] - was[1], pos[2] - was[2]);
+    let drift = (dx * dx + dy * dy + dz * dz).sqrt();
+    benilla_assets::trace::line(
+        "spl",
+        &format!(
+            "{guid:#x} t={elapsed:.1}/{:.1} pos=[{:.2},{:.2},{:.2}] was={drift:.3} spd={:.2} nodes={} {}{}",
+            spline.lap().as_secs_f32(),
+            pos[0],
+            pos[1],
+            pos[2],
+            spline.speed(),
+            spline.points.len(),
+            if spline.grounded { "ground" } else { "flying" },
+            if spline.cycle.is_some() { " cyclic" } else { "" },
+        ),
+    );
+}
+
+/// Whether benilla derives this body's swim state in [`mark_swimming_creatures`]. The reference never asks the kind: it links any unit a
+/// `SMSG_MONSTER_MOVE` names, and the per-frame vertical-zero gate reads only the mover's flags.
+/// So: every `Unit`; a `Player` a server spline has moved, until the relay takes it back
+/// (`derived_before` is [`super::UnitBody`]'s presence); never the body we steer
+/// ([`crate::net::Embodied`]); nothing else. A relayed player's Z comes grounded by its own client,
+/// and a down-ray would flatten its dead-reckoned jump arc.
+pub(crate) fn ground_derived(
+    kind: EntityKind,
+    splined: bool,
+    derived_before: bool,
+    embodied: bool,
+    relayed: bool,
+) -> bool {
+    if embodied {
+        return false;
+    }
+    match kind {
+        EntityKind::Unit => true,
+        EntityKind::Player => !relayed && (splined || derived_before),
+        _ => false,
+    }
+}
+
+type SwimMarkQuery = (
+    Entity,
+    &'static NetEntity,
+    Ref<'static, Transform>,
+    Option<&'static CollisionHeight>,
+    Option<Ref<'static, ObjectStore>>,
+    Has<CreatureSwimming>,
+    &'static mut SwimStamp,
+    // [`ground_derived`]'s other inputs.
+    Has<Spline>,
+    Has<super::UnitBody>,
+    Has<crate::net::Embodied>,
+    Has<crate::net::RemoteMotion>,
+    // Out of view: the mark feeds only the swim clips, which a parked rig skips.
+    Has<benilla_world::rig_anim::AnimParked>,
+);
+
+/// The stamp [`mark_swimming_creatures`] leaves once a unit's room claim settles; 1.12 water is
+/// static, so it holds until the unit moves or the `ColliderEpoch` bumps. A stamped unit re-enters
+/// the mark only when its `Transform` or its descriptors change (a `UNIT_FIELD_FLAGS` delta must
+/// re-ask); an unstamped one every frame.
+///
+/// A field every streamed entity carries ([`NetEntity`] requires it), not a marker: a marker set
+/// and cleared as units move mints an archetype for each set of components it meets, none is ever
+/// freed, and every unit query walks them all.
+#[derive(Component, Default)]
+pub(in crate::net) struct SwimStamp(bool);
+
+/// The exit band (yd) below the swim boundary: the player boundary's 1/36-yd hysteresis, an
+/// absolute distance, not scaled with collision height.
+const CREATURE_SWIM_EXIT_BAND: f32 = 1.0 / 36.0;
+
+/// A server-moved body ([`ground_derived`]) past the swim boundary, which no packet carries for
+/// one. The 1.12 client runs its depth decision on every linked mover and sets SWIMMING itself on
+/// a unit it does not steer.
+///
+/// The decision reads `UNIT_FIELD_FLAGS` on both legs ([`crate::player::may_swim`]): a unit with
+/// none of the three bits walks the lakebed, where vmangos paths it (`Object.cpp:2007`). Depth uses
+/// the unit's own collision height; the point the reference measures it from is untraced. The
+/// levitating bail (`0x400`) is not read: a spline-walked unit has no live flag word, and vmangos
+/// sets the bit on a creature only from a script (`boss_onyxia.cpp:679`). The splash
+/// (`sound::water`) sits outside the flag gate, as in the reference.
+#[derive(Component)]
+pub(crate) struct CreatureSwimming;
+
+/// The reference's swim depth decision for one creature:
+///
+/// ```text
+/// enter iff  flags ∧ depth >  0.75·h              (mask 0x41 + jne: ZF, strict)
+/// stay  iff  flags ∧ depth >= 0.75·h − 1/36       (mask 5 + jnp: parity, inclusive)
+/// ```
+///
+/// A false flag term forces a stop at any depth, not only a refused start.
+fn creature_swim_state(marked: bool, depth: f32, boundary: f32, unit_flags: u32) -> bool {
+    if !crate::player::may_swim(unit_flags) {
+        return false; // both legs: without a permit a unit can neither start nor stay
+    }
+    if marked {
+        depth >= boundary - CREATURE_SWIM_EXIT_BAND
+    } else {
+        depth > boundary
+    }
+}
+
+/// Maintains [`CreatureSwimming`] on every [`ground_derived`] body from the water over its feet.
+pub(in crate::net) fn mark_swimming_creatures(
+    mut commands: Commands,
+    mut units: Query<SwimMarkQuery>,
+    world: benilla_world::world_point::WorldPoint,
+    epoch: Res<benilla_world::collision::ColliderEpoch>,
+    mut last_epoch: Local<Option<u64>>,
+) {
+    // A collider epoch change (liquid streams with the colliders) drops every stamp held before
+    // this run; one set in this run stands.
+    let now = epoch.get();
+    let epoch_moved = last_epoch.replace(now) != Some(now);
+    for (
+        e,
+        net,
+        t,
+        collision,
+        store,
+        marked,
+        mut stamp,
+        splined,
+        clamped,
+        embodied,
+        relayed,
+        parked,
+    ) in &mut units
+    {
+        let evaluated = stamp.0;
+        // What this visit does to the stamp: set it, drop it, or leave it.
+        let (mut set, mut dropped) = (false, false);
+        let due = !evaluated || t.is_changed() || store.as_ref().is_some_and(|s| s.is_changed());
+        if due {
+            if parked && !embodied {
+                // A parked unit drops its stamp, so the frame it wakes re-asks the water it
+                // stands in.
+                dropped = true;
+            } else if !ground_derived(net.kind, splined, clamped, embodied, relayed) {
+                // A kind no input can admit (a GameObject) is stamped once, so the gate drops
+                // it; a player can join the set standing still, and stays unstamped. GameObjects
+                // don't swim; a relayed player's flag arrives on the wire.
+                set = !evaluated && !matches!(net.kind, EntityKind::Unit | EntityKind::Player);
+            } else {
+                // The unit's own room decides whose liquid answers (an interior's, not the ADT
+                // water over it). An unsettled claim may not enter swim, but a stale mark may
+                // always clear; unstamped, it is retried until the claim lands.
+                let who = benilla_world::world_point::Subject::Unit(e);
+                if marked || world.room_settled(who) {
+                    set = !evaluated;
+                    let wow = bevy_to_wow(t.translation);
+                    let depth = world
+                        .water_surface_at(who, wow)
+                        .map_or(f32::MIN, |s| s - wow[2]);
+                    let boundary = swim_enter_depth(collision.copied().unwrap_or_default().0);
+                    // Flags read 0 until the descriptor block lands; a changed `ObjectStore`
+                    // re-asks then.
+                    let flags = store.map_or(0, |s| s.0.unit_flags());
+                    let swimming = creature_swim_state(marked, depth, boundary, flags);
+                    if swimming != marked {
+                        if swimming {
+                            commands.entity(e).insert(CreatureSwimming);
+                        } else {
+                            commands.entity(e).remove::<CreatureSwimming>();
+                        }
+                    }
+                }
+            }
+        }
+        let stamped = set || (evaluated && !dropped && !epoch_moved);
+        if stamped != evaluated {
+            stamp.0 = stamped;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::player::{GRAVITY, TERMINAL_VELOCITY};
+
+    /// The swim stamp is set and cleared as units move, so it is a field the entity is born
+    /// with: stamping and clearing leave the unit in the archetype it had.
+    #[test]
+    fn stamping_a_unit_moves_no_archetype() {
+        let mut world = World::new();
+        let unit = world
+            .spawn(NetEntity {
+                kind: EntityKind::Unit,
+                display_id: None,
+                scale: 1.0,
+            })
+            .id();
+        let born = world.entity(unit).archetype().id();
+        assert!(!world.get::<SwimStamp>(unit).expect("born with the stamp").0);
+        world.get_mut::<SwimStamp>(unit).unwrap().0 = true;
+        assert_eq!(world.entity(unit).archetype().id(), born);
+        assert_eq!(
+            world.archetypes().len(),
+            2,
+            "the empty archetype and the unit's own"
+        );
+    }
+
+    /// A spline `frac` of the way through its ride: 10 s duration, started `frac·10 s` ago.
+    fn spline_at(points: Vec<[f32; 3]>, grounded: bool, frac: f32) -> (Spline, Instant) {
+        let spline = Spline {
+            deck: None,
+            arc: None,
+            facing_fixed: false,
+            fall_from: None,
+            points,
+            start: Instant::now() - Duration::from_secs_f32(10.0 * frac),
+            duration: Duration::from_secs(10),
+            id: 7,
+            grounded,
+            catmull_rom: !grounded,
+            end_facing: benilla_protocol::MonsterMoveFacing::None,
+            cycle: None,
+        };
+        let now = Instant::now();
+        (spline, now)
+    }
+
+    /// A knockback (`MoveKnockbackFrom`: 2 yd high over 10 s, `a = 8h/T²`) arcs over the chord,
+    /// keeps its facing, and is airborne only while the arc flies.
+    #[test]
+    fn a_knockback_arc_rises_over_the_chord_and_keeps_its_facing() {
+        let knockback = |frac| {
+            let (mut s, now) = spline_at(vec![[0.0, 0.0, 0.0], [-10.0, 0.0, 0.0]], true, frac);
+            s.arc = Some(SplineArc {
+                vertical_acceleration: 2.0 * 8.0 / 100.0,
+                effect_start_ms: 0,
+            });
+            s.facing_fixed = true;
+            (s, now)
+        };
+        let (s, now) = knockback(0.5);
+        let (pos, facing, _) = s.sample(now);
+        assert!((pos[0] + 5.0).abs() < 0.05, "{pos:?}");
+        assert!((pos[2] - 2.0).abs() < 0.01, "the peak: {pos:?}");
+        assert_eq!(facing, None, "the facing is fixed, not the path's");
+        assert!(s.airborne(now).is_some_and(|vz| vz.abs() < 0.01));
+        let (s, now) = knockback(0.1);
+        assert!(s.airborne(now).is_some_and(|vz| vz > 0.5), "rising");
+        assert!(s.sample(now).0[2] > 0.5);
+        let (s, now) = knockback(1.0);
+        assert_eq!(s.airborne(now), None, "landed");
+        assert_eq!(s.sample(now).0[2], 0.0);
+    }
+
+    /// A corpse's drop (`MoveFall`, `SPLINEFLAG_FALLING`): Z falls from rest, not along the chord,
+    /// stops at the end's, keeps the facing, and the clamp waits only while it is in the air.
+    #[test]
+    fn a_falling_path_drops_by_the_fall_curve_and_lands_on_its_end() {
+        let fall = |frac| {
+            let (mut s, now) = spline_at(vec![[0.0, 0.0, 20.0], [1.0, 0.0, 0.0]], true, frac);
+            s.fall_from = Some(20.0);
+            (s, now)
+        };
+        // 0.5 s in: g/2·t² = 2.41 yd down, where the chord would be 1 yd down.
+        let (s, now) = fall(0.05);
+        let (pos, facing, _) = s.sample(now);
+        assert!(
+            (pos[2] - (20.0 - 0.5 * GRAVITY * 0.25)).abs() < 0.05,
+            "{pos:?}"
+        );
+        assert_eq!(facing, None, "the facing stays");
+        assert!(s.falling_in_air(now));
+        // 2 s in it would have fallen 38.6 yd: it rests on the end.
+        let (s, now) = fall(0.2);
+        assert_eq!(s.sample(now).0[2], 0.0);
+        assert!(!s.falling_in_air(now), "landed: the clamp takes it back");
+        // An unflagged path walks the chord and is never in the air.
+        let (mut s, now) = fall(0.05);
+        s.fall_from = None;
+        assert!((s.sample(now).0[2] - 19.0).abs() < 0.05);
+        assert!(!s.falling_in_air(now));
+    }
+
+    /// The fall from rest (`0x986f00`) is `g/2·t²`, then linear at terminal speed, and continuous.
+    #[test]
+    fn the_fall_distance_caps_at_terminal_speed() {
+        assert!((fall_distance(1.0) - 9.645_553).abs() < 1e-4);
+        let knee = TERMINAL_VELOCITY / GRAVITY;
+        assert!((fall_distance(knee - 1e-4) - fall_distance(knee + 1e-4)).abs() < 0.02);
+        let one_more = fall_distance(knee + 2.0) - fall_distance(knee + 1.0);
+        assert!((one_more - TERMINAL_VELOCITY).abs() < 1e-3);
+    }
+
+    /// An arc's effect start keeps the path on the ground until it passes.
+    #[test]
+    fn an_arc_flies_only_after_its_effect_start() {
+        let (mut s, now) = spline_at(vec![[0.0, 0.0, 0.0], [10.0, 0.0, 0.0]], true, 0.2);
+        s.arc = Some(SplineArc {
+            vertical_acceleration: 1.0,
+            effect_start_ms: 5_000,
+        });
+        assert_eq!(s.airborne(now), None);
+        assert_eq!(s.sample(now).0[2], 0.0);
+        assert!(s.sample(now).1.is_some(), "facing along the path");
+    }
+
+    /// A ground path is a straight lerp: mid first leg of an L it sits on the chord, facing along.
+    #[test]
+    fn ground_path_samples_linearly() {
+        let pts = vec![[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [10.0, 10.0, 0.0]];
+        let (s, now) = spline_at(pts, true, 0.25); // half of segment 0 (20 yd total)
+        let (pos, facing, pitch) = s.sample(now);
+        assert!(
+            (pos[0] - 5.0).abs() < 0.05 && pos[1].abs() < 1e-3,
+            "{pos:?}"
+        );
+        assert!(facing.unwrap().abs() < 1e-3);
+        assert_eq!(pitch, 0.0);
+    }
+
+    /// A flying path passes through every waypoint: at the chord-length boundary it is the corner.
+    #[test]
+    fn flying_path_passes_through_waypoints() {
+        let pts = vec![[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [10.0, 10.0, 0.0]];
+        let (s, now) = spline_at(pts, false, 0.5); // exactly the corner (10 of 20 yd)
+        let (pos, _, _) = s.sample(now);
+        assert!(
+            (pos[0] - 10.0).abs() < 0.05 && pos[1].abs() < 0.05,
+            "corner waypoint expected, got {pos:?}"
+        );
+    }
+
+    /// A flying path curves off the straight chord mid-segment, where a ground path stays on it.
+    #[test]
+    fn flying_path_bends_off_the_chord() {
+        let pts = vec![[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [10.0, 10.0, 0.0]];
+        let (s, now) = spline_at(pts, false, 0.25);
+        let (pos, _, _) = s.sample(now);
+        assert!(
+            pos[1].abs() > 0.1,
+            "expected a curved deviation off the y=0 chord, got {pos:?}"
+        );
+    }
+
+    /// The sampler follows the spline's mode, not its Flying bit: a ground walk sent Catmull-Rom
+    /// (`0x40000`) curves, and stays terrain-clamped (`0x6f15c3`).
+    #[test]
+    fn a_catmull_rom_ground_walk_curves() {
+        let pts = vec![[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [10.0, 10.0, 0.0]];
+        let (mut s, now) = spline_at(pts, true, 0.25);
+        assert!(s.sample(now).0[1].abs() < 1e-4, "linear stays on the chord");
+        s.catmull_rom = true;
+        assert!(s.sample(now).0[1].abs() > 0.1, "Catmull-Rom bends off it");
+        assert!(s.grounded);
+    }
+
+    /// A create spline's mode is `Flying | Catmullrom`, and its final facing rides to the walk.
+    #[test]
+    fn a_create_spline_keeps_its_mode_and_final_facing() {
+        let s = create_spline(CreateSpline {
+            path: vec![[0.0, 0.0, 0.0], [20.0, 0.0, 0.0]],
+            id: 7,
+            time_passed_ms: 0,
+            duration_ms: 12_000,
+            flying: false,
+            cyclic: false,
+            enter_cycle: false,
+            duration_mods: [1.0, 1.0],
+            phantoms: [[0.0; 3]; 2],
+            run_mode: true,
+            arc: None,
+            facing_fixed: false,
+            falling: false,
+            final_facing: MonsterMoveFacing::Angle(2.0),
+            catmull_rom: true,
+            flags: 0,
+            effect_start_ms: 0,
+        })
+        .expect("a live walk");
+        assert!(s.catmull_rom && s.grounded);
+        assert!(matches!(s.end_facing, MonsterMoveFacing::Angle(a) if a == 2.0));
+    }
+
+    /// A walk that ends hands its final facing on; one with none leaves nothing.
+    #[test]
+    fn a_finished_walk_leaves_its_final_facing() {
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .add_systems(Update, sample_splines);
+        let walk = |end_facing| {
+            let (mut s, _) = spline_at(vec![[0.0, 0.0, 0.0], [5.0, 0.0, 0.0]], true, 2.0);
+            s.end_facing = end_facing;
+            s
+        };
+        let faced = app
+            .world_mut()
+            .spawn((Transform::default(), walk(MonsterMoveFacing::Angle(1.0))))
+            .id();
+        let plain = app
+            .world_mut()
+            .spawn((Transform::default(), walk(MonsterMoveFacing::None)))
+            .id();
+        app.update();
+        let w = app.world();
+        assert!(w.get::<Spline>(faced).is_none(), "the walk is over");
+        assert!(matches!(
+            w.get::<super::super::facing::WalkEndFacing>(faced).map(|f| f.0),
+            Some(MonsterMoveFacing::Angle(a)) if a == 1.0
+        ));
+        assert!(w
+            .get::<super::super::facing::WalkEndFacing>(plain)
+            .is_none());
+    }
+
+    /// A flyer that ends its path on a climb hovers level (`0x6eb0b0` stops the move, `0x71fd80`
+    /// then draws no pitch), keeping its heading; mid-ride it is pitched along the climb.
+    #[test]
+    fn a_flight_that_ends_on_a_climb_hovers_level() {
+        use bevy::math::EulerRot;
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .add_systems(Update, sample_splines);
+        let climb = |frac| spline_at(vec![[0.0, 0.0, 0.0], [10.0, 10.0, 10.0]], false, frac).0;
+        let riding = app
+            .world_mut()
+            .spawn((Transform::default(), climb(0.5)))
+            .id();
+        let done = app
+            .world_mut()
+            .spawn((Transform::default(), climb(2.0)))
+            .id();
+        app.update();
+        let euler = |e| {
+            app.world()
+                .get::<Transform>(e)
+                .unwrap()
+                .rotation
+                .to_euler(EulerRot::YXZ)
+        };
+        let heading = std::f32::consts::FRAC_PI_4;
+        let (yaw, pitch, _) = euler(riding);
+        assert!((yaw - heading).abs() < 1e-3, "riding heading: {yaw}");
+        assert!(pitch > 0.5, "pitched along the climb mid-ride: {pitch}");
+        assert!(
+            app.world().get::<Spline>(done).is_none(),
+            "the flight is over"
+        );
+        let (yaw, pitch, roll) = euler(done);
+        assert!((yaw - heading).abs() < 1e-3, "the heading is kept: {yaw}");
+        assert_eq!((pitch, roll), (0.0, 0.0), "hovers level");
+    }
+
+    /// A cyclic path never ends: the spline stays and no end facing is owed.
+    #[test]
+    fn a_cyclic_walk_outlives_its_lap() {
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .add_systems(Update, sample_splines);
+        let (mut s, _) = spline_at(vec![[0.0, 0.0, 0.0], [5.0, 0.0, 0.0]], true, 2.0);
+        s.end_facing = MonsterMoveFacing::Angle(1.0);
+        s.cycle = Some(super::Cycle {
+            enter: false,
+            lead: None,
+            tail: None,
+            duration_mod: 1.0,
+            duration_mod_next: 1.0,
+        });
+        let start = s.start;
+        let e = app.world_mut().spawn((Transform::default(), s)).id();
+        app.update();
+        let w = app.world();
+        let s = w.get::<Spline>(e).expect("the loop runs on");
+        assert!(s.start > start, "the wrap moved its start up");
+        assert!(w.get::<super::super::facing::WalkEndFacing>(e).is_none());
+    }
+
+    /// A create block's cyclic ride keeps its wire modifiers and controls, and past its lap wraps.
+    #[test]
+    fn a_created_cyclic_ride_past_its_lap_still_rides() {
+        let s = create_spline(CreateSpline {
+            path: vec![[0.0, 0.0, 0.0], [5.0, 0.0, 0.0], [0.0, 0.0, 0.0]],
+            id: 1,
+            time_passed_ms: 6_000,
+            duration_ms: 5_000,
+            flying: true,
+            cyclic: true,
+            enter_cycle: false,
+            duration_mods: [1.5, 0.75],
+            phantoms: [[5.0, 0.0, 0.0], [5.0, 5.0, 0.0]],
+            run_mode: true,
+            arc: None,
+            facing_fixed: false,
+            falling: false,
+            final_facing: MonsterMoveFacing::None,
+            catmull_rom: true,
+            flags: 0,
+            effect_start_ms: 0,
+        })
+        .expect("a loop is never finished");
+        let c = s.cycle.expect("cyclic");
+        assert_eq!(c.lead, Some([5.0, 0.0, 0.0]));
+        assert_eq!(c.tail, Some([5.0, 5.0, 0.0]));
+        assert_eq!((c.duration_mod, c.duration_mod_next), (1.5, 0.75));
+        assert_eq!(s.lap(), Duration::from_millis(7_500));
+    }
+
+    /// A walk that ends in the frame its unit despawns, the despawn applied first, does not panic
+    /// (#924); neither does the end-facing pass on a unit despawned the same way.
+    #[test]
+    fn a_walk_ending_as_its_unit_despawns_does_not_panic() {
+        use super::super::facing::{apply_walk_end_facing, WalkEndFacing};
+        use bevy::ecs::schedule::ScheduleBuildSettings;
+        #[derive(Resource)]
+        struct Doomed(Vec<Entity>);
+        fn despawn(mut commands: Commands, doomed: Res<Doomed>) {
+            for &e in &doomed.0 {
+                commands.entity(e).despawn();
+            }
+        }
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .init_resource::<crate::net::GuidIndex>()
+            .add_systems(
+                Update,
+                (despawn, sample_splines, apply_walk_end_facing).chain(),
+            );
+        // One sync point at the schedule's end applies the despawn ahead of the walk's commands.
+        app.edit_schedule(Update, |s| {
+            s.set_build_settings(ScheduleBuildSettings {
+                auto_insert_apply_deferred: false,
+                ..default()
+            });
+        });
+        let (mut walk, _) = spline_at(vec![[0.0, 0.0, 0.0], [5.0, 0.0, 0.0]], true, 2.0);
+        walk.end_facing = MonsterMoveFacing::Angle(1.0);
+        let walking = app.world_mut().spawn((Transform::default(), walk)).id();
+        let facing = app
+            .world_mut()
+            .spawn((
+                Transform::default(),
+                WalkEndFacing(MonsterMoveFacing::Angle(1.0)),
+            ))
+            .id();
+        app.insert_resource(Doomed(vec![walking, facing]));
+        app.update();
+        assert!(app.world().get_entity(walking).is_err());
+        assert!(app.world().get_entity(facing).is_err());
+    }
+
+    /// A straight climb pitches by the tangent (45° here) and never banks: θ = 2·acos(1) = 0.
+    #[test]
+    fn a_straight_climb_pitches_by_the_tangent_and_never_banks() {
+        let pts = vec![[0.0, 0.0, 0.0], [10.0, 0.0, 10.0]];
+        let (s, now) = spline_at(pts, false, 0.3);
+        let (pitch, bank) = s.flight_attitude(now);
+        assert!(
+            (pitch - std::f32::consts::FRAC_PI_4).abs() < 0.05,
+            "45° climb tangent, got pitch {pitch}"
+        );
+        assert_eq!(bank, 0.0, "no bank on a straight path");
+    }
+
+    /// A left turn (`cross > 0`) banks positive, a right turn negative, both inside the snap.
+    #[test]
+    fn a_turn_banks_into_itself() {
+        let left = vec![[0.0, 0.0, 0.0], [30.0, 0.0, 0.0], [30.0, 30.0, 0.0]];
+        let (s, now) = spline_at(left, false, 0.42);
+        let (_, bank) = s.flight_attitude(now);
+        assert!(
+            bank > 0.1 && bank < std::f32::consts::FRAC_PI_2,
+            "left turn leans left, unsnapped — got {bank}"
+        );
+        let right = vec![[0.0, 0.0, 0.0], [30.0, 0.0, 0.0], [30.0, -30.0, 0.0]];
+        let (s, now) = spline_at(right, false, 0.42);
+        let (_, bank) = s.flight_attitude(now);
+        assert!(
+            bank < -0.1 && bank > -std::f32::consts::FRAC_PI_2,
+            "right turn leans right, unsnapped — got {bank}"
+        );
+    }
+
+    /// A create-block spline joins the walk in progress: 9 s into a 12 s, 20-yd path is 15 yd in.
+    #[test]
+    fn a_create_spline_joins_the_walk_in_progress() {
+        let s = create_spline(CreateSpline {
+            path: vec![[0.0, 0.0, 0.0], [20.0, 0.0, 0.0]],
+            id: 7,
+            time_passed_ms: 9_000,
+            duration_ms: 12_000,
+            flying: false,
+            cyclic: false,
+            enter_cycle: false,
+            duration_mods: [1.0, 1.0],
+            phantoms: [[0.0; 3]; 2],
+            run_mode: true,
+            arc: None,
+            facing_fixed: false,
+            falling: false,
+            final_facing: benilla_protocol::MonsterMoveFacing::None,
+            catmull_rom: false,
+            flags: 0,
+            effect_start_ms: 0,
+        })
+        .expect("a live walk");
+        let (pos, facing, _) = s.sample(Instant::now());
+        assert!(
+            (pos[0] - 15.0).abs() < 0.05 && pos[1].abs() < 1e-3,
+            "expected three quarters along, got {pos:?}"
+        );
+        assert!(facing.unwrap().abs() < 1e-3, "facing down the path");
+        assert!(s.grounded, "no Flying bit ⇒ terrain-clamped");
+    }
+
+    /// A finished or degenerate create-block ride is no walk.
+    #[test]
+    fn a_finished_or_degenerate_create_spline_is_no_walk() {
+        let spline = |time_passed_ms, duration_ms, path: Vec<[f32; 3]>| CreateSpline {
+            path,
+            id: 1,
+            time_passed_ms,
+            duration_ms,
+            flying: false,
+            cyclic: false,
+            enter_cycle: false,
+            duration_mods: [1.0, 1.0],
+            phantoms: [[0.0; 3]; 2],
+            run_mode: true,
+            arc: None,
+            facing_fixed: false,
+            falling: false,
+            final_facing: benilla_protocol::MonsterMoveFacing::None,
+            catmull_rom: false,
+            flags: 0,
+            effect_start_ms: 0,
+        };
+        let straight = vec![[0.0, 0.0, 0.0], [10.0, 0.0, 0.0]];
+        assert!(create_spline(spline(5_000, 5_000, straight.clone())).is_none());
+        assert!(create_spline(spline(0, 0, straight)).is_none());
+        assert!(create_spline(spline(0, 5_000, vec![[1.0, 2.0, 3.0]])).is_none());
+    }
+
+    /// Near a hairpin the doubled angle passes π/2 and the bank holds there, never upside down
+    /// (`0x482940` with ±π/2).
+    #[test]
+    fn a_hairpin_holds_the_bank_at_a_quarter_roll() {
+        let pts = vec![[0.0, 0.0, 0.0], [80.0, 0.0, 0.0], [0.0, 4.0, 0.0]];
+        let (s, now) = spline_at(pts, false, 0.47);
+        let (_, bank) = s.flight_attitude(now);
+        assert_eq!(
+            bank.abs(),
+            std::f32::consts::FRAC_PI_2,
+            "the bank is held to ±π/2, got {bank}"
+        );
+    }
+}
+
+/// [`creature_swim_state`] at a sea giant's numbers: with no swim flag it wades at any depth
+/// (without `CREATURE_STATIC_FLAG_CAN_SWIM` vmangos clears `UNIT_FLAG_USE_SWIM_ANIMATION`,
+/// `Creature.cpp:517`); with any one of the three gate bits it swims.
+#[cfg(test)]
+mod swim_gate {
+    use super::{creature_swim_state, CREATURE_SWIM_EXIT_BAND};
+    use crate::player::swim_enter_depth;
+
+    /// The Shore Strider from the DBCs: display 4945 → CreatureModelData 35 (`SeaGiant.mdx`),
+    /// `collisionHeight` 2.083, `CreatureDisplayInfo.scale` 1.75, `modelScale` 1.0.
+    const SEA_GIANT_H: f32 = 2.083 * 1.75;
+
+    const NO_FLAGS: u32 = 0;
+    const USE_SWIM_ANIMATION: u32 = 0x8000;
+    const PLAYER_CONTROLLED: u32 = 0x8;
+    const PET_IN_COMBAT: u32 = 0x800;
+
+    #[test]
+    fn a_sea_giant_walks_the_lakebed_however_deep_the_water() {
+        let boundary = swim_enter_depth(SEA_GIANT_H);
+        // Just past the boundary, then far past it.
+        for depth in [boundary + 0.01, boundary * 2.0, 100.0] {
+            assert!(
+                !creature_swim_state(false, depth, boundary, NO_FLAGS),
+                "a unit with no swim flag must never enter swim (depth {depth})"
+            );
+        }
+    }
+
+    /// Any one of the three bits admits the unit on the same depth law.
+    #[test]
+    fn a_flagged_unit_still_enters_on_the_same_depth_law() {
+        let boundary = swim_enter_depth(SEA_GIANT_H);
+        for flags in [
+            USE_SWIM_ANIMATION,
+            PLAYER_CONTROLLED,
+            PET_IN_COMBAT,
+            USE_SWIM_ANIMATION | PLAYER_CONTROLLED | PET_IN_COMBAT,
+        ] {
+            assert!(
+                creature_swim_state(false, boundary + 0.01, boundary, flags),
+                "flags {flags:#x} deep enough → swims"
+            );
+            assert!(
+                !creature_swim_state(false, boundary, boundary, flags),
+                "flags {flags:#x} exactly at the boundary → not yet (the compare is STRICT)"
+            );
+        }
+    }
+
+    /// Leaving keeps the 1/36-yd band and is inclusive at its edge (a parity test), where entering
+    /// is strict (a ZF test).
+    #[test]
+    fn leaving_keeps_its_hysteresis_and_is_inclusive_where_entering_is_strict() {
+        let boundary = swim_enter_depth(SEA_GIANT_H);
+        let flags = USE_SWIM_ANIMATION;
+        assert!(
+            creature_swim_state(true, boundary - CREATURE_SWIM_EXIT_BAND, boundary, flags),
+            "exactly at the lower edge it holds (the stay compare is inclusive)"
+        );
+        assert!(
+            !creature_swim_state(
+                true,
+                boundary - CREATURE_SWIM_EXIT_BAND - 1e-4,
+                boundary,
+                flags
+            ),
+            "below the band it leaves"
+        );
+        assert!(
+            !creature_swim_state(true, f32::MIN, boundary, flags),
+            "no liquid at all leaves"
+        );
+    }
+
+    /// Losing the flag mid-water (a charm ending) stops the swim at any depth.
+    #[test]
+    fn losing_the_flag_mid_water_stops_the_swim_at_any_depth() {
+        let boundary = swim_enter_depth(SEA_GIANT_H);
+        assert!(
+            creature_swim_state(true, 100.0, boundary, PLAYER_CONTROLLED),
+            "charmed and deep: swimming"
+        );
+        assert!(
+            !creature_swim_state(true, 100.0, boundary, NO_FLAGS),
+            "charm ends, still 100 yd down: the reference stops it anyway"
+        );
+    }
+
+    /// Flags 0 before the descriptor block lands cannot enter; the real flags then can.
+    #[test]
+    fn an_unresolved_descriptor_cannot_enter_but_is_not_stuck() {
+        let boundary = swim_enter_depth(SEA_GIANT_H);
+        assert!(!creature_swim_state(false, 100.0, boundary, NO_FLAGS));
+        assert!(creature_swim_state(
+            false,
+            100.0,
+            boundary,
+            USE_SWIM_ANIMATION
+        ));
+    }
+}
+
+/// A Player walked by a ground spline across a hollow is grounded like a creature, and the bodies
+/// that must not be; the trench floor is flat under the whole mid-path window.
+#[cfg(test)]
+mod server_moved_players {
+    use std::time::{Duration, Instant};
+
+    use avian3d::prelude::*;
+    use benilla_assets::coords::wow_to_bevy;
+    use benilla_protocol::EntityKind;
+    use bevy::ecs::system::RunSystemOnce;
+    use bevy::prelude::*;
+
+    use super::{ground_derived, CreatureSwimming, Spline};
+    use crate::net::{NetEntity, RemoteMotion};
+    use benilla_world::collision::ColliderEpoch;
+
+    /// The rims the waypoints stand on, and the trench floor 2.5 yd below, within the probe.
+    const RIM_Z: f32 = 10.0;
+    const FLOOR_Y: f32 = 7.5;
+
+    /// The two waypoints, raw WoW, both on a rim: the chord is level at [`RIM_Z`].
+    const RIM_A: [f32; 3] = [0.0, 9.0, RIM_Z];
+    const RIM_B: [f32; 3] = [0.0, -9.0, RIM_Z];
+
+    /// A ground strip: the `(bevy x, bevy y)` profile extruded ±5 along Bevy Z, faces up.
+    fn ground_strip(app: &mut App, profile: &[(f32, f32)]) -> Entity {
+        let mut verts = Vec::new();
+        let mut tris = Vec::new();
+        for (i, &(x, y)) in profile.iter().enumerate() {
+            verts.push(Vec3::new(x, y, -5.0));
+            verts.push(Vec3::new(x, y, 5.0));
+            if i > 0 {
+                let b = (i as u32 - 1) * 2;
+                tris.push([b, b + 1, b + 3]);
+                tris.push([b, b + 3, b + 2]);
+            }
+        }
+        app.world_mut()
+            .spawn((
+                RigidBody::Static,
+                Collider::trimesh(verts, tris),
+                Transform::default(),
+            ))
+            .id()
+    }
+
+    /// The hollow, and one `kind` body on the chord over its floor.
+    fn hollow(kind: EntityKind) -> (App, Entity) {
+        let mut app = App::new();
+        app.init_resource::<benilla_world::collision::MoverTraceExclusions>();
+        app.add_plugins((
+            MinimalPlugins,
+            bevy::transform::TransformPlugin,
+            bevy::asset::AssetPlugin::default(),
+            bevy::scene::ScenePlugin,
+            PhysicsPlugins::new(bevy::app::PostUpdate),
+        ));
+        app.init_asset::<Mesh>().init_resource::<ColliderEpoch>();
+        benilla_world::world_point::init_world_point_resources(app.world_mut());
+        app.finish();
+        app.cleanup();
+        // rim ─╮        ╭─ rim
+        //      ╰────────╯   the flat floor the chord flies over
+        ground_strip(
+            &mut app,
+            &[(-9.0, RIM_Z), (-3.0, FLOOR_Y), (3.0, FLOOR_Y), (9.0, RIM_Z)],
+        );
+        let body = app
+            .world_mut()
+            .spawn((
+                NetEntity {
+                    kind,
+                    display_id: None,
+                    scale: 1.0,
+                },
+                // Mid-chord: what the sampler writes half-way between the two rims.
+                Transform::from_translation(wow_to_bevy([0.0, 0.0, RIM_Z])),
+            ))
+            .id();
+        app.update(); // seats Position/Rotation and the collider trees
+        (app, body)
+    }
+
+    /// A plain ground walk, as `SMSG_MONSTER_MOVE` sends for a bot or a charged or feared player.
+    fn walking(app: &mut App, e: Entity) {
+        app.world_mut().entity_mut(e).insert(Spline {
+            deck: None,
+            arc: None,
+            facing_fixed: false,
+            fall_from: None,
+            points: vec![RIM_A, RIM_B],
+            start: Instant::now(),
+            duration: Duration::from_secs(4),
+            id: 77,
+            grounded: true,
+            catmull_rom: false,
+            end_facing: benilla_protocol::MonsterMoveFacing::None,
+            cycle: None,
+        });
+    }
+
+    fn relayed() -> RemoteMotion {
+        RemoteMotion {
+            wow_pos: [0.0, 0.0, RIM_Z],
+            orientation: 0.0,
+            flags: crate::creature_anim::move_flags::FORWARD,
+            pitch: 0.0,
+            speed: 7.0,
+            vertical_velocity: 0.0,
+            jump_xy_vel: [0.0; 2],
+            fall_start_z: None,
+            pending: std::collections::VecDeque::new(),
+            relay: Default::default(),
+            last_apply_ms: 0.0,
+            last_apply_pos: [0.0; 3],
+        }
+    }
+
+    /// The swim mark walks the derived population: a dry world unmarks a splined player but not a
+    /// relayed one, whose flag is the wire's. PLAYER_CONTROLLED (bit 3) is on every player object.
+    #[test]
+    fn the_swim_mark_reaches_a_bot_and_not_a_relayed_player() {
+        let (mut app, bot) = hollow(EntityKind::Player);
+        walking(&mut app, bot);
+        app.world_mut().entity_mut(bot).insert(CreatureSwimming);
+
+        let stream = app
+            .world_mut()
+            .spawn((
+                NetEntity {
+                    kind: EntityKind::Player,
+                    display_id: None,
+                    scale: 1.0,
+                },
+                Transform::from_translation(wow_to_bevy([0.0, 0.0, RIM_Z])),
+                CreatureSwimming,
+                relayed(),
+            ))
+            .id();
+
+        app.world_mut()
+            .run_system_once(super::mark_swimming_creatures)
+            .expect("run the swim mark");
+
+        assert!(
+            app.world().get::<CreatureSwimming>(bot).is_none(),
+            "a splined player is the mark's to derive — dry ground unmarks it"
+        );
+        assert!(
+            app.world().get::<CreatureSwimming>(stream).is_some(),
+            "a relayed player's swim state is the wire's; the mark must not touch it"
+        );
+        assert!(
+            crate::player::may_swim(0x8),
+            "PLAYER_CONTROLLED alone admits a player to the depth decision"
+        );
+    }
+
+    /// A GameObject is stamped on its first visit, so the mark's gate stops walking it each frame.
+    #[test]
+    fn a_gameobject_leaves_the_swim_mark_after_one_visit() {
+        let (mut app, go) = hollow(EntityKind::GameObject);
+        app.world_mut()
+            .run_system_once(super::mark_swimming_creatures)
+            .expect("run the swim mark");
+        assert!(app.world().get::<super::SwimStamp>(go).is_some_and(|s| s.0));
+    }
+
+    /// A stamp holds while the entity and the world's colliders stay put and through a move of
+    /// the entity itself; a collider epoch change drops it, and the next visit stamps it again.
+    #[test]
+    fn a_stamp_holds_until_the_collider_epoch_moves() {
+        let (mut app, go) = hollow(EntityKind::GameObject);
+        let mark = app
+            .world_mut()
+            .register_system(super::mark_swimming_creatures);
+        let stamped = |app: &App| app.world().get::<super::SwimStamp>(go).is_some_and(|s| s.0);
+        let run = |app: &mut App| app.world_mut().run_system(mark).expect("run the swim mark");
+        run(&mut app);
+        assert!(stamped(&app), "the first visit stamps");
+        run(&mut app);
+        assert!(stamped(&app), "nothing moved: the stamp holds");
+        app.world_mut()
+            .get_mut::<Transform>(go)
+            .expect("the body has a transform")
+            .translation
+            .x += 1.0;
+        run(&mut app);
+        assert!(
+            stamped(&app),
+            "a kind the mark never admits keeps its stamp when it moves"
+        );
+        app.world_mut().resource_mut::<ColliderEpoch>().bump();
+        run(&mut app);
+        assert!(
+            !stamped(&app),
+            "the epoch moved: every stamp held before this run drops"
+        );
+        run(&mut app);
+        assert!(stamped(&app), "and the next visit stamps again");
+    }
+
+    /// The subject rule as a table, with a GameObject and the ways a Player leaves the set.
+    #[test]
+    fn the_subject_rule() {
+        let unit = |splined, memo, embodied, relayed| {
+            ground_derived(EntityKind::Unit, splined, memo, embodied, relayed)
+        };
+        let player = |splined, memo, embodied, relayed| {
+            ground_derived(EntityKind::Player, splined, memo, embodied, relayed)
+        };
+        // A creature is ours walking or idle.
+        assert!(unit(true, true, false, false));
+        assert!(unit(false, false, false, false));
+        // A possessed creature is the controller's.
+        assert!(!unit(true, true, true, false));
+        assert!(!unit(false, false, true, false));
+
+        assert!(player(true, false, false, false), "a bot's first path");
+        assert!(
+            player(false, true, false, false),
+            "and every frame after it"
+        );
+        assert!(
+            !player(false, false, false, false),
+            "before anything moves it"
+        );
+        assert!(!player(true, true, true, false), "the body we steer");
+        assert!(!player(true, true, false, true), "under the relay stream");
+
+        for kind in [EntityKind::GameObject, EntityKind::Corpse] {
+            assert!(
+                !ground_derived(kind, true, true, false, false),
+                "{kind:?} sits at the Z it was authored at"
+            );
+        }
+    }
+}

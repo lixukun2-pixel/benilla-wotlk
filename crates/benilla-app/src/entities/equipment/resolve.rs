@@ -1,0 +1,1898 @@
+//! Equipment resolution: what each unit holds and wears this frame, and where each item hangs.
+
+use benilla_protocol::EntityKind;
+use bevy::ecs::entity::EntityHashMap;
+use bevy::ecs::message::MessageCursor;
+use bevy::prelude::*;
+
+use crate::creature_anim::{HandGrip, NockedAmmo, VisualSheath, Wielded, UNIT_FLAG_DISARMED};
+use crate::items::Items;
+use crate::net::{NetCommands, NetEntity, ObjectStore};
+
+use super::super::item_glow::{self, ItemGlows};
+use super::super::Creatures;
+use super::swap::{ItemSwaps, SwapGate};
+use super::{
+    attach_id, ensure_item_model_mut, npc_equipment, DisarmFreeze, Equipment, HeldItems, HeldSlot,
+    ItemDisplays, ItemModelKind, ATTACH_SLOTS, COMPOSITE_SLOTS, HELD_SLOTS, NO_GLOW,
+    PLAYER_HELD_SLOTS,
+};
+
+/// Where one held slot's item hangs, if it shows: a melee item drawn in sheath state 1, else by its
+/// own sheath type; a ranged weapon only in state 2, a bow in the left hand and the rest in the
+/// right, and detached when stowed.
+pub(in crate::entities) fn placement(
+    slot: usize,
+    inv_type: u32,
+    item_sheath: u8,
+    unit_sheath: u8,
+) -> Option<u16> {
+    use attach_id::*;
+    let shield = inv_type == 14; // INVTYPE_SHIELD
+    match slot {
+        2 => (unit_sheath == 2).then_some(if inv_type == 15 {
+            HAND_LEFT // INVTYPE_RANGED: bows
+        } else {
+            HAND_RIGHT
+        }),
+        0 | 1 if unit_sheath == 1 => Some(match (slot, shield) {
+            (0, _) => HAND_RIGHT,
+            (_, true) => SHIELD,
+            (_, false) => HAND_LEFT,
+        }),
+        0 | 1 => match item_sheath {
+            1 => Some(if slot == 0 { BACK_RIGHT } else { BACK_LEFT }),
+            2 => Some(if slot == 0 {
+                BACK_LOWER_MAIN
+            } else {
+                BACK_LOWER_OFF
+            }),
+            3 => Some(if slot == 0 { HIP_MAIN } else { HIP_OFF }),
+            4 => Some(SHIELD_BACK),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// One held slot's enchant ids folded for [`DressKey`], over the slot's two broadcast enchants.
+fn enchant_fold(
+    s: &benilla_protocol::messages::ObjectFields,
+    kind: EntityKind,
+    slot: usize,
+) -> i32 {
+    if kind != EntityKind::Player {
+        return 0;
+    }
+    (0..2u8)
+        .filter_map(|j| s.player_visible_item_enchant(PLAYER_HELD_SLOTS[slot], j))
+        .fold(0i32, |acc, e| acc.wrapping_mul(31).wrapping_add(e as i32))
+}
+
+/// The nocked ammo's attachment: HandArrow, its model made at the ammo display update (`0x72076b`
+/// in `0x7206a0`) and shown while the `$BWP` latch holds ([`super::show_nocked_ammo`]). Only a bow
+/// gets there: gun and crossbow never attach (`gunXbow`), thrown fails the `== 0x18` gate, and a
+/// wand's Shoot has no ammo item.
+fn ammo_attach(ranged_inv_type: Option<u32>) -> Option<u16> {
+    const INVTYPE_RANGED_BOW: u32 = 0x0f;
+    (ranged_inv_type == Some(INVTYPE_RANGED_BOW)).then_some(attach_id::HAND_ARROW)
+}
+
+/// One item's glow id, requesting the glow's models; 0 when the glow DBCs are absent.
+fn resolve_glow(
+    glows: Option<&mut ItemGlows>,
+    enchant_rows: Option<&benilla_formats::EnchantCatalog>,
+    displays: &ItemDisplays,
+    display: u32,
+    enchants: impl IntoIterator<Item = u32>,
+    asset_server: &AssetServer,
+) -> i32 {
+    let Some(glows) = glows else {
+        return NO_GLOW;
+    };
+    let base = displays.catalog.get(display).map_or(0, |d| d.item_visual);
+    let visual = item_glow::effective_visual(glows, enchant_rows, base, enchants);
+    item_glow::ensure_glow_models(glows, visual, asset_server);
+    visual
+}
+
+/// The resolve inputs outside the descriptor and global caches. Skipping a unit on them is sound
+/// only while every other input of the rebuild is a store field or a catalog fixed after load.
+#[derive(Component, Clone, Copy, PartialEq)]
+#[component(storage = "SparseSet")]
+pub(in crate::entities) struct ResolveKey {
+    committed_sheath: u8,
+    visual_sheath: Option<[u8; 2]>,
+    nocked: Option<u32>,
+}
+
+/// The dress half of the resolve, one of a model widget's re-take triggers
+/// (`crate::portrait::SnapKey`). Its weapons are read above [`placement`], so a sheath that shows
+/// or hides one does not move it. Left out: the nocked ammo and quiver, which raise no model event,
+/// and what no sheath moves, read off the mirrored geometry.
+#[derive(Component, Clone, Copy, PartialEq, Eq, Debug)]
+#[component(storage = "SparseSet")]
+pub(crate) struct DressKey {
+    /// The body the widget duplicates.
+    pub(crate) display_id: Option<u32>,
+    /// Mainhand, offhand, ranged: the display id, model kind and folded enchant ids.
+    pub(crate) held: [Option<(u32, ItemModelKind, i32)>; HELD_SLOTS],
+    /// Every placed weapon's model has built parts. Deviation: the reference copies a finished
+    /// model, ours stream in, so while false the pane keeps re-taking and a late weapon is baked.
+    pub(crate) held_ready: bool,
+}
+
+/// The kit plays' item-swap edges and kit clears, read from the cast router's lanes; optional so a
+/// world without the spell-visual plugin dresses as before.
+#[derive(bevy::ecs::system::SystemParam)]
+pub(in crate::entities) struct SwapEdges<'w, 's> {
+    procs: Option<Res<'w, Messages<crate::aura_visual::AuraProc>>>,
+    clears: Option<Res<'w, Messages<crate::creature_anim::KitEffectClear>>>,
+    lists: Option<Res<'w, Messages<crate::creature_anim::UnitEffectClear>>>,
+    /// The spells a death clear spares.
+    spells: Option<Res<'w, crate::ui_action::Spells>>,
+    cursors: Local<
+        's,
+        (
+            MessageCursor<crate::aura_visual::AuraProc>,
+            MessageCursor<crate::creature_anim::KitEffectClear>,
+            MessageCursor<crate::creature_anim::UnitEffectClear>,
+        ),
+    >,
+}
+
+/// One type-17 edge on a unit.
+#[derive(Clone, Copy)]
+enum SwapEdge {
+    Begin {
+        spell_id: u32,
+        kit_id: u32,
+        item: u32,
+    },
+    EndSpell(u32),
+    EndKit(u32),
+    /// The effect-list clear (`0x744ac0`), each effect it ends putting its slot's item back
+    /// (`0x6f8700`).
+    EndList(crate::creature_anim::EffectListClear),
+}
+
+impl SwapEdges<'_, '_> {
+    /// This frame's edges by unit, the aura lane's before the kit clears, then the list clears.
+    fn take(&mut self) -> EntityHashMap<Vec<SwapEdge>> {
+        use crate::aura_visual::{AuraNode, AuraProc};
+        let mut out: EntityHashMap<Vec<SwapEdge>> = EntityHashMap::default();
+        let (proc_cursor, clear_cursor, list_cursor) = &mut *self.cursors;
+        if let Some(procs) = self.procs.as_deref() {
+            for edge in proc_cursor.read(procs) {
+                match edge {
+                    AuraProc::Begin {
+                        entity,
+                        spell_id,
+                        nodes,
+                        kit_id,
+                        ..
+                    } => {
+                        for node in nodes {
+                            if let AuraNode::ItemSwap(item) = *node {
+                                out.entry(*entity).or_default().push(SwapEdge::Begin {
+                                    spell_id: *spell_id,
+                                    kit_id: *kit_id,
+                                    item,
+                                });
+                            }
+                        }
+                    }
+                    AuraProc::Reap { entity, spell_id } => {
+                        out.entry(*entity)
+                            .or_default()
+                            .push(SwapEdge::EndSpell(*spell_id));
+                    }
+                }
+            }
+        }
+        if let Some(clears) = self.clears.as_deref() {
+            for clear in clear_cursor.read(clears) {
+                out.entry(clear.entity)
+                    .or_default()
+                    .push(SwapEdge::EndKit(clear.kit_id));
+            }
+        }
+        if let Some(lists) = self.lists.as_deref() {
+            for clear in list_cursor.read(lists) {
+                out.entry(clear.entity)
+                    .or_default()
+                    .push(SwapEdge::EndList(clear.mode));
+            }
+        }
+        out
+    }
+}
+
+/// Apply a unit's edges; a unit with no swap yet gets one only for a begin.
+fn apply_swap_edges(
+    swaps: &mut Option<&mut ItemSwaps>,
+    fresh: &mut Option<ItemSwaps>,
+    edges: &[SwapEdge],
+    spells: Option<&crate::ui_action::Spells>,
+) {
+    if swaps.is_none() && edges.iter().any(|e| matches!(e, SwapEdge::Begin { .. })) {
+        *fresh = Some(ItemSwaps::default());
+    }
+    let Some(s) = swaps.as_deref_mut().or(fresh.as_mut()) else {
+        return;
+    };
+    for edge in edges {
+        match *edge {
+            SwapEdge::Begin {
+                spell_id,
+                kit_id,
+                item,
+            } => s.begin(spell_id, kit_id, item),
+            SwapEdge::EndSpell(spell_id) => {
+                s.end_spell(spell_id);
+            }
+            SwapEdge::EndKit(kit_id) => {
+                s.end_kit(kit_id);
+            }
+            SwapEdge::EndList(mode) => {
+                s.end_list(|spell_id| mode.ends(spells, spell_id));
+            }
+        }
+    }
+}
+
+/// Lay the swaps' displays on a dress by item slot: the head, shirt to tabard and the cape.
+fn dress_swaps(eq: &mut Equipment, swapped: impl Fn(usize) -> Option<u32>) {
+    if let Some(d) = swapped(0) {
+        eq.helm = d;
+    }
+    for slot in 2..=9 {
+        if let Some(d) = swapped(slot) {
+            eq.bodyslots[slot - 2] = d;
+        }
+    }
+    if let Some(d) = swapped(10) {
+        eq.cloak = d;
+    }
+}
+
+/// The inputs whose change rebuilds a unit's dress and re-applies its swaps: the display, a
+/// player's visible items and helm flag (`0x6e4580`, `0x6dd0f0`), a clone's look (`0x730290`).
+fn dress_rebuild_key(
+    s: &benilla_protocol::messages::ObjectFields,
+    net_entity: &NetEntity,
+    mirror: Option<&benilla_protocol::messages::MirrorLook>,
+    hides_helm: bool,
+) -> u64 {
+    let mut key = u64::from(net_entity.display_id.unwrap_or(0));
+    let mut fold = |v: u64| key = key.wrapping_mul(0x0100_0000_01b3).wrapping_add(v);
+    if net_entity.kind == EntityKind::Player {
+        for slot in 0..19u8 {
+            fold(u64::from(s.player_visible_item_entry(slot).unwrap_or(0)));
+        }
+        fold(u64::from(hides_helm));
+    }
+    if let Some(m) = mirror {
+        for &d in &m.items {
+            fold(u64::from(d));
+        }
+    }
+    key
+}
+
+/// Resolve every unit's held and worn items, skipping one whose descriptor, [`ResolveKey`], item
+/// swaps and the global epochs all held still.
+#[allow(clippy::type_complexity)]
+pub(in crate::entities) fn resolve_equipment(
+    mut commands: Commands,
+    mut units: Query<(
+        Entity,
+        &NetEntity,
+        Ref<ObjectStore>,
+        Option<&HeldItems>,
+        Option<&Wielded>,
+        Option<&Equipment>,
+        Option<&VisualSheath>,
+        Option<&crate::creature_anim::AnimDriver>,
+        Option<&NockedAmmo>,
+        Option<&ResolveKey>,
+        Option<&DressKey>,
+        (Option<&DisarmFreeze>, Option<&mut ItemSwaps>),
+        Has<crate::net::SelfPlayer>,
+        Option<&super::super::mirror_image::MirrorLookOf>,
+    )>,
+    held: Option<ResMut<ItemDisplays>>,
+    templates: Res<Items>,
+    net: Res<NetCommands>,
+    asset_server: Res<AssetServer>,
+    // A character-model NPC's helm, shoulders, race and sex (CreatureDisplayInfoExtra).
+    creatures: Option<Res<Creatures>>,
+    glows: Option<ResMut<ItemGlows>>,
+    enchants: Option<Res<crate::items::Enchants>>,
+    // The template epoch and guild identity generation at the last run: the gate's global half.
+    mut last_epochs: Local<Option<(u64, u64)>>,
+    // The object lookup and the item entities' change watch, one param under Bevy's limit of 16.
+    item_objects: (crate::net::Objects, crate::items::ItemChanges),
+    // A miss sends the `CMSG_GUILD_QUERY` whose answer paints the tabard.
+    guilds: Option<Res<crate::ui_guild::GuildCache>>,
+    tabard_design: Option<Res<crate::ui_tabard::TabardDesign>>,
+    (barber, local_worn): (
+        Option<Res<crate::ui_barber::BarberBody>>,
+        Option<Res<super::LocalWornDisplay>>,
+    ),
+    mut swap_edges: SwapEdges,
+) {
+    // Drained every run, so an edge never lands twice.
+    let mut edges = swap_edges.take();
+    let Some(mut held) = held else {
+        return;
+    };
+    // A guild query answered after a player spawned changes their tabard, not their descriptor.
+    let epochs = (
+        templates.template_epoch(),
+        guilds.as_ref().map_or(0, |g| g.generation()),
+    );
+    // Drained every run, gate or not: `moved` consumes the removals.
+    let (objects, mut item_changes) = item_objects;
+    let items_moved = item_changes.moved();
+    let caches_moved = last_epochs.replace(epochs) != Some(epochs)
+        || items_moved
+        || creatures.as_ref().is_some_and(|c| c.is_changed())
+        || enchants.as_ref().is_some_and(|e| e.is_changed())
+        || tabard_design.as_ref().is_some_and(|d| d.is_changed())
+        || barber.as_ref().is_some_and(|b| b.is_changed())
+        || local_worn.as_ref().is_some_and(|l| l.is_changed());
+    let local_worn = local_worn.as_deref().copied().unwrap_or_default();
+    // Our own body in the barber chair: helm, shoulders and a shield off, the cape on.
+    let barber = barber.as_deref().filter(|b| b.open);
+    let mut glows = glows;
+    let enchant_rows = enchants.as_deref().map(|e| &e.0);
+    for (
+        entity,
+        net_entity,
+        store,
+        current,
+        current_wielded,
+        current_equipment,
+        visual_sheath,
+        driver,
+        nocked,
+        current_key,
+        current_dress,
+        (freeze, mut swaps),
+        is_self,
+        mirror,
+    ) in &mut units
+    {
+        if !matches!(net_entity.kind, EntityKind::Unit | EntityKind::Player) {
+            continue;
+        }
+        // An end edge moves only a unit that holds a swap, so kit clears elsewhere cost nothing.
+        let unit_edges = edges
+            .remove(&entity)
+            .filter(|e| swaps.is_some() || e.iter().any(|e| matches!(e, SwapEdge::Begin { .. })));
+        let s = &store.0;
+        // `PLAYER_FLAGS`' `HIDE_HELM 0x400` and `HIDE_CLOAK 0x800`; our own body dresses as the
+        // verb left it at the call until the bit moves (`0x6e0e49`, `0x6dd10e`).
+        let (hide_helm, hide_cloak) = if is_self {
+            local_worn.hides(
+                s.object_guid().unwrap_or(0),
+                s.player_hides_helm(),
+                s.player_hides_cloak(),
+            )
+        } else {
+            (s.player_hides_helm(), s.player_hides_cloak())
+        };
+        // The anim layer's committed sheath state, else the raw byte until the driver runs.
+        let committed = driver
+            .and_then(|d| d.sheath_state())
+            .or_else(|| s.unit_sheath_state())
+            .unwrap_or(0);
+        let key = ResolveKey {
+            committed_sheath: committed,
+            visual_sheath: visual_sheath.map(|v| v.0),
+            nocked: nocked.map(|n| n.display_id),
+        };
+        if !caches_moved && !store.is_changed() && current_key == Some(&key) && unit_edges.is_none()
+        {
+            continue;
+        }
+        if current_key != Some(&key) {
+            commands.entity(entity).insert(key);
+        }
+        // A clone dresses in its caster's displays (`0x730564`-`0x7306bc`).
+        let mirror = mirror.and_then(|m| m.for_display(net_entity.display_id));
+        let display_model = net_entity
+            .display_id
+            .and_then(|d| creatures.as_deref()?.models.get(&d));
+        let npc = display_model.and_then(|dm| dm.npc_appearance.as_ref());
+        // The type-17 effects: this frame's edges, a rebuild, then the item cache's answers.
+        let mut fresh = None;
+        let mut swaps = swaps.as_deref_mut();
+        if let Some(unit_edges) = &unit_edges {
+            apply_swap_edges(
+                &mut swaps,
+                &mut fresh,
+                unit_edges,
+                swap_edges.spells.as_deref(),
+            );
+            // Each new effect asks the item cache itself, a denied item again (`0x6f86d8`).
+            for edge in unit_edges {
+                if let SwapEdge::Begin { item, .. } = *edge {
+                    templates.ask_template(item, s.object_guid().unwrap_or(0), &net);
+                }
+            }
+        }
+        let mut swaps = swaps.or(fresh.as_mut());
+        if let Some(sw) = swaps.as_deref_mut() {
+            let gate = SwapGate {
+                // A character component: a character body or an extra row, or a clone (`0x730100`).
+                component: match net_entity.kind {
+                    EntityKind::Player => display_model
+                        .is_none_or(|dm| dm.is_character_body || dm.npc_appearance.is_some()),
+                    _ => npc.is_some() || mirror.is_some(),
+                },
+                // The form gate: a player in its native display or one that wears items (`0x7202c0`).
+                wears_items: net_entity.kind == EntityKind::Player
+                    && (s.unit_displayid() == s.unit_native_displayid()
+                        || net_entity.display_id.is_some_and(|d| {
+                            creatures
+                                .as_deref()
+                                .is_some_and(|c| c.catalog.wears_items(d))
+                        })),
+            };
+            let has_display = |d: u32| held.catalog.get(d).is_some();
+            if net_entity.kind == EntityKind::Player {
+                let own_cape = s
+                    .player_visible_item_entry(14)
+                    .filter(|e| *e != 0)
+                    .and_then(|e| templates.held(e, &net))
+                    .is_some_and(|t| t.display_info_id != 0);
+                sw.toggle_cloak(hide_cloak, own_cape, gate);
+            }
+            sw.rebuild(
+                dress_rebuild_key(s, net_entity, mirror, hide_helm),
+                gate,
+                has_display,
+            );
+            if sw.waiting() {
+                let guid = s.object_guid().unwrap_or(0);
+                // Any answer runs the item's `Item.dbc` row, a denial too (`0x6f8600`).
+                sw.answer(
+                    |item| {
+                        let answered = templates.template(item, guid, &net).is_some()
+                            || templates.template_answered_unknown(item);
+                        answered.then(|| {
+                            held.item_dbc
+                                .get(&item)
+                                .map(|r| (r.inventory_type, r.display))
+                        })
+                    },
+                    gate,
+                    has_display,
+                );
+            }
+        }
+        let swaps = swaps.as_deref();
+        let swapped = |slot: usize| swaps.and_then(|sw| sw.shown(slot));
+        // The hide bits are public, so another player's choice shows here; a hidden piece is
+        // display id 0, so its model and its hide masks go.
+        if net_entity.kind == EntityKind::Player {
+            let mut eq = Equipment {
+                settled: true,
+                ..default()
+            };
+            // A visible item's display (`0x758e50`): the record's, asked on a miss, else the
+            // `Item.dbc` row's until it lands; with neither the slot waits on the answer.
+            let mut visible = |entry: u32| match templates.held(entry, &net) {
+                Some(t) => t.display_info_id,
+                None => match held.item_dbc.get(&entry) {
+                    Some(r) => r.display,
+                    None => {
+                        eq.settled = false; // asked; answer pending
+                        0
+                    }
+                },
+            };
+            let mut bodyslots = [0; 8];
+            for (slot, idx) in COMPOSITE_SLOTS {
+                if let Some(entry) = s.player_visible_item_entry(slot).filter(|e| *e != 0) {
+                    bodyslots[idx] = visible(entry);
+                }
+            }
+            // The cloak (slot 14) and helm (slot 0). A hidden piece is still looked up and zeroed
+            // after, so `settled` keeps its meaning and showing it again needs no round trip.
+            let cloak = s
+                .player_visible_item_entry(14)
+                .filter(|e| *e != 0)
+                .map_or(0, &mut visible);
+            let helm = s
+                .player_visible_item_entry(0)
+                .filter(|e| *e != 0)
+                .map_or(0, &mut visible);
+            eq.bodyslots = bodyslots;
+            eq.cloak = cloak;
+            eq.helm = helm;
+            if hide_cloak {
+                eq.cloak = 0;
+            }
+            if hide_helm {
+                eq.helm = 0;
+            }
+            // A swap's display wins its slot, a hidden one too: the swaps re-apply after the
+            // helm toggles (`0x6dd0f0`, `0x6e0e00`); the cloak's own toggle settles in the swaps.
+            dress_swaps(&mut eq, swapped);
+            // The emblem, for every player; the composite paints it only on a flagged tabard.
+            eq.emblem = guilds
+                .as_deref()
+                .and_then(|g| crate::ui_guild::unit_guild_emblem(s, g, &net));
+            // The designer's preview, our own body only (`[cc+0xc]`).
+            if is_self {
+                if let Some(design) = tabard_design.as_deref().and_then(|d| d.preview()) {
+                    eq.emblem = Some(design);
+                    eq.tabard_preview = true;
+                }
+            }
+            eq.look = Some([
+                s.player_skin().unwrap_or(0),
+                s.player_face().unwrap_or(0),
+                s.player_hair_style().unwrap_or(0),
+                s.player_hair_color().unwrap_or(0),
+                s.player_facial_hair().unwrap_or(0),
+            ]);
+            // The chair's dress (`0x52f9b0`): the helm off, the barber's cape in the tabard
+            // slot, and the preview look.
+            if let Some(b) = barber.filter(|_| is_self) {
+                eq.helm = 0;
+                eq.bodyslots[7] = crate::ui_barber::BARBER_CAPE_DISPLAY;
+                eq.emblem = None;
+                eq.tabard_preview = false;
+                if b.preview.is_some() {
+                    eq.look = b.preview;
+                }
+            }
+            if current_equipment != Some(&eq) {
+                commands.entity(entity).insert(eq);
+            }
+        }
+        if net_entity.kind == EntityKind::Unit {
+            // A clone in its caster's displays, an item-swapped NPC in its row's; only the head
+            // takes a swap here.
+            let own = match mirror {
+                Some(look) => Some(super::super::mirror_image::mirror_equipment(look)),
+                None => swaps.and(npc).map(npc_equipment),
+            };
+            match own {
+                Some(mut eq) => {
+                    dress_swaps(&mut eq, swapped);
+                    if current_equipment != Some(&eq) {
+                        commands.entity(entity).insert(eq);
+                    }
+                }
+                // A swapped NPC's new display with no extra row wears nothing of its own.
+                None if swaps.is_some() && current_equipment.is_some() => {
+                    commands.entity(entity).remove::<Equipment>();
+                }
+                None => {}
+            }
+        }
+        // The sheath a slot is placed by: per arm during a draw or stow ceremony (`VisualSheath`),
+        // each weapon moving at its own clip's `$SHL`/`$SHR` key rather than at the byte change.
+        let sheath_of = |slot: usize, inv_type: u32| {
+            visual_sheath.map_or(committed, |v| v.for_slot(slot, inv_type))
+        };
+        // A player in a non-character display (a form, a morph) resolves `Wielded` but attaches no
+        // item models: the reference's attach lives on the character component.
+        let char_component = net_entity.kind != EntityKind::Player
+            || net_entity
+                .display_id
+                .and_then(|d| creatures.as_deref()?.models.get(&d))
+                .is_none_or(|dm| dm.is_character_body);
+        let mut slots: [Option<HeldSlot>; ATTACH_SLOTS] = [None; ATTACH_SLOTS];
+        let mut wielded = Wielded {
+            // Read where the reference's weapon getter reads it.
+            disarmed: s.unit_flags() & UNIT_FLAG_DISARMED != 0,
+            disarm_offhand: s.unit_flags2() & crate::creature_anim::UNIT_FLAG2_DISARM_OFFHAND != 0,
+            disarm_ranged: s.unit_flags2() & crate::creature_anim::UNIT_FLAG2_DISARM_RANGED != 0,
+            ..Wielded::default()
+        };
+        let mut ranged_inv_type = None;
+        let mut worn: [Option<(u32, ItemModelKind, i32)>; HELD_SLOTS] = [None; HELD_SLOTS];
+        // Pass 1, what each hand holds (the weapon getter with argument 1), all before the disarm
+        // ladder.
+        let mut resolved: [Option<(u32, u32, u8, u8, u8, u8)>; HELD_SLOTS] = [None; HELD_SLOTS];
+        for slot in 0..HELD_SLOTS {
+            // (display id, inventory type, item sheath type, class, subclass, material) per slot.
+            resolved[slot] = match net_entity.kind {
+                // The slot's `Item.dbc` row; no row or display 0 wields nothing (`0x725010`).
+                EntityKind::Unit => s
+                    .unit_virtual_item_entry(slot as u8)
+                    .and_then(|entry| held.item_dbc.get(&entry))
+                    .filter(|r| r.display != 0)
+                    .map(|r| {
+                        (
+                            r.display,
+                            u32::from(r.inventory_type),
+                            r.sheath,
+                            r.class,
+                            r.subclass,
+                            r.material,
+                        )
+                    }),
+                // The record's fields, else the `Item.dbc` row's until it lands (`0x758e50`,
+                // `0x758ed0`, `0x758f50`).
+                EntityKind::Player => s
+                    .player_visible_item_entry(PLAYER_HELD_SLOTS[slot])
+                    .filter(|e| *e != 0)
+                    .and_then(|entry| match templates.held(entry, &net) {
+                        Some(t) => Some((
+                            t.display_info_id,
+                            t.inventory_type,
+                            t.sheath as u8,
+                            t.class as u8,
+                            t.subclass as u8,
+                            t.material as u8,
+                        )),
+                        None => held.item_dbc.get(&entry).map(|r| {
+                            (
+                                r.display,
+                                u32::from(r.inventory_type),
+                                r.sheath,
+                                r.class,
+                                r.subclass,
+                                r.material,
+                            )
+                        }),
+                    })
+                    .filter(|r| r.0 != 0),
+                _ => None,
+            };
+            let Some((_, inv_type, item_sheath, class, subclass, material)) = resolved[slot] else {
+                continue;
+            };
+            // The item's Material, the draw and stow sound's only key.
+            wielded.materials[slot] = material;
+            // The class pair the swing and ready anims select by; the mainhand's sheath type
+            // picks the draw and stow anim (Sheath 89 at the back, HipSheath 90 at the hip).
+            match slot {
+                0 => {
+                    wielded.main = Some((class, subclass));
+                    wielded.main_sheath = item_sheath;
+                }
+                1 => {
+                    wielded.off = Some((class, subclass));
+                    wielded.off_sheath = item_sheath;
+                }
+                2 => {
+                    wielded.ranged = Some((class, subclass));
+                    wielded.ranged_sheath = item_sheath;
+                    wielded.ranged_inv = inv_type;
+                    ranged_inv_type = Some(inv_type);
+                }
+                _ => {}
+            }
+        }
+        // The held slots the weapon getter reads as empty, each with its own rising edge; a unit
+        // first seen disarmed never had one.
+        let hidden = wielded.disarmed_hands();
+        let was_hidden = current_wielded.map(Wielded::disarmed_hands);
+        let disarm_edge = |slot: usize| hidden[slot] && was_hidden.is_some_and(|w| !w[slot]);
+        let mut next_freeze = freeze.copied().unwrap_or_default();
+        for (slot, &now) in hidden.iter().enumerate() {
+            // The falling edge clears a hold: the reference re-attaches by the live sheath state.
+            // The rising edge writes it below, from the placement the item had at that moment.
+            if !now || disarm_edge(slot) {
+                next_freeze.release(slot);
+            }
+        }
+        // Pass 2, the models.
+        for slot in 0..HELD_SLOTS {
+            let Some((display, inv_type, item_sheath, _, _, _)) = resolved[slot] else {
+                continue;
+            };
+            if !char_component {
+                continue;
+            }
+            // The chair takes a shield off our own arm (`0x52fa5d`).
+            if inv_type == 14 && is_self && barber.is_some() {
+                continue;
+            }
+            let kind = if inv_type == 14 {
+                ItemModelKind::Shield
+            } else {
+                ItemModelKind::Weapon
+            };
+            // The dress, above the placement gate; its enchants come off the descriptor, since an
+            // enchant raises a model event drawn or not and `visual` exists only for a placed slot.
+            worn[slot] = Some((display, kind, enchant_fold(s, net_entity.kind, slot)));
+            let live = placement(slot, inv_type, item_sheath, sheath_of(slot, inv_type));
+            // A hidden hand's item stays where the disarm reflex left it.
+            let attach = if hidden[slot] {
+                if disarm_edge(slot) {
+                    // A drawn shield leaves the arm too (`0x73c5d0` passes its shield byte).
+                    let kept = live.filter(|a| {
+                        !matches!(
+                            *a,
+                            attach_id::HAND_RIGHT | attach_id::HAND_LEFT | attach_id::SHIELD
+                        )
+                    });
+                    next_freeze.hold(slot, display, kept);
+                    kept
+                } else {
+                    next_freeze.attach_for(slot, display)
+                }
+            } else {
+                live
+            };
+            let Some(attach) = attach else {
+                continue;
+            };
+            ensure_item_model_mut(&mut held, display, kind, &asset_server);
+            let enchants = (net_entity.kind == EntityKind::Player).then(|| {
+                // The permanent and temporary enchants, the two the slot broadcasts.
+                (0..2u8).filter_map(|j| s.player_visible_item_enchant(PLAYER_HELD_SLOTS[slot], j))
+            });
+            let visual = resolve_glow(
+                glows.as_deref_mut(),
+                enchant_rows,
+                &held,
+                display,
+                enchants.into_iter().flatten(),
+                &asset_server,
+            );
+            slots[slot] = Some(HeldSlot {
+                display,
+                kind,
+                attach,
+                visual,
+            });
+        }
+        // `held_ready` counts only placed slots: a stowed ranged weapon requests no model, and
+        // counting it would keep the pane re-taking for ever.
+        let dress = DressKey {
+            display_id: net_entity.display_id,
+            held: worn,
+            held_ready: slots[..HELD_SLOTS].iter().flatten().all(|hs| {
+                held.models
+                    .get(&(hs.display, hs.kind))
+                    .and_then(|dm| dm.parts.as_ref())
+                    .is_some()
+            }),
+        };
+        if current_dress != Some(&dress) {
+            commands.entity(entity).insert(dress);
+        }
+        // The nocked ammo, per shot from `SMSG_SPELL_START` for any caster (`ammo_attach`).
+        if let (true, Some(ammo), Some(attach)) =
+            (char_component, nocked, ammo_attach(ranged_inv_type))
+        {
+            ensure_item_model_mut(
+                &mut held,
+                ammo.display_id,
+                ItemModelKind::Ammo,
+                &asset_server,
+            );
+            // The ammo model's own visual; ammo carries no enchants.
+            let visual = resolve_glow(
+                glows.as_deref_mut(),
+                enchant_rows,
+                &held,
+                ammo.display_id,
+                [],
+                &asset_server,
+            );
+            slots[6] = Some(HeldSlot {
+                display: ammo.display_id,
+                kind: ItemModelKind::Ammo,
+                attach,
+                visual,
+            });
+        }
+        // The quiver, players only, while the ranged weapon is drawn: the first ItemClass 11 bag in
+        // the unit's own bag slots, at attachment 26. Those slots are private fields
+        // (`UpdateFields_1_12_1.cpp:237`), so only our own body shows one; the reference is
+        // inferred to match, as its scan reads the unit's own inventory. Deviation: it attaches at
+        // that clip's `$SHL`, where the reference attaches it at the draw's start, because it keys
+        // on the ranged slot's sheath so it arrives with the bow it feeds; the two are a few
+        // hundred ms apart in one clip and never seen apart.
+        if net_entity.kind == EntityKind::Player
+            && char_component
+            && sheath_of(2, ranged_inv_type.unwrap_or(0)) == 2
+        {
+            let mut quiver_display = None;
+            for bag in 19u8..23 {
+                let entry = s
+                    .player_inv_slot(bag)
+                    .and_then(|g| objects.object(g))
+                    .and_then(|o| o.object_entry());
+                let Some(t) = entry.and_then(|e| templates.held(e, &net)) else {
+                    continue;
+                };
+                if t.class == 11 && t.display_info_id != 0 {
+                    quiver_display = Some(t.display_info_id);
+                    break;
+                }
+            }
+            if let Some(display) = quiver_display {
+                ensure_item_model_mut(&mut held, display, ItemModelKind::Quiver, &asset_server);
+                slots[7] = Some(HeldSlot {
+                    display,
+                    kind: ItemModelKind::Quiver,
+                    attach: attach_id::QUIVER,
+                    visual: NO_GLOW,
+                });
+            }
+        }
+        // Helm and shoulders: a player's visible items, or an NPC's CreatureDisplayInfoExtra.
+        let head_shoulder: Option<(u32, u32, u8, u8)> = match net_entity.kind {
+            EntityKind::Player if char_component => {
+                let race = s.unit_race().unwrap_or(1);
+                let sex = s.unit_gender().unwrap_or(0).min(1);
+                let resolve = |slot: u8| {
+                    s.player_visible_item_entry(slot)
+                        .filter(|e| *e != 0)
+                        .and_then(|entry| templates.held(entry, &net))
+                        .map(|t| t.display_info_id)
+                        .filter(|d| *d != 0)
+                        .unwrap_or(0)
+                };
+                // Zero when hidden, the id the geoset half got, so the two cannot disagree; the
+                // barber chair takes both off our own body.
+                let stripped = is_self && barber.is_some();
+                // A swap wins over the hide preference, as in the geoset half.
+                let helm = match (stripped, swapped(0)) {
+                    (true, _) => 0,
+                    (false, Some(d)) => d,
+                    (false, None) if hide_helm => 0,
+                    (false, None) => resolve(0),
+                };
+                let shoulder = if stripped {
+                    0
+                } else {
+                    swapped(1).unwrap_or_else(|| resolve(2))
+                };
+                Some((helm, shoulder, race, sex))
+            }
+            EntityKind::Unit => match mirror {
+                Some(m) => Some((
+                    swapped(0).unwrap_or(m.items[0]),
+                    m.items[1],
+                    m.race,
+                    m.sex.min(1),
+                )),
+                None => npc.map(|npc| {
+                    (
+                        swapped(0).unwrap_or(npc.equipment[0]),
+                        npc.equipment[1],
+                        npc.race,
+                        npc.sex.min(1),
+                    )
+                }),
+            },
+            _ => None,
+        };
+        if let Some((helm, shoulder, race, sex)) = head_shoulder {
+            if helm != 0 {
+                let kind = ItemModelKind::Helm { race, sex };
+                ensure_item_model_mut(&mut held, helm, kind, &asset_server);
+                slots[3] = Some(HeldSlot {
+                    display: helm,
+                    kind,
+                    attach: attach_id::HELM,
+                    visual: NO_GLOW,
+                });
+            }
+            if shoulder != 0 {
+                for (kind, attach, idx) in [
+                    (ItemModelKind::ShoulderLeft, attach_id::SHOULDER_LEFT, 4),
+                    (ItemModelKind::ShoulderRight, attach_id::SHOULDER_RIGHT, 5),
+                ] {
+                    ensure_item_model_mut(&mut held, shoulder, kind, &asset_server);
+                    slots[idx] = Some(HeldSlot {
+                        display: shoulder,
+                        kind,
+                        attach,
+                        visual: NO_GLOW,
+                    });
+                }
+            }
+        }
+        let next = HeldItems { slots };
+        // A weapon at a hand's attachment closes that hand; a forearm shield does not.
+        let grip = HandGrip {
+            right: next
+                .slots
+                .iter()
+                .flatten()
+                .any(|s| s.attach == attach_id::HAND_RIGHT),
+            left: next
+                .slots
+                .iter()
+                .flatten()
+                .any(|s| s.attach == attach_id::HAND_LEFT),
+        };
+        if current != Some(&next) {
+            commands.entity(entity).insert((next, grip));
+        }
+        if current_wielded != Some(&wielded) {
+            commands.entity(entity).insert(wielded);
+        }
+        // No freeze is a real state, so the falling edge removes the component.
+        match (next_freeze.is_empty(), freeze) {
+            (true, Some(_)) => {
+                commands.entity(entity).remove::<DisarmFreeze>();
+            }
+            (false, f) if f != Some(&next_freeze) => {
+                commands.entity(entity).insert(next_freeze);
+            }
+            _ => {}
+        }
+        if let Some(sw) = fresh {
+            commands.entity(entity).insert(sw);
+        }
+    }
+}
+
+/// A corpse's dress: the reference loops its 19 `CORPSE_FIELD_ITEM` slots, each
+/// `DisplayInfoID | InventoryType << 24` (vmangos `Player.cpp:4822`). Its own `HIDE_HELM 0x08` and
+/// `HIDE_CLOAK 0x10` zero head and back; ranged is skipped and the weapons are looked up as object
+/// guids that never resolve. A bone pile wears nothing but gets an empty [`Equipment`], which also
+/// gates the attach.
+#[allow(clippy::type_complexity)]
+pub(in crate::entities) fn resolve_corpse_equipment(
+    mut commands: Commands,
+    corpses: Query<(Entity, &NetEntity, Ref<ObjectStore>, Option<&Equipment>)>,
+    held: Option<ResMut<ItemDisplays>>,
+    asset_server: Res<AssetServer>,
+    net: Res<NetCommands>,
+    // A miss sends the `CMSG_GUILD_QUERY` whose answer paints the crest.
+    guilds: Option<Res<crate::ui_guild::GuildCache>>,
+    mut last_guild_epoch: Local<Option<u64>>,
+) {
+    let Some(mut held) = held else {
+        return;
+    };
+    // A guild answer landing after the corpse streamed in changes its tabard, not its descriptor.
+    let epoch = guilds.as_ref().map_or(0, |g| g.generation());
+    let guilds_moved = last_guild_epoch.replace(epoch) != Some(epoch);
+    for (entity, net_entity, store, current) in &corpses {
+        if net_entity.kind != EntityKind::Corpse {
+            continue;
+        }
+        if !(store.is_changed() || current.is_none() || guilds_moved) {
+            continue;
+        }
+        let s = &store.0;
+        let bones = s.corpse_is_bones();
+        // Every id here is final on arrival, so `settled` always holds.
+        let mut eq = Equipment {
+            settled: true,
+            ..default()
+        };
+        if !bones {
+            for (slot, idx) in COMPOSITE_SLOTS {
+                eq.bodyslots[idx] = s.corpse_item(slot).map_or(0, |(display, _)| display);
+            }
+            if !s.corpse_hides_cloak() {
+                eq.cloak = s.corpse_item(14).map_or(0, |(display, _)| display);
+            }
+            if !s.corpse_hides_helm() {
+                eq.helm = s.corpse_item(0).map_or(0, |(display, _)| display);
+            }
+            // The crest off the corpse's own `CORPSE_FIELD_GUILD` (at tabard slot 0x12 when its
+            // display has flag bit 0), through the living body's guild cache.
+            eq.emblem = guilds
+                .as_deref()
+                .and_then(|g| crate::ui_guild::corpse_guild_emblem(s, g, &net));
+        }
+        if current != Some(&eq) {
+            commands.entity(entity).insert(eq);
+        }
+        // Helm and shoulders: ordinary slots in the reference, attachments here.
+        let mut slots: [Option<HeldSlot>; ATTACH_SLOTS] = [None; ATTACH_SLOTS];
+        if let (false, Some(look)) = (bones, s.corpse_look()) {
+            let (race, sex) = (look.race, look.sex.min(1));
+            if eq.helm != 0 {
+                let kind = ItemModelKind::Helm { race, sex };
+                ensure_item_model_mut(&mut held, eq.helm, kind, &asset_server);
+                slots[3] = Some(HeldSlot {
+                    display: eq.helm,
+                    kind,
+                    attach: attach_id::HELM,
+                    visual: NO_GLOW,
+                });
+            }
+            // Shoulders have no hide flag: the reference gates only slots 0 and 0xe.
+            if let Some((shoulder, _)) = s.corpse_item(2) {
+                for (kind, attach, idx) in [
+                    (ItemModelKind::ShoulderLeft, attach_id::SHOULDER_LEFT, 4),
+                    (ItemModelKind::ShoulderRight, attach_id::SHOULDER_RIGHT, 5),
+                ] {
+                    ensure_item_model_mut(&mut held, shoulder, kind, &asset_server);
+                    slots[idx] = Some(HeldSlot {
+                        display: shoulder,
+                        kind,
+                        attach,
+                        visual: NO_GLOW,
+                    });
+                }
+            }
+        }
+        commands.entity(entity).insert(HeldItems { slots });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use bevy::prelude::*;
+
+    use super::super::HELD_SLOTS;
+    use super::super::{Equipment, HeldItems, ItemDisplays};
+    use super::{ammo_attach, attach_id, placement, resolve_corpse_equipment, resolve_equipment};
+    use crate::items::Items;
+    use crate::net::{ClientCommand, NetCommands, NetEntity, ObjectStore};
+    use benilla_protocol::messages::{ItemInfo, ObjectFields};
+    use benilla_protocol::EntityKind;
+
+    #[test]
+    fn corpse_dresses_from_its_own_snapshot() {
+        use benilla_protocol::messages::ObjectType;
+
+        /// `CORPSE_FIELD_ITEM`, each slot `DisplayInfoID | InventoryType << 24`.
+        fn item(slot: u16, display: u32, inv: u32) -> (u16, u32) {
+            (
+                benilla_protocol::field::FIELD_CORPSE_ITEM + slot,
+                display | (inv << 24),
+            )
+        }
+        // `CORPSE_FIELD_BYTES_1` holds race and sex in bytes 1 and 2.
+        let dressed = |flags: u32| {
+            let mut pairs = vec![
+                item(0, 900, 1),
+                item(2, 901, 3),
+                item(4, 902, 5),
+                item(14, 903, 16),
+                item(15, 904, 13),
+                item(17, 905, 15),
+                (benilla_protocol::field::FIELD_CORPSE_BYTES_1, 1 << 8),
+                (benilla_protocol::field::FIELD_CORPSE_BYTES_2, 0),
+            ];
+            if flags != 0 {
+                pairs.push((benilla_protocol::field::FIELD_CORPSE_FLAGS, flags));
+            }
+            ObjectStore(ObjectFields::from_pairs(&pairs).into_created(ObjectType::Corpse))
+        };
+        let run = |store: ObjectStore| {
+            let mut app = App::new();
+            app.add_plugins((MinimalPlugins, bevy::asset::AssetPlugin::default()));
+            let (tx, _rx) = crossbeam_channel::unbounded::<ClientCommand>();
+            app.insert_resource(NetCommands(tx));
+            app.insert_resource(ItemDisplays::icons_for_tests(
+                benilla_formats::ItemDisplayCatalog::from_displays(
+                    std::collections::HashMap::new(),
+                ),
+            ));
+            let corpse = app
+                .world_mut()
+                .spawn((
+                    NetEntity {
+                        kind: EntityKind::Corpse,
+                        display_id: Some(49),
+                        scale: 1.0,
+                    },
+                    store,
+                ))
+                .id();
+            app.add_systems(Update, resolve_corpse_equipment);
+            app.update();
+            let w = app.world();
+            (
+                *w.get::<Equipment>(corpse).expect("corpse dressed"),
+                w.get::<HeldItems>(corpse).expect("attach slots").clone(),
+            )
+        };
+
+        let (eq, held) = run(dressed(0));
+        // Chest, equipment slot 4, is composite index 1.
+        assert_eq!(eq.bodyslots[1], 902, "chest off CORPSE_FIELD_ITEM[4]");
+        assert_eq!(eq.helm, 900);
+        assert_eq!(eq.cloak, 903);
+        assert!(
+            eq.settled,
+            "a corpse's gear is final on arrival — never pending"
+        );
+        assert!(held.slots[3].is_some(), "the helm attaches");
+        assert!(
+            held.slots[4].is_some() && held.slots[5].is_some(),
+            "the shoulder pair attaches off equipment slot 2"
+        );
+        assert!(
+            held.slots[..HELD_SLOTS].iter().all(Option::is_none),
+            "a corpse wears armour, never weapons"
+        );
+
+        // The corpse's own HIDE_HELM 0x08 and HIDE_CLOAK 0x10.
+        let (eq, held) = run(dressed(0x08));
+        assert_eq!(eq.helm, 0);
+        assert_eq!(eq.cloak, 903, "the cloak bit is a different bit");
+        assert!(held.slots[3].is_none(), "no helm model either");
+        let (eq, _) = run(dressed(0x10));
+        assert_eq!(eq.cloak, 0);
+        assert_eq!(eq.helm, 900);
+
+        // BONES 0x01: nothing is worn, however full the slots.
+        let (eq, held) = run(dressed(0x01));
+        assert_eq!(
+            eq,
+            Equipment {
+                settled: true,
+                ..default()
+            }
+        );
+        assert!(held.slots.iter().all(Option::is_none));
+    }
+
+    /// InventoryType 15 is a bow, 25 thrown, 26 a gun, crossbow or wand.
+    #[test]
+    fn ranged_slot_hidden_unless_ranged_drawn() {
+        for inv_type in [15, 25, 26] {
+            for item_sheath in 0..=4u8 {
+                assert_eq!(placement(2, inv_type, item_sheath, 0), None);
+                assert_eq!(placement(2, inv_type, item_sheath, 1), None);
+                let drawn = if inv_type == 15 {
+                    attach_id::HAND_LEFT
+                } else {
+                    attach_id::HAND_RIGHT
+                };
+                assert_eq!(placement(2, inv_type, item_sheath, 2), Some(drawn));
+            }
+        }
+    }
+
+    #[test]
+    fn melee_slots_stow_by_item_sheath_type() {
+        assert_eq!(placement(0, 17, 1, 0), Some(attach_id::BACK_RIGHT));
+        assert_eq!(placement(0, 21, 3, 0), Some(attach_id::HIP_MAIN));
+        assert_eq!(placement(1, 14, 4, 0), Some(attach_id::SHIELD_BACK));
+        assert_eq!(placement(0, 21, 3, 1), Some(attach_id::HAND_RIGHT));
+    }
+
+    #[test]
+    fn ammo_attach_hands_the_volleying_bow_arrow_and_nothing_else() {
+        assert_eq!(ammo_attach(Some(0x0f)), Some(attach_id::HAND_ARROW)); // bow
+        assert_eq!(ammo_attach(Some(0x19)), None); // thrown: fails the 0x18 gate
+        assert_eq!(ammo_attach(Some(0x1a)), None); // gun, crossbow or wand
+        assert_eq!(ammo_attach(None), None); // no ranged record
+    }
+
+    /// The fields a worn look reads: `PLAYER_FLAGS`, `UNIT_FIELD_BYTES_0` and each slot's
+    /// `PLAYER_VISIBLE_ITEM_<n>_ENTRYID`.
+    const PLAYER_FLAGS: u16 = benilla_protocol::field::FIELD_PLAYER_FLAGS;
+    const BYTES_0: u16 = benilla_protocol::field::FIELD_UNIT_BYTES_0;
+
+    fn wearing(flags: u32, entries: &[(u8, u32)]) -> ObjectStore {
+        let mut pairs = vec![
+            (BYTES_0, 1 | 1 << 8), // race 1 (human), class 1, gender 0 (male)
+            (PLAYER_FLAGS, flags),
+        ];
+        for (slot, entry) in entries {
+            pairs.push((
+                benilla_protocol::field::player_visible_item_entry_field(*slot),
+                *entry,
+            ));
+        }
+        ObjectStore(ObjectFields::from_pairs(&pairs))
+    }
+
+    fn worn(display_info_id: u32, inventory_type: u32) -> ItemInfo {
+        ItemInfo {
+            display_info_id,
+            inventory_type,
+            ..crate::items::test_template("Worn")
+        }
+    }
+
+    /// One resolve pass over a player in helm 900, cloak 800 and chest 700: the [`Equipment`] and
+    /// whether the helm model attached.
+    fn dress(flags: u32) -> (Equipment, bool) {
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, bevy::asset::AssetPlugin::default()));
+        let mut items = Items::default();
+        items.insert_template(100, Some(worn(900, 1))); // INVTYPE_HEAD
+        items.insert_template(200, Some(worn(800, 16))); // INVTYPE_CLOAK
+        items.insert_template(300, Some(worn(700, 5))); // INVTYPE_CHEST
+        let (tx, rx) = crossbeam_channel::unbounded::<ClientCommand>();
+        app.insert_resource(items);
+        app.init_resource::<crate::net::GuidIndex>();
+        app.insert_resource(NetCommands(tx));
+        app.insert_resource(ItemDisplays::icons_for_tests(
+            benilla_formats::ItemDisplayCatalog::from_displays(std::collections::HashMap::new()),
+        ));
+        let player = app
+            .world_mut()
+            .spawn((
+                NetEntity {
+                    kind: EntityKind::Player,
+                    display_id: Some(49),
+                    scale: 1.0,
+                },
+                wearing(flags, &[(0, 100), (14, 200), (4, 300)]),
+            ))
+            .id();
+        app.add_systems(Update, resolve_equipment);
+        app.update();
+        drop(rx);
+        let w = app.world();
+        let eq = *w.get::<Equipment>(player).expect("equipment resolved");
+        let helm_attached = w
+            .get::<HeldItems>(player)
+            .is_some_and(|h| h.slots[3].is_some());
+        (eq, helm_attached)
+    }
+
+    /// `PLAYER_FLAGS`' `HIDE_HELM 0x400` and `HIDE_CLOAK 0x800` zero the resolved display ids.
+    #[test]
+    fn the_hide_preferences_undress_the_helm_and_cloak_on_a_world_body() {
+        let (shown, helm_attached) = dress(0);
+        assert_eq!(shown.helm, 900, "no preference set: the helm is worn");
+        assert_eq!(shown.cloak, 800, "…and so is the cloak");
+        assert!(
+            helm_attached,
+            "…and the helm's attach sub-model is asked for"
+        );
+
+        let (hidden, helm_attached) = dress(0x400 | 0x800);
+        assert_eq!(hidden.helm, 0, "hide-helm zeroes the head slot");
+        assert_eq!(hidden.cloak, 0, "hide-cloak zeroes the back slot");
+        assert!(
+            !helm_attached,
+            "the ATTACH half follows the geoset half — the two can never disagree"
+        );
+        assert_eq!(
+            hidden.bodyslots, shown.bodyslots,
+            "and nothing else the player is wearing moves"
+        );
+        assert!(hidden.settled, "the worn set is still fully resolved");
+    }
+
+    #[test]
+    fn the_two_hide_preferences_do_not_reach_each_other() {
+        let (helm_only, helm_attached) = dress(0x400);
+        assert_eq!((helm_only.helm, helm_only.cloak), (0, 800));
+        assert!(!helm_attached);
+        let (cloak_only, helm_attached) = dress(0x800);
+        assert_eq!((cloak_only.helm, cloak_only.cloak), (900, 0));
+        assert!(helm_attached);
+    }
+
+    /// `0x758e50`: a worn entry with no record yet dresses off its `Item.dbc` row, and an entry
+    /// with neither keeps the body waiting on the answer.
+    #[test]
+    fn an_uncached_worn_item_dresses_off_its_item_dbc_row() {
+        let run = |helm_row: bool| {
+            let mut app = App::new();
+            app.add_plugins((MinimalPlugins, bevy::asset::AssetPlugin::default()));
+            let mut items = Items::default();
+            items.insert_template(200, Some(worn(800, 16)));
+            let (tx, rx) = crossbeam_channel::unbounded::<ClientCommand>();
+            app.insert_resource(items);
+            app.init_resource::<crate::net::GuidIndex>();
+            app.insert_resource(NetCommands(tx));
+            let mut displays = ItemDisplays::icons_for_tests(
+                benilla_formats::ItemDisplayCatalog::from_displays(std::collections::HashMap::new()),
+            );
+            if helm_row {
+                displays.item_dbc.insert(
+                    100,
+                    benilla_formats::ItemDbcRow {
+                        display: 555,
+                        inventory_type: 1,
+                        ..Default::default()
+                    },
+                );
+            }
+            app.insert_resource(displays);
+            let player = app
+                .world_mut()
+                .spawn((
+                    NetEntity {
+                        kind: EntityKind::Player,
+                        display_id: Some(49),
+                        scale: 1.0,
+                    },
+                    wearing(0, &[(0, 100), (14, 200)]),
+                ))
+                .id();
+            app.add_systems(Update, resolve_equipment);
+            app.update();
+            let asked = rx
+                .try_iter()
+                .any(|c| matches!(c, ClientCommand::ItemQuery { entry: 100, .. }));
+            (*app.world().get::<Equipment>(player).unwrap(), asked)
+        };
+        let (eq, asked) = run(true);
+        assert_eq!((eq.helm, eq.cloak), (555, 800));
+        assert!(eq.settled, "a row stands in for the record");
+        assert!(asked, "the record is still asked for");
+        let (eq, _) = run(false);
+        assert_eq!(eq.helm, 0);
+        assert!(!eq.settled, "neither: the body waits on the answer");
+    }
+
+    /// A world with a hidden-helm player in helm 900, `Item.dbc` row 500 a head item of display
+    /// 777 and row 501 a robe of display 778, and the kit lanes registered.
+    fn swap_world(flags: u32) -> (App, Entity, crossbeam_channel::Receiver<ClientCommand>) {
+        use benilla_formats::{ItemDbcRow, ItemDisplay, ItemDisplayCatalog};
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, bevy::asset::AssetPlugin::default()));
+        app.add_message::<crate::aura_visual::AuraProc>();
+        app.add_message::<crate::creature_anim::KitEffectClear>();
+        app.add_message::<crate::creature_anim::UnitEffectClear>();
+        let mut items = Items::default();
+        items.insert_template(100, Some(worn(900, 1)));
+        items.insert_template(501, Some(worn(778, 20)));
+        let (tx, rx) = crossbeam_channel::unbounded::<ClientCommand>();
+        app.insert_resource(items);
+        app.init_resource::<crate::net::GuidIndex>();
+        app.insert_resource(NetCommands(tx));
+        let catalog = ItemDisplayCatalog::from_displays(
+            [900, 777, 778]
+                .into_iter()
+                .map(|d| (d, ItemDisplay::default()))
+                .collect(),
+        );
+        let mut displays = ItemDisplays::icons_for_tests(catalog);
+        for (item, display, inventory_type) in [(500, 777, 1), (501, 778, 20)] {
+            displays.item_dbc.insert(
+                item,
+                ItemDbcRow {
+                    display,
+                    inventory_type,
+                    ..Default::default()
+                },
+            );
+        }
+        app.insert_resource(displays);
+        let player = app
+            .world_mut()
+            .spawn((
+                NetEntity {
+                    kind: EntityKind::Player,
+                    display_id: Some(49),
+                    scale: 1.0,
+                },
+                wearing(flags, &[(0, 100)]),
+            ))
+            .id();
+        app.add_systems(Update, resolve_equipment);
+        app.update();
+        (app, player, rx)
+    }
+
+    fn swap_begin(app: &mut App, entity: Entity, spell_id: u32, kit_id: u32, item: u32) {
+        app.world_mut()
+            .write_message(crate::aura_visual::AuraProc::Begin {
+                entity,
+                spell_id,
+                nodes: vec![crate::aura_visual::AuraNode::ItemSwap(item)],
+                kit_id,
+                body_only: false,
+            });
+    }
+
+    fn helm(app: &App, player: Entity) -> (u32, Option<u32>) {
+        let w = app.world();
+        let held = w.get::<HeldItems>(player).and_then(|h| h.slots[3]);
+        (
+            w.get::<Equipment>(player).unwrap().helm,
+            held.map(|s| s.display),
+        )
+    }
+
+    /// CharProc 17 waits on a late template, then dresses the head, model and geoset half alike;
+    /// the aura's end puts the worn helm back.
+    #[test]
+    fn an_item_swap_applies_on_its_late_template_and_restores_at_the_aura_end() {
+        let (mut app, player, rx) = swap_world(0);
+        assert_eq!(helm(&app, player), (900, Some(900)));
+        swap_begin(&mut app, player, 44212, 8381, 500);
+        app.update();
+        assert_eq!(helm(&app, player), (900, Some(900)), "no template yet");
+        assert!(
+            rx.try_iter()
+                .any(|c| matches!(c, ClientCommand::ItemQuery { entry: 500, .. })),
+            "the item cache is asked"
+        );
+        app.world_mut()
+            .resource_mut::<Items>()
+            .insert_template(500, Some(worn(1, 1)));
+        app.update();
+        assert_eq!(
+            helm(&app, player),
+            (777, Some(777)),
+            "the Item.dbc row's display, not the template's"
+        );
+        app.world_mut()
+            .write_message(crate::aura_visual::AuraProc::Reap {
+                entity: player,
+                spell_id: 44212,
+            });
+        app.update();
+        assert_eq!(helm(&app, player), (900, Some(900)));
+    }
+
+    /// A cached item applies the frame its kit plays, over a hidden helm and on the chest for a
+    /// robe; a kit clear ends it.
+    #[test]
+    fn a_cached_item_swap_applies_at_once_and_a_kit_clear_ends_it() {
+        let (mut app, player, _rx) = swap_world(0x400);
+        assert_eq!(helm(&app, player), (0, None));
+        app.world_mut()
+            .resource_mut::<Items>()
+            .insert_template(500, Some(worn(1, 1)));
+        swap_begin(&mut app, player, 44212, 8381, 500);
+        swap_begin(&mut app, player, 61401, 12024, 501);
+        app.update();
+        assert_eq!(
+            helm(&app, player),
+            (777, Some(777)),
+            "a swap wins over hide-helm"
+        );
+        let chest = |app: &App| app.world().get::<Equipment>(player).unwrap().bodyslots[1];
+        assert_eq!(chest(&app), 778);
+        app.world_mut()
+            .write_message(crate::creature_anim::KitEffectClear {
+                entity: player,
+                kit_id: 8381,
+            });
+        app.update();
+        assert_eq!(helm(&app, player), (0, None), "hidden again");
+        assert_eq!(chest(&app), 778, "the other kit's swap stays");
+    }
+
+    /// The effect-list clear ends the swaps it reaches, each putting its slot's own item back: a
+    /// death spares a death-persistent spell's, a release takes it too (`0x744ac0`, `0x6f8700`).
+    #[test]
+    fn a_list_clear_ends_the_swaps_but_a_death_persistent_spells() {
+        use crate::creature_anim::{EffectListClear, UnitEffectClear};
+        let (mut app, player, _rx) = swap_world(0);
+        app.insert_resource(EffectListClear::death_persistent_for_tests(61401));
+        app.world_mut()
+            .resource_mut::<Items>()
+            .insert_template(500, Some(worn(1, 1)));
+        swap_begin(&mut app, player, 44212, 8381, 500);
+        swap_begin(&mut app, player, 61401, 12024, 501);
+        app.update();
+        let chest = |app: &App| app.world().get::<Equipment>(player).unwrap().bodyslots[1];
+        assert_eq!((helm(&app, player).0, chest(&app)), (777, 778));
+        let clear = |app: &mut App, mode| {
+            app.world_mut().write_message(UnitEffectClear {
+                entity: player,
+                mode,
+            });
+            app.update();
+        };
+        clear(&mut app, EffectListClear::Death);
+        assert_eq!(
+            helm(&app, player),
+            (900, Some(900)),
+            "the worn helm is back"
+        );
+        assert_eq!(chest(&app), 778, "the persistent spell's swap stays");
+        clear(&mut app, EffectListClear::Release);
+        assert_ne!(chest(&app), 778, "the release ends it");
+    }
+
+    /// A denied item is asked again by the next effect, which waits on that answer; a denial still
+    /// dresses the item's `Item.dbc` row.
+    #[test]
+    fn a_denied_item_is_asked_again_by_the_next_effect() {
+        let (mut app, player, rx) = swap_world(0);
+        let asks = |rx: &crossbeam_channel::Receiver<ClientCommand>| {
+            rx.try_iter()
+                .filter(|c| matches!(c, ClientCommand::ItemQuery { entry: 500, .. }))
+                .count()
+        };
+        swap_begin(&mut app, player, 44212, 8381, 500);
+        app.update();
+        assert_eq!(asks(&rx), 1);
+        app.world_mut()
+            .resource_mut::<Items>()
+            .insert_template(500, None);
+        app.update();
+        assert_eq!(helm(&app, player), (777, Some(777)), "the denial applies");
+        assert_eq!(asks(&rx), 0, "the polling read keeps the denial");
+        app.world_mut()
+            .write_message(crate::creature_anim::KitEffectClear {
+                entity: player,
+                kit_id: 8381,
+            });
+        swap_begin(&mut app, player, 44212, 8382, 500);
+        app.update();
+        assert_eq!(asks(&rx), 1, "the next effect asks again");
+        assert_eq!(helm(&app, player), (900, Some(900)), "and waits on it");
+        app.world_mut()
+            .resource_mut::<Items>()
+            .insert_template(500, None);
+        app.update();
+        assert_eq!(helm(&app, player), (777, Some(777)));
+    }
+
+    /// An unmarked store edit must not land, as the gate skips the unit; a marked one must.
+    #[test]
+    fn an_unchanged_unit_is_not_rebuilt_and_a_real_change_still_lands() {
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, bevy::asset::AssetPlugin::default()));
+        let mut items = Items::default();
+        items.insert_template(100, Some(worn(900, 1))); // INVTYPE_HEAD
+        items.insert_template(101, Some(worn(901, 1))); // the swap target
+        let (tx, rx) = crossbeam_channel::unbounded::<ClientCommand>();
+        app.insert_resource(items);
+        app.init_resource::<crate::net::GuidIndex>();
+        app.insert_resource(NetCommands(tx));
+        app.insert_resource(ItemDisplays::icons_for_tests(
+            benilla_formats::ItemDisplayCatalog::from_displays(std::collections::HashMap::new()),
+        ));
+        let player = app
+            .world_mut()
+            .spawn((
+                NetEntity {
+                    kind: EntityKind::Player,
+                    display_id: Some(49),
+                    scale: 1.0,
+                },
+                wearing(0, &[(0, 100)]),
+            ))
+            .id();
+        app.add_systems(Update, resolve_equipment);
+        app.update(); // the first run resolves
+        app.update(); // steady state: this frame skips
+        assert_eq!(app.world().get::<Equipment>(player).unwrap().helm, 900);
+
+        // Helm entry 100 to 101 without marking the store changed.
+        app.world_mut()
+            .get_mut::<ObjectStore>(player)
+            .unwrap()
+            .bypass_change_detection()
+            .0
+            .merge(ObjectFields::from_pairs(&[(
+                benilla_protocol::field::player_visible_item_entry_field(0),
+                101,
+            )]));
+        app.update();
+        assert_eq!(
+            app.world().get::<Equipment>(player).unwrap().helm,
+            900,
+            "an unmarked store must not be rebuilt — the gate held"
+        );
+
+        // Marked changed, as every wire update is.
+        app.world_mut()
+            .get_mut::<ObjectStore>(player)
+            .unwrap()
+            .set_changed();
+        app.update();
+        assert_eq!(
+            app.world().get::<Equipment>(player).unwrap().helm,
+            901,
+            "a marked store rebuilds — the gate opens"
+        );
+        drop(rx);
+    }
+
+    #[test]
+    fn a_disarm_takes_a_drawn_weapon_off_the_hand_and_leaves_a_stowed_one() {
+        use crate::creature_anim::Wielded;
+
+        /// Raw field indices; byte 0 of `UNIT_FIELD_BYTES_2` is the sheath state.
+        const UNIT_FLAGS: u16 = benilla_protocol::field::FIELD_UNIT_FLAGS;
+        const UNIT_BYTES_2: u16 = benilla_protocol::field::FIELD_UNIT_BYTES_2;
+        const VISIBLE_ITEM_MAINHAND_ENTRY: u16 =
+            benilla_protocol::field::player_visible_item_entry_field(15);
+        /// `UNIT_FLAG_DISARMED`.
+        const DISARMED: u32 = 0x0020_0000;
+
+        // A one-handed sword (class 2, subclass 7, InventoryType 21) of sheath type 3: the hip.
+        let store = |flags: u32, sheath: u8| {
+            ObjectStore(ObjectFields::from_pairs(&[
+                (BYTES_0, 1 | 1 << 8), // race 1 (human), class 1, male
+                (UNIT_FLAGS, flags),
+                (UNIT_BYTES_2, u32::from(sheath)),
+                (VISIBLE_ITEM_MAINHAND_ENTRY, 500),
+            ]))
+        };
+        let spawn = |flags: u32, sheath: u8| {
+            let mut app = App::new();
+            app.add_plugins((MinimalPlugins, bevy::asset::AssetPlugin::default()));
+            let mut items = Items::default();
+            items.insert_template(
+                500,
+                Some(ItemInfo {
+                    class: 2,
+                    subclass: 7,
+                    display_info_id: 950,
+                    inventory_type: 21,
+                    sheath: 3,
+                    ..crate::items::test_template("Worn Shortsword")
+                }),
+            );
+            let (tx, rx) = crossbeam_channel::unbounded::<ClientCommand>();
+            app.insert_resource(items);
+            app.init_resource::<crate::net::GuidIndex>();
+            app.insert_resource(NetCommands(tx));
+            app.insert_resource(ItemDisplays::icons_for_tests(
+                benilla_formats::ItemDisplayCatalog::from_displays(
+                    std::collections::HashMap::new(),
+                ),
+            ));
+            let player = app
+                .world_mut()
+                .spawn((
+                    NetEntity {
+                        kind: EntityKind::Player,
+                        display_id: Some(49),
+                        scale: 1.0,
+                    },
+                    store(flags, sheath),
+                ))
+                .id();
+            app.add_systems(Update, resolve_equipment);
+            app.update();
+            (app, player, rx)
+        };
+        fn mainhand(app: &App, player: Entity) -> Option<u16> {
+            app.world()
+                .get::<HeldItems>(player)
+                .and_then(|h| h.slots[0].as_ref())
+                .map(|slot| slot.attach)
+        }
+
+        // (1) Drawn at the edge: detached, and not put back on the hip either.
+        let (mut app, player, rx) = spawn(0, 1);
+        assert_eq!(
+            mainhand(&app, player),
+            Some(attach_id::HAND_RIGHT),
+            "control: drawn, in the right hand"
+        );
+        *app.world_mut().get_mut::<ObjectStore>(player).unwrap() = store(DISARMED, 1);
+        app.update();
+        assert!(
+            app.world().get::<Wielded>(player).unwrap().disarmed,
+            "the flag reached the hands"
+        );
+        assert_eq!(
+            mainhand(&app, player),
+            None,
+            "a drawn weapon leaves the hand on the disarm edge"
+        );
+        // It comes back when the flag clears.
+        *app.world_mut().get_mut::<ObjectStore>(player).unwrap() = store(0, 1);
+        app.update();
+        assert_eq!(
+            mainhand(&app, player),
+            Some(attach_id::HAND_RIGHT),
+            "re-armed: the weapon is put back"
+        );
+        drop(rx);
+
+        // (2) Stowed at the edge: it stays on the hip, even when the unit then draws.
+        let (mut app, player, rx) = spawn(0, 0);
+        assert_eq!(mainhand(&app, player), Some(attach_id::HIP_MAIN));
+        *app.world_mut().get_mut::<ObjectStore>(player).unwrap() = store(DISARMED, 0);
+        app.update();
+        assert_eq!(
+            mainhand(&app, player),
+            Some(attach_id::HIP_MAIN),
+            "a stowed weapon is left exactly where it is"
+        );
+        *app.world_mut().get_mut::<ObjectStore>(player).unwrap() = store(DISARMED, 1);
+        app.update();
+        assert_eq!(
+            mainhand(&app, player),
+            Some(attach_id::HIP_MAIN),
+            "and stays there — a disarmed hand cannot draw"
+        );
+        drop(rx);
+
+        // (3) Disarmed when first seen: nothing was ever attached.
+        let (app, player, rx) = spawn(DISARMED, 1);
+        assert_eq!(
+            mainhand(&app, player),
+            None,
+            "a unit that streams in disarmed shows no mainhand weapon"
+        );
+        drop(rx);
+    }
+
+    /// `UNIT_VIRTUAL_ITEM_SLOT_ID` in the shared index space, and `UNIT_FIELD_BYTES_2`.
+    const VIRTUAL_ITEM: u16 = benilla_protocol::field::FIELD_UNIT_VIRTUAL_ITEM_SLOT_ID;
+    const UNIT_BYTES_2: u16 = benilla_protocol::field::FIELD_UNIT_BYTES_2;
+
+    /// A creature holding `items` (slot, entry); rows: hip sword 500, back 2H 501, bow 502, 503 display 0.
+    fn creature_app(items: &[(u16, u32)], sheath: u8) -> (App, Entity) {
+        use benilla_formats::ItemDbcRow;
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, bevy::asset::AssetPlugin::default()));
+        let (tx, _rx) = crossbeam_channel::unbounded::<ClientCommand>();
+        app.init_resource::<Items>();
+        app.init_resource::<crate::net::GuidIndex>();
+        app.insert_resource(NetCommands(tx));
+        let mut displays = ItemDisplays::icons_for_tests(
+            benilla_formats::ItemDisplayCatalog::from_displays(std::collections::HashMap::new()),
+        );
+        let row = |display, class, subclass, material, inventory_type, sheath| ItemDbcRow {
+            display,
+            class,
+            subclass,
+            material,
+            inventory_type,
+            sheath,
+        };
+        displays.item_dbc = [
+            (500, row(950, 2, 7, 1, 21, 3)),
+            (501, row(951, 2, 8, 1, 17, 1)),
+            (502, row(952, 2, 2, 2, 15, 0)),
+            (503, row(0, 2, 7, 1, 21, 3)),
+        ]
+        .into();
+        app.insert_resource(displays);
+        let creature = app
+            .world_mut()
+            .spawn((
+                NetEntity {
+                    kind: EntityKind::Unit,
+                    display_id: Some(3167),
+                    scale: 1.0,
+                },
+                creature_store(items, sheath),
+            ))
+            .id();
+        app.add_systems(Update, resolve_equipment);
+        app.update();
+        (app, creature)
+    }
+
+    fn creature_store(items: &[(u16, u32)], sheath: u8) -> ObjectStore {
+        let mut pairs: Vec<(u16, u32)> =
+            items.iter().map(|&(s, e)| (VIRTUAL_ITEM + s, e)).collect();
+        pairs.push((UNIT_BYTES_2, u32::from(sheath)));
+        ObjectStore(ObjectFields::from_pairs(&pairs))
+    }
+
+    fn held_slot(app: &App, creature: Entity, slot: usize) -> Option<(u32, u16)> {
+        app.world()
+            .get::<HeldItems>(creature)
+            .and_then(|h| h.slots[slot].as_ref())
+            .map(|s| (s.display, s.attach))
+    }
+
+    #[test]
+    fn a_creature_slot_with_a_row_dresses_from_it() {
+        use crate::creature_anim::Wielded;
+        let (app, creature) = creature_app(&[(0, 500), (2, 502)], 0);
+        assert_eq!(
+            held_slot(&app, creature, 0),
+            Some((950, attach_id::HIP_MAIN)),
+            "the row's display, hung by its own sheath type while stowed"
+        );
+        assert_eq!(
+            held_slot(&app, creature, 2),
+            None,
+            "a ranged weapon shows only when drawn"
+        );
+        let w = *app
+            .world()
+            .get::<Wielded>(creature)
+            .expect("hands resolved");
+        assert_eq!(w.main, Some((2, 7)));
+        assert_eq!(w.main_sheath, 3);
+        assert_eq!(w.ranged, Some((2, 2)));
+        assert_eq!(w.ranged_inv, 15);
+        assert_eq!(w.materials[0], 1);
+
+        let (app, creature) = creature_app(&[(0, 500)], 1);
+        assert_eq!(
+            held_slot(&app, creature, 0),
+            Some((950, attach_id::HAND_RIGHT)),
+            "melee drawn: in the right hand"
+        );
+    }
+
+    #[test]
+    fn a_creature_slot_with_no_row_or_display_holds_nothing() {
+        use crate::creature_anim::Wielded;
+        for entry in [0, 9999, 503] {
+            let (app, creature) = creature_app(&[(0, entry)], 1);
+            assert_eq!(held_slot(&app, creature, 0), None, "entry {entry}");
+            let w = *app
+                .world()
+                .get::<Wielded>(creature)
+                .expect("hands resolved");
+            assert_eq!(w.main, None, "entry {entry}");
+        }
+    }
+
+    #[test]
+    fn a_creature_slot_that_changes_rehangs_its_item() {
+        use crate::creature_anim::Wielded;
+        let (mut app, creature) = creature_app(&[(0, 500)], 0);
+        assert_eq!(
+            held_slot(&app, creature, 0),
+            Some((950, attach_id::HIP_MAIN))
+        );
+        *app.world_mut().get_mut::<ObjectStore>(creature).unwrap() = creature_store(&[(0, 501)], 0);
+        app.update();
+        assert_eq!(
+            held_slot(&app, creature, 0),
+            Some((951, attach_id::BACK_RIGHT)),
+            "the new row's display and sheath type"
+        );
+        *app.world_mut().get_mut::<ObjectStore>(creature).unwrap() = creature_store(&[(0, 0)], 0);
+        app.update();
+        assert_eq!(
+            held_slot(&app, creature, 0),
+            None,
+            "a cleared slot holds nothing"
+        );
+        assert_eq!(app.world().get::<Wielded>(creature).unwrap().main, None);
+    }
+
+    #[test]
+    fn the_hands_keep_the_worn_reading_through_a_disarm() {
+        use crate::creature_anim::Wielded;
+
+        const UNIT_FLAGS: u16 = benilla_protocol::field::FIELD_UNIT_FLAGS;
+        const VISIBLE_ITEM_MAINHAND_ENTRY: u16 =
+            benilla_protocol::field::player_visible_item_entry_field(15);
+        const DISARMED: u32 = 0x0020_0000;
+
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, bevy::asset::AssetPlugin::default()));
+        let mut items = Items::default();
+        items.insert_template(
+            500,
+            Some(ItemInfo {
+                class: 2,
+                subclass: 7,
+                display_info_id: 950,
+                inventory_type: 21,
+                sheath: 3,
+                ..crate::items::test_template("Worn Shortsword")
+            }),
+        );
+        let (tx, rx) = crossbeam_channel::unbounded::<ClientCommand>();
+        app.insert_resource(items);
+        app.init_resource::<crate::net::GuidIndex>();
+        app.insert_resource(NetCommands(tx));
+        app.insert_resource(ItemDisplays::icons_for_tests(
+            benilla_formats::ItemDisplayCatalog::from_displays(std::collections::HashMap::new()),
+        ));
+        let player = app
+            .world_mut()
+            .spawn((
+                NetEntity {
+                    kind: EntityKind::Player,
+                    display_id: Some(49),
+                    scale: 1.0,
+                },
+                ObjectStore(ObjectFields::from_pairs(&[
+                    (BYTES_0, 1 | 1 << 8),
+                    (UNIT_FLAGS, DISARMED),
+                    (VISIBLE_ITEM_MAINHAND_ENTRY, 500),
+                ])),
+            ))
+            .id();
+        app.add_systems(Update, resolve_equipment);
+        app.update();
+        drop(rx);
+        let w = *app.world().get::<Wielded>(player).expect("hands resolved");
+        assert!(w.disarmed);
+        assert_eq!(w.main, Some((2, 7)), "GetWeapon(0, 1) still sees the sword");
+        assert_eq!(w.armed_main(), None, "GetWeapon(0, 0) is NULL");
+        assert_eq!(
+            w.disarmed_hands(),
+            [true, false, false],
+            "the main hand is the one hidden"
+        );
+    }
+}

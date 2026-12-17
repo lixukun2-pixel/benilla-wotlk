@@ -1,0 +1,55 @@
+<Ui>
+    <!--
+        benilla's fixes to the stock FrameXML Lua, loaded after every stock file.
+    -->
+    <Script><![CDATA[
+        -- Deviation: re-runs UIParent_ManageFramePositions after DurabilityFrame's own OnEvent. The
+        -- pass seats the frame 20 further in while a side glyph shows (UIParent.lua:1759-1768),
+        -- but the stock frame runs it only from OnShow/OnHide, so a glyph appearing while the frame
+        -- is shown leaves the shield's overhang off the screen edge. The stock handler runs first,
+        -- unchanged, on the arguments the dispatch passed.
+        if DurabilityFrame then
+            local refOnEvent = DurabilityFrame:GetScript("OnEvent")
+            DurabilityFrame:SetScript("OnEvent", function(self, ...)
+                if refOnEvent then refOnEvent(self, ...) end
+                UIParent_ManageFramePositions()
+            end)
+        end
+
+        -- Deviation: every Effects row applies on Okay here, so none asks for a restart or a
+        -- logout. The stock table marks Texture Filtering and Player Texture gameRestart and
+        -- Terrain Texture and Terrain Highlights logout (VideoOptionsPanels.lua:384-399), which
+        -- BlizzardOptionsPanel_OnEvent copies onto the controls at PLAYER_ENTERING_WORLD
+        -- (OptionsPanelTemplates.lua:326-329) for VideoOptionsFrame_OnHide's popups and the
+        -- tooltips' requirement line.
+        if EffectsPanelOptions then
+            for _, entry in pairs(EffectsPanelOptions) do
+                entry.gameRestart = nil
+                entry.logout = nil
+                entry.tooltipRequirement = nil
+            end
+        end
+
+        -- Deviation: drops a channel notice the stock strings have no line for. The stock handler
+        -- formats `CHAT_<token>_NOTICE` unchecked (ChatFrame.lua:2792-2802), so such a notice
+        -- raises "bad argument #1 to 'format'" and prints nothing; GlobalStrings.lua has no
+        -- CHAT_NOT_IN_LFG_NOTICE, and a server that restricts LookingForGroup sends NOT_IN_LFG at
+        -- every city entry. Nothing in the handler ahead of that line acts on such a notice, so
+        -- the window is left as the raise leaves it.
+        if ChatFrame_AddMessageEventFilter then
+            ChatFrame_AddMessageEventFilter("CHAT_MSG_CHANNEL_NOTICE", function(_, _, token)
+                return not (_G["CHAT_" .. token .. "_NOTICE_BN"] or _G["CHAT_" .. token .. "_NOTICE"])
+            end)
+        end
+
+        -- Deviation: hides Mac Options on the game menu so every platform shows the same menu.
+        -- On macOS the stock OnLoad shows GameMenuButtonMacOptions, grows GameMenuFrame from 240
+        -- to 266 and anchors GameMenuButtonUIOptions under it (GameMenuFrame.xml:109-118), but
+        -- benilla has neither the movie recorder nor the music player remote (docs/DEVIATIONS.md).
+        if GameMenuButtonMacOptions and GameMenuButtonMacOptions:IsShown() then
+            GameMenuButtonMacOptions:Hide()
+            GameMenuFrame:SetHeight(GameMenuFrame:GetHeight() - 26)
+            GameMenuButtonUIOptions:SetPoint("TOP", GameMenuButtonSoundOptions, "BOTTOM", 0, -1)
+        end
+    ]]></Script>
+</Ui>

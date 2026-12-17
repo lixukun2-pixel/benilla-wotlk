@@ -1,0 +1,444 @@
+//! Drives the stock reader window (`ItemTextFrame.xml`, off the player's chain) through the
+//! engine: lends a reader at the call, fires `ITEM_TEXT_BEGIN`, `ITEM_TEXT_READY` and
+//! `ITEM_TEXT_CLOSED`, and asserts what the Lua paints.
+
+use benilla_ui::script::{LiveState, UiScript};
+
+/// What a test reader lends: the getters' answers, the creator, and the turns and closes asked.
+#[derive(Default)]
+struct ItemTextState {
+    item: String,
+    creator: Option<String>,
+    text: String,
+    page: u32,
+    has_next: bool,
+    material: Option<String>,
+    turns: Vec<bool>,
+    closes: u32,
+}
+
+impl LiveState for ItemTextState {
+    fn unit_flags(&self, _guid: u64) -> Option<u32> {
+        None
+    }
+    fn unit_health(&self, _guid: u64) -> Option<u32> {
+        None
+    }
+    fn active_player(&self) -> Option<u64> {
+        None
+    }
+    fn has_control(&self) -> bool {
+        true
+    }
+    fn far_sight(&self) -> bool {
+        false
+    }
+    fn item_text(&self) -> Option<benilla_ui::script::ItemTextRead> {
+        Some(benilla_ui::script::ItemTextRead {
+            item: Some(self.item.clone()),
+            text: self.text.clone(),
+            page: self.page,
+            has_next: self.has_next,
+            material: self.material.clone(),
+        })
+    }
+    fn item_text_creator(&mut self) -> Option<String> {
+        self.creator.clone()
+    }
+    fn item_text_turn(&mut self, next: bool) -> bool {
+        self.turns.push(next);
+        false
+    }
+    fn close_item_text(&mut self) -> u32 {
+        self.closes += 1;
+        0
+    }
+}
+
+/// Fire `event` with `reader` lent, as the app's handlers do.
+fn fire(s: &mut UiScript, reader: &mut ItemTextState, event: &str) {
+    s.with_live(reader, |s| s.fire_event(event, vec![]));
+}
+
+const UI_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/assets/ui");
+
+/// The reader's dependency prefix, in the production order; the page's scroll frame inherits
+/// `UIPanelScrollFrameTemplate` (`UIPanelTemplates.xml`).
+const FILES: &[&str] = &[
+    // `ITEM_TEXT_FROM`, concatenated into the creator tail (`ItemTextFrame.lua:41`); nil, it
+    // kills the handler before `ShowUIPanel`.
+    "Interface\\FrameXML\\GlobalStrings.lua",
+    "Interface\\FrameXML\\Fonts.xml",
+    "Interface\\FrameXML\\BasicControls.xml",
+    "Interface\\FrameXML\\LocaleProperties.lua",
+    // `GetMaterialTextColors` (`UIParent.lua:1880`), which picks the page and title ink.
+    r"Interface\FrameXML\UIParent.xml",
+    r"Interface\FrameXML\MoneyFrame.lua",
+    r"Interface\FrameXML\MoneyFrame.xml",
+    r"Interface\FrameXML\UIPanelTemplates.lua",
+    r"Interface\FrameXML\UIPanelTemplates.xml",
+    "Interface\\FrameXML\\StaticPopup.xml", // the dialog engine
+    "Interface\\FrameXML\\ItemTextFrame.xml",
+    "ScrollTemplates.xml",
+];
+
+/// Loads `FILES`: a bare filename from `assets/ui`, a path off the player's chain. The provider
+/// also serves chain paths, since `ItemTextFrame.xml` pulls its Lua through a relative
+/// `<Script file=…>` resolved against its own directory.
+fn load_ui(script: &UiScript) {
+    let dir = std::path::Path::new(UI_DIR);
+    let chain = benilla_formats::wow_data()
+        .and_then(|data| benilla_formats::open_chain(&data).ok())
+        .expect("client data — every test here gates on it");
+    let read = |req: &str| -> Option<Vec<u8>> {
+        if req.contains('\\') || req.contains('/') {
+            return chain.read(req).ok();
+        }
+        std::fs::read(dir.join(req)).ok()
+    };
+    for file in FILES {
+        let bytes = read(file).unwrap_or_else(|| panic!("reading {file}"));
+        // A `.lua` entry is a chunk, passed as raw bytes; only an XML parse decodes.
+        if file.to_ascii_lowercase().ends_with(".lua") {
+            script
+                .run_chunk_named(&bytes, &format!("@{file}"))
+                .unwrap_or_else(|e| panic!("running {file}: {e}"));
+            continue;
+        }
+        let doc = benilla_ui::framexml::parse(&benilla_ui::source::decode(&bytes))
+            .unwrap_or_else(|e| panic!("parsing {file}: {e}"));
+        let report = benilla_ui::loader::load_in(script, &doc, &file.replace('\\', "/"), &read);
+        assert!(
+            report.errors.is_empty(),
+            "{file} loaded with errors: {:#?}",
+            report.errors
+        );
+    }
+}
+
+/// The page body as drawn, one string per block, read off the render list: `ItemTextPageText` is a
+/// `SimpleHTML`, which has no text getter in 1.12. A plain body is one block.
+fn page_blocks(s: &UiScript) -> Vec<String> {
+    use benilla_ui::script::QuadContent;
+    s.extract()
+        .into_iter()
+        .filter_map(|q| match q.content {
+            QuadContent::Text { text, .. } => text,
+            _ => None,
+        })
+        .collect()
+}
+
+fn letter() -> ItemTextState {
+    ItemTextState {
+        item: "Plain Letter".into(),
+        creator: Some("One".into()),
+        text: "asd".into(),
+        page: 1,
+        has_next: false,
+        material: None,
+        ..Default::default()
+    }
+}
+
+/// BEGIN paints the title, READY paints the body with the "From," tail and shows the window; a
+/// single page shows no page number and no page-turn buttons.
+#[test]
+#[ignore = "reads 1.12.1 data; port to the 3.3.5a install (#51)"]
+fn a_letter_reads_with_the_creator_tail() {
+    let _data = benilla_formats::wow_data_or_skip!();
+    let mut s = UiScript::new().unwrap();
+    load_ui(&s);
+    assert!(!s.eval::<bool>("return ItemTextFrame:IsShown()").unwrap());
+
+    let mut r = letter();
+    fire(&mut s, &mut r, "ITEM_TEXT_BEGIN");
+    assert_eq!(
+        s.eval::<String>("return ItemTextTitleText:GetText()")
+            .unwrap(),
+        "Plain Letter"
+    );
+    fire(&mut s, &mut r, "ITEM_TEXT_READY");
+    assert!(s.eval::<bool>("return ItemTextFrame:IsShown()").unwrap());
+    assert!(
+        page_blocks(&s).contains(&"\nasd\n\nFrom,\nOne\n\n".to_string()),
+        "the reference creator tail (ITEM_TEXT_FROM really is comma'd), drawn as one raw block: {:?}",
+        page_blocks(&s)
+    );
+    for hidden in [
+        "ItemTextCurrentPage",
+        "ItemTextPrevPageButton",
+        "ItemTextNextPageButton",
+        "ItemTextStatusBar",
+    ] {
+        assert!(
+            !s.eval::<bool>(&format!("return {hidden}:IsShown()"))
+                .unwrap(),
+            "{hidden} must stay hidden on a single-page letter"
+        );
+    }
+    assert!(s.take_errors().is_empty());
+}
+
+/// The black `$parentMiddle` track sits right of the page: the stock XML declares ARTWORK before
+/// BACKGROUND because `Middle` anchors to `Top` by name, resolved at SetPoint time. Also, no anchor
+/// in the chain is unresolved: an XML one is reported and skipped
+/// (`"Couldn't find relative frame: %s"`) and a Lua one raises.
+#[test]
+#[ignore = "reads 1.12.1 data; port to the 3.3.5a install (#51)"]
+fn the_scrollbar_track_sits_right_of_the_page() {
+    let _data = benilla_formats::wow_data_or_skip!();
+    let mut s = UiScript::new().unwrap();
+    load_ui(&s);
+    let unresolved: Vec<String> = s
+        .warnings()
+        .into_iter()
+        .filter(|w| w.contains("Couldn't find relative frame"))
+        .collect();
+    assert!(unresolved.is_empty(), "unresolved anchors: {unresolved:#?}");
+
+    s.set_screen_size(1024.0, 768.0);
+    let mut r = letter();
+    fire(&mut s, &mut r, "ITEM_TEXT_BEGIN");
+    fire(&mut s, &mut r, "ITEM_TEXT_READY");
+    s.resolve();
+    let (track_left, page_right): (f32, f32) = s
+        .eval(
+            "return ItemTextScrollFrameMiddle:GetLeft(), \
+             ItemTextScrollFrame:GetRight()",
+        )
+        .unwrap();
+    assert!(
+        track_left >= page_right - 0.5,
+        "the track ({track_left}) must not overlap the page (right edge {page_right})"
+    );
+    assert!(s.take_errors().is_empty());
+}
+
+/// A book: no "From," tail; page 1 with a next shows the page number and Next only.
+#[test]
+#[ignore = "reads 1.12.1 data; port to the 3.3.5a install (#51)"]
+fn a_book_page_shows_the_paging_chrome() {
+    let _data = benilla_formats::wow_data_or_skip!();
+    let mut s = UiScript::new().unwrap();
+    load_ui(&s);
+    let mut r = ItemTextState {
+        item: "Lament of the Highborne".into(),
+        creator: None,
+        text: "page one".into(),
+        page: 1,
+        has_next: true,
+        material: None,
+        ..Default::default()
+    };
+    fire(&mut s, &mut r, "ITEM_TEXT_BEGIN");
+    fire(&mut s, &mut r, "ITEM_TEXT_READY");
+    assert!(
+        page_blocks(&s).contains(&"\npage one\n".to_string()),
+        "the page body drawn: {:?}",
+        page_blocks(&s)
+    );
+    assert_eq!(
+        s.eval::<String>("return ItemTextCurrentPage:GetText()")
+            .unwrap(),
+        "1"
+    );
+    assert!(!s
+        .eval::<bool>("return ItemTextPrevPageButton:IsShown()")
+        .unwrap());
+    assert!(s
+        .eval::<bool>("return ItemTextNextPageButton:IsShown()")
+        .unwrap());
+    s.with_live(&mut r, |s| s.run("ItemTextNextPageButton:Click()").unwrap());
+    assert_eq!(r.turns, [true]);
+    assert!(s.take_errors().is_empty());
+}
+
+/// The X hides the panel and its OnHide calls `CloseItemText`; `ITEM_TEXT_CLOSED` then hides again harmlessly.
+#[test]
+#[ignore = "reads 1.12.1 data; port to the 3.3.5a install (#51)"]
+fn closing_queues_the_close_intent() {
+    let _data = benilla_formats::wow_data_or_skip!();
+    let mut s = UiScript::new().unwrap();
+    load_ui(&s);
+    let mut r = letter();
+    fire(&mut s, &mut r, "ITEM_TEXT_BEGIN");
+    fire(&mut s, &mut r, "ITEM_TEXT_READY");
+    let before = r.closes;
+
+    s.with_live(&mut r, |s| s.run("ItemTextCloseButton:Click()").unwrap());
+    assert!(!s.eval::<bool>("return ItemTextFrame:IsShown()").unwrap());
+    assert_eq!(r.closes, before + 1, "OnHide called CloseItemText");
+
+    fire(&mut s, &mut r, "ITEM_TEXT_CLOSED");
+    assert!(!s.eval::<bool>("return ItemTextFrame:IsShown()").unwrap());
+    assert!(s.take_errors().is_empty());
+}
+
+/// The Stormwind Old Town plaque (`page_text` 2676) draws as HTML blocks, not as its own markup,
+/// and is not truncated: the page is a `SimpleHTML`, not a FontString.
+#[test]
+#[ignore = "reads 1.12.1 data; port to the 3.3.5a install (#51)"]
+fn the_reported_html_page_draws_as_blocks_not_as_its_own_markup() {
+    let _data = benilla_formats::wow_data_or_skip!();
+    let mut s = UiScript::new().unwrap();
+    load_ui(&s);
+    let mut r = ItemTextState {
+        item: "Alliance Military Ranks".into(),
+        creator: None,
+        text: "<HTML>\n<BODY>\n\
+               <H1 align=\"center\">ALLIANCE MILITARY RANKS</H1><BR/>\n\
+               <P align=\"center\">OFFICERS</P><BR/>\n\
+               <P align=\"center\">Grand Marshal</P>\n\
+               <P align=\"center\">Knight</P><BR/>\n\
+               <P align=\"center\">ENLISTED</P><BR/>\n\
+               <P align=\"center\">Private</P>\n\
+               </BODY>\n</HTML>"
+            .into(),
+        page: 1,
+        has_next: false,
+        material: None,
+        ..Default::default()
+    };
+    fire(&mut s, &mut r, "ITEM_TEXT_BEGIN");
+    fire(&mut s, &mut r, "ITEM_TEXT_READY");
+    assert!(s.eval::<bool>("return ItemTextFrame:IsShown()").unwrap());
+
+    let drawn = page_blocks(&s);
+    for line in [
+        "ALLIANCE MILITARY RANKS",
+        "OFFICERS",
+        "Grand Marshal",
+        "Knight",
+        "ENLISTED",
+        "Private",
+    ] {
+        assert!(
+            drawn.contains(&line.to_string()),
+            "{line:?} should draw as its own block; drawn: {drawn:?}"
+        );
+    }
+    assert!(
+        !drawn
+            .iter()
+            .any(|b| b.contains("<HTML>") || b.contains("<P align")),
+        "the markup itself must never reach the page — that is what was photographed: {drawn:?}"
+    );
+    // A height-pinned FontString would end a long page in an ellipsis.
+    assert!(
+        !drawn.iter().any(|b| b.ends_with("...")),
+        "a block was truncated — the page is height-pinned again: {drawn:?}"
+    );
+}
+
+/// An unsized `<IMG>` draws at its texture's texel extent, one texel to one FrameXML unit, as the
+/// reference's texture region sizes it: the crest on `page_text` 2654, quoted below, is a 128×128
+/// BLP inside a 270-wide page.
+#[test]
+#[ignore = "reads 1.12.1 data; port to the 3.3.5a install (#51)"]
+fn the_reported_book_crest_draws_at_the_blps_own_size() {
+    let _data = benilla_formats::wow_data_or_skip!();
+    let data = benilla_formats::wow_data_or_skip!();
+    let chain = std::sync::Mutex::new(benilla_formats::open_chain(&data).expect("open chain"));
+
+    let mut s = UiScript::new().unwrap();
+    // Wired as `ui_script::lifecycle::install_addon_asset_resolvers` wires the live one.
+    s.set_texture_size_probe(Box::new(move |path| {
+        benilla_assets::sprite_dimensions(&chain, None, path)
+    }));
+    load_ui(&s);
+    let mut r = ItemTextState {
+        item: "A Treatise on Military Ranks".into(),
+        creator: None,
+        text: "<HTML>\n<BODY>\n\
+               <H1 align=\"center\">A TREATISE ON MILITARY RANKS</H1>\n\
+               <BR/>\n<BR/>\n\
+               <IMG src=\"Interface\\PvPRankBadges\\PvPRankAlliance\" align=\"left\"/>\n\
+               <BR/>\n\
+               <P align=\"right\">What follows are</P>\n\
+               <P align=\"right\">the military ranks</P>\n\
+               </BODY>\n</HTML>"
+            .into(),
+        page: 1,
+        has_next: true,
+        material: None,
+        ..Default::default()
+    };
+    fire(&mut s, &mut r, "ITEM_TEXT_BEGIN");
+    fire(&mut s, &mut r, "ITEM_TEXT_READY");
+    s.resolve();
+
+    let crest: Vec<_> = s
+        .extract()
+        .into_iter()
+        .filter(|q| match &q.content {
+            benilla_ui::script::QuadContent::Texture { path, .. } => {
+                path.as_deref().is_some_and(|t| {
+                    t.eq_ignore_ascii_case("Interface\\PvPRankBadges\\PvPRankAlliance")
+                })
+            }
+            _ => false,
+        })
+        .filter_map(|q| q.rect)
+        .collect();
+    assert_eq!(crest.len(), 1, "one crest quad on the page");
+    let r = crest[0];
+    assert_eq!(
+        (r.right - r.left, r.top - r.bottom),
+        (128.0, 128.0),
+        "the crest draws at the BLP's own 128x128 — a texel is a FrameXML unit"
+    );
+    // The page is 270 units wide.
+    assert!(
+        r.right - r.left < 270.0,
+        "the crest spans the whole page again — that is the photograph"
+    );
+
+    // Page 2 (`page_text` 2655): five unsized `<IMG>`s, each a 32x32 BLP. This VM has no font
+    // engine, so text measures zero and only the sizes are checked, not the spacing.
+    let mut r = ItemTextState {
+        item: "A Treatise on Military Ranks".into(),
+        creator: None,
+        text: "<HTML>\n<BODY>\n\
+               <H1 align=\"center\">OFFICER RANKS OF THE ALLIANCE</H1><BR/>\n\
+               <P align=\"center\">Part 1</P>\n\
+               <IMG src=\"Interface\\PvPRankBadges\\PvPRank14\" align=\"left\"/><BR/>\n\
+               <P align=\"right\">Grand Marshal</P><BR/><BR/>\n\
+               <IMG src=\"Interface\\PvPRankBadges\\PvPRank13\" align=\"left\"/><BR/>\n\
+               <P align=\"right\">Field Marshal</P><BR/><BR/>\n\
+               <IMG src=\"Interface\\PvPRankBadges\\PvPRank12\" align=\"left\"/><BR/>\n\
+               <P align=\"right\">Marshal</P><BR/><BR/>\n\
+               <IMG src=\"Interface\\PvPRankBadges\\PvPRank11\" align=\"left\"/><BR/>\n\
+               <P align=\"right\">Commander</P><BR/><BR/>\n\
+               <IMG src=\"Interface\\PvPRankBadges\\PvPRank10\" align=\"left\"/><BR/>\n\
+               <P align=\"right\">Lieutenant Commander</P><BR/><BR/>\n\
+               </BODY>\n</HTML>"
+            .into(),
+        page: 2,
+        has_next: true,
+        material: None,
+        ..Default::default()
+    };
+    fire(&mut s, &mut r, "ITEM_TEXT_READY");
+    s.resolve();
+
+    let badges: Vec<_> = s
+        .extract()
+        .into_iter()
+        .filter(|q| match &q.content {
+            benilla_ui::script::QuadContent::Texture { path, .. } => path
+                .as_deref()
+                .is_some_and(|t| t.starts_with("Interface\\PvPRankBadges\\PvPRank")),
+            _ => false,
+        })
+        .filter_map(|q| q.rect)
+        .collect();
+    assert_eq!(badges.len(), 5, "one quad per officer rank");
+    for b in &badges {
+        assert_eq!(
+            (b.right - b.left, b.top - b.bottom),
+            (32.0, 32.0),
+            "each rank badge is its own 32x32 BLP, not a page-wide slab"
+        );
+    }
+}

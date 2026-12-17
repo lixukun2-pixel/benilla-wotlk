@@ -1,0 +1,65 @@
+# benilla's `bevy_render` fork — what differs from upstream, and how to check
+
+Upstream: [`bevyengine/bevy`](https://github.com/bevyengine/bevy), crate `bevy_render`, MIT OR
+Apache-2.0, version `0.18.1` — the version the workspace lock resolves to. Wired in through
+`[patch.crates-io]` in the workspace root, the way `kira` and `lua-src` are. The crate is copied
+from the cargo registry as published (`src/`, `Cargo.toml`, `README.md` and the two licence
+files); the registry's `Cargo.toml.orig`, `Cargo.lock` and cargo metadata files are left out.
+
+## Why a fork exists at all
+
+The stock Video window's Triple Buffering row (`gxTripleBuffer`) changes how many frames the
+swapchain holds in flight, and the reference applies it at `RestartGx`, with no client restart.
+`bevy_render` reads a window's `desired_maximum_frame_latency` only when it first creates that
+window's surface: `extract_windows` copies it into the `ExtractedWindow` once, and the reconfigure
+path in `create_surfaces` runs only on a size or present-mode change. The surface data is private,
+so no code outside the crate can reconfigure it. Bevy's `main` branch has the same shape.
+
+## Patch — `src/view/window/mod.rs`
+
+`ExtractedWindow` gains `frame_latency_changed`, set by `extract_windows` when the window's
+`desired_maximum_frame_latency` differs from the extracted copy, which it then updates. The flag
+joins `size_changed` and `present_mode_changed` in the three places they decide a reconfigure:
+`prepare_windows`' keep-the-swapchain-texture test, `need_surface_configuration`, and the
+reconfigure branch of `create_surfaces`, which now also writes the latency into the surface
+configuration.
+
+## Patch — `src/render_resource/pipeline_cache.rs`
+
+`create_pipeline_task` spawns each pipeline build onto the async-compute pool on macOS too, as it
+does on every other native platform: the two `target_os = "macos"` lines are deleted from its
+`cfg` pair. Upstream compiles inline on the render thread there, so a burst serialises naga's
+WGSL→MSL translation into one frame: a Dalaran login on an M1 spent ~5 s of its loading screen on
+the pipeline warm pass and still timed out. Async, the warm drains and the login clears in
+8.5–9.0 s instead of 11.1–12.5 s. Upstream's exclusion rests on an unmeasured recollection
+(bevyengine/bevy#10812); bevyengine/bevy#26151 proposes the same deletion.
+
+## Patch — `src/camera.rs`
+
+`camera_system` refreshes a camera targeting a window when the window's physical size or scale
+factor differs from the camera's computed target, not only on `WindowCreated`/`WindowResized`/
+`WindowScaleFactorChanged` messages. A system that writes `Window.resolution` directly (a
+scripted resize, a video option) sends no such message, so every window-target camera — the UI,
+the world and the inline model frames — kept rendering against the old target size until winit's
+OS event arrived frames later. `window_target_stale` in the camera loop closes that lag; a test in
+`benilla-app`'s `pass_now` tests writes the window's resolution with no message and checks the
+camera's target size on the next update.
+
+## Patch — `src/pipelined_rendering.rs`
+
+`renderer_extract` takes the finished render app back as ever, and on a frame with an `AppExit`
+keeps it in `RenderAppChannels` instead of handing it over, so the exit frame is not rendered and
+no render frame runs beside `bevy_winit`'s teardown. Upstream starts that frame and then blocks in
+`RenderAppChannels::drop`, with no timeout, as the windows go. Two waits on the render thread can
+then never end: Metal's `nextDrawable`, whose timeout `wgpu-hal` turns off in `configure`, and a
+non-Send render system (`create_surfaces` on macOS), queued for a main thread that serves nothing
+in that drop. A `WOW_LIVE_FPS` run on an M1 sat at 0% CPU after its last saved-variables line.
+
+## How to check
+
+`diff -ru <registry>/bevy_render-0.18.1/src third_party/bevy_render/src` shows the four patches and
+nothing else; every other file is byte-identical to the registry crate. `benilla-app`'s `video`
+tests drive the window's latency through `gxTripleBuffer` and a `RestartGx`. The pipeline patch
+shows on a login as `pipeline warm: N rigs drained` where it used to print `TIMED OUT`.
+`benilla-app`'s `shutdown` tests exit on a non-Send render system, which hangs without the exit
+patch.

@@ -1,0 +1,12 @@
+[package]
+name = "benilla-adt"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "ADT terrain-tile reader for WoW 3.3.5a (build 12340)"
+
+[lints]
+workspace = true
+
+[dependencies]
+benilla-bytes = { path = "../benilla-bytes" }

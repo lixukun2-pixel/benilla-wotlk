@@ -1,0 +1,230 @@
+//! The text region's rect and a multi-line box's own height: the reference seats the FontString by
+//! the insets, and the flush's relayout sizes a multi-line box to its text.
+
+use mlua::Lua;
+
+use crate::layout::{Anchor, Point, Rect};
+use crate::script::{MeasureRequest, Model};
+use crate::widget::{EditBoxState, FrameHandle, KindState, RegionHandle};
+
+/// The text FontString's rect. The reference writes nothing while the box's rect is unresolved;
+/// then it clears the points, sets the width `boxW − (right + left)` for either kind, the height 0
+/// multi-line or `boxH − (top + bottom)` single-line, and one `TOPLEFT` point at `(left, −top)`,
+/// and raises dirty bits 0-2: the box's next flush fires `OnTextChanged` again, with the text
+/// unchanged.
+///
+/// Multi-line, benilla writes that shape, the width once the box has a rect: until then only the
+/// point is written, and the size is kept.
+///
+/// Single-line, benilla pins `TOPLEFT` and `BOTTOMRIGHT` at the inset corners and keeps no explicit
+/// size. That is a gap: it covers the same rect, but an explicit width here would be a wrap width,
+/// since benilla's single-line region holds the whole text where the reference's holds only the
+/// window's substring. A script sees the difference: `GetPoint` on the region answers two points
+/// where the reference answers one, and `GetWidth`/`GetHeight` answer the text's measure where the
+/// reference answers the explicit size.
+pub(super) fn seat_text_region(model: &mut Model, h: FrameHandle) {
+    let resolved = model.resolved.contains_key(&h);
+    let Some(KindState::EditBox(eb)) = model.arena.frame_mut(h).map(|f| &mut f.kind_state) else {
+        return;
+    };
+    if resolved {
+        eb.dirty |= EditBoxState::DIRTY_TEXT | EditBoxState::DIRTY_CURSOR;
+    }
+    let (Some(rh), [l, r, t, b], multi_line) = (eb.text_region, eb.text_insets, eb.multi_line)
+    else {
+        return;
+    };
+    let owner = model.frame_id(h);
+    let top_left = Anchor::new(Point::TopLeft, owner, Point::TopLeft, l, -t);
+    let (anchors, size) = if multi_line {
+        let width = multi_line_text_width(model, h, [l, r]);
+        (vec![top_left], width.map(|w| Some((w, 0.0))))
+    } else {
+        let bottom_right = Anchor::new(Point::BottomRight, owner, Point::BottomRight, -r, b);
+        (vec![top_left, bottom_right], Some(None))
+    };
+    let data = model.region_data.entry(rh).or_default();
+    let same_anchors = data.anchors.len() == anchors.len()
+        && data
+            .anchors
+            .iter()
+            .zip(&anchors)
+            .all(|(a, b)| crate::script::object::anchor_bits_eq(a, b));
+    // `None` keeps the size: a multi-line box with no rect yet.
+    let size = size.unwrap_or(data.size);
+    let size_moved = !crate::script::region::size_bits_eq(data.size, size);
+    let old_targets: Vec<u32> = data.anchors.iter().map(|a| a.relative_to).collect();
+    let new_targets: Vec<u32> = anchors.iter().map(|a| a.relative_to).collect();
+    if !same_anchors {
+        data.anchors = anchors;
+    }
+    data.size = size;
+    if !same_anchors {
+        model.region_id(rh);
+        model.touch_layout_retarget_region(rh, &old_targets, &new_targets);
+    } else if size_moved {
+        model.touch_layout_region(rh);
+    }
+    if size_moved {
+        // The width is the wrap width, which keys the measure.
+        model.touch_measure(rh);
+    }
+}
+
+/// The EditBox's `OnSizeChanged` override (vtable slot `+0x48`): after the base script fire, the
+/// reference re-seats the text region on every resize of any box. The rect apply calls it when the
+/// width or height moved by the resize epsilon, the first resolve included, against the ctor's zero
+/// rect. `true` when a re-seat moved a layout input, for the caller to resolve it in the same pass,
+/// as the reference's drain does.
+pub(in crate::script) fn reseat_resized(model: &mut Model) -> bool {
+    let epoch = model.layout_epoch;
+    for i in 0..model.arena.editbox_kinds().len() {
+        let h = model.arena.editbox_kinds()[i];
+        let Some(&now) = model.resolved.get(&h) else {
+            continue; // no rect, no rect apply
+        };
+        let Some(KindState::EditBox(eb)) = model.arena.frame_mut(h).map(|f| &mut f.kind_state)
+        else {
+            continue;
+        };
+        let before = eb
+            .notified_rect
+            .replace(now)
+            .unwrap_or(Rect::new(0.0, 0.0, 0.0, 0.0));
+        if !crate::layout::size_changed(before, now) {
+            continue;
+        }
+        // The ctor built the text region; its data is seeded here if nothing has touched it.
+        if super::ensure_text_region_in(model, h).is_some() {
+            seat_text_region(model, h);
+        }
+    }
+    model.layout_epoch != epoch
+}
+
+/// A multi-line box's text width in its own units, `boxW − (right + left)`, from the rect the
+/// last resolve gave it; `None` before it has one.
+fn multi_line_text_width(model: &Model, h: FrameHandle, [l, r]: [f32; 2]) -> Option<f32> {
+    let rect = model.resolved.get(&h)?;
+    Some(rect.width() / crate::script::object::eff_scale(model, h) - (r + l))
+}
+
+/// The flush's relayout tail, run on dirty bit 0 by the box's flush ([`super::flush`]): a
+/// multi-line box's own height becomes `(insetTop + insetBottom) + h`, `h` its text's measured
+/// wrapped height, or one line's (`(fs, 1)`) when that is exactly 0, as for empty text. It reads
+/// neither the authored height nor the rect, so the box grows and shrinks with its text and a
+/// `SetHeight` lasts until the flush after its resize re-seats the text; a single-line box is never
+/// sized. The text region's width is the one [`seat_text_region`] last wrote.
+///
+/// `false` when the text's measure is pending, for the flush to retry.
+pub(super) fn relayout(lua: &Lua, h: FrameHandle) -> bool {
+    let multi_line = {
+        let model = lua
+            .app_data_ref::<crate::script::ModelCell>()
+            .expect("model app_data");
+        matches!(
+            model.arena.frame(h).map(|f| &f.kind_state),
+            Some(KindState::EditBox(eb)) if eb.multi_line
+        )
+    };
+    if !multi_line {
+        return true;
+    }
+    let Some(rh) = super::ensure_text_region(lua, h) else {
+        return true;
+    };
+    // The reference measures in the call; with no engine installed the measure lands a tick later.
+    crate::script::measure::ensure_measured(lua, rh);
+    let Some(text_h) = text_height(lua, h, rh) else {
+        return false;
+    };
+    let mut model = crate::script::model_mut_of(lua);
+    let [_, _, top, bottom] = match model.arena.frame(h).map(|f| &f.kind_state) {
+        Some(KindState::EditBox(eb)) => eb.text_insets,
+        _ => return true,
+    };
+    // `fld top; fadd bottom; fadd st, st(1)`.
+    let height = (top + bottom) + text_h;
+    let input = model.layout_inputs.entry(h).or_default();
+    if input.height.to_bits() != height.to_bits() {
+        input.height = height;
+        model.touch_layout_frame(h);
+    }
+    true
+}
+
+/// The text's height for the box: its measure under the current key, or one line's when that is
+/// exactly 0.0 (`fcom 0.0`), as it is for empty text, which is never measured. `None` while either
+/// measure is pending.
+fn text_height(lua: &Lua, h: FrameHandle, rh: RegionHandle) -> Option<f32> {
+    let measured = {
+        let model = lua
+            .app_data_ref::<crate::script::ModelCell>()
+            .expect("model app_data");
+        let d = model.region_data.get(&rh)?;
+        if d.text.as_deref().is_none_or(str::is_empty) {
+            0.0
+        } else {
+            let key = d.measure_key(owner_scale(&model, h), model.text_wrap(d));
+            d.measured.filter(|m| m.key == key)?.h
+        }
+    };
+    if measured == 0.0 {
+        line_height(lua, h, rh)
+    } else {
+        Some(measured)
+    }
+}
+
+/// Any text that lays out as one line: its measured height is one line's.
+const ONE_LINE: &str = "0";
+
+/// `(fs, 1)`, one line's height in the text region's font: the installed engine's measure of one
+/// line, the same measure a line of text takes, cached on the box under its key. `None` with no
+/// engine installed.
+fn line_height(lua: &Lua, h: FrameHandle, rh: RegionHandle) -> Option<f32> {
+    let mut model = crate::script::model_mut_of(lua);
+    let scale = owner_scale(&model, h);
+    let req = {
+        let d = model.region_data.get(&rh)?;
+        let wrap = model.text_wrap(d);
+        let key = d.measure_key_of(ONE_LINE, scale, wrap);
+        if let Some(KindState::EditBox(eb)) = model.arena.frame(h).map(|f| &f.kind_state) {
+            if let Some((k, lh)) = eb.line_height {
+                if k == key {
+                    return Some(lh);
+                }
+            }
+        }
+        MeasureRequest {
+            id: model.region_to_id.get(&rh).copied().unwrap_or(0),
+            font: d.font_path.clone(),
+            height: d.font_height,
+            text_height: d.text_height,
+            wrap_width: None,
+            wrap,
+            outline: d.outline,
+            spacing: 0.0,
+            scale,
+            text: ONE_LINE.to_string(),
+            key,
+        }
+    };
+    // Taken out and put back, as `ensure_measured` does: the engine cannot re-enter the VM.
+    let mut engine = model.measurer.take()?;
+    let (_, lh, _) = engine.measure(&req);
+    model.measurer = Some(engine);
+    if let Some(KindState::EditBox(eb)) = model.arena.frame_mut(h).map(|f| &mut f.kind_state) {
+        eb.line_height = Some((req.key, lh));
+    }
+    Some(lh)
+}
+
+/// The scale a measure is keyed under, the owner's effective scale, as the measure loop reads it.
+fn owner_scale(model: &Model, h: FrameHandle) -> f32 {
+    model
+        .arena
+        .frame(h)
+        .map(|f| f.effective_scale)
+        .unwrap_or(1.0)
+}

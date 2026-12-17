@@ -1,0 +1,14 @@
+[package]
+name = "benilla-blp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "BLP2 texture decoder for WoW 3.3.5a (build 12340)"
+
+[lints]
+workspace = true
+
+[dependencies]
+benilla-bytes = { path = "../benilla-bytes" }
+# S3TC/DXT block decompression, a deterministic fixed-point decode.
+texpresso = "2"

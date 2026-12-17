@@ -1,0 +1,471 @@
+//! Named accessors over [`ObjectFields`] for the object scale and the unit block.
+
+use super::*;
+
+/// `UNIT_DYNAMIC_FLAGS` bit 5 (`SharedDefines.h:1158`): reads as a corpse wherever health is
+/// shown; set for feign death and appear-dead spawns, with health left intact.
+pub const UNIT_DYNFLAG_DEAD: u32 = 0x20;
+
+/// `UNIT_STAND_STATE_DEAD` (`UnitDefines.h:109`), the third leg; vmangos never writes it. Both
+/// `[vtbl+0xa4]` overrides read `UNIT_FIELD_BYTES_1` byte 0.
+const STAND_STATE_DEAD: u8 = 7;
+
+/// The reference's raw-to-shown power divisor (`0x7fde00`, table `0xaf5220`): 10 for rage and
+/// runic power, 1000 for pet happiness, 1 for any other type, `POWER_HEALTH` (-2) included. Every
+/// power figure a player reads divides by it: `UnitMana`, `UnitManaMax`, party power, the energize
+/// and drain entries and the spell cost; happiness thresholds stay on the raw scale.
+pub fn power_display_scale(ty: u32) -> u32 {
+    match ty {
+        1 | 6 => 10, // rage, runic power
+        4 => 1000,   // happiness
+        _ => 1,
+    }
+}
+
+/// The field [`ObjectFields::unit_owner`] falls back to when `CHARMEDBY` is clear, the one thing
+/// the client's two owner readers do differently.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OwnerFallback {
+    /// `UNIT_FIELD_CREATEDBY`, as the own-pet resolver reads.
+    CreatedBy,
+    /// `UNIT_FIELD_SUMMONEDBY`, as the `PET_ATTACK_*` callback reads.
+    SummonedBy,
+}
+
+impl ObjectFields {
+    /// `OBJECT_FIELD_SCALE_X`: the per-object size multiplier.
+    pub fn object_scale_x(&self) -> Option<f32> {
+        self.get_f32(FIELD_OBJECT_SCALE_X)
+    }
+    /// `UNIT_FIELD_DISPLAYID` (units + players).
+    pub fn unit_displayid(&self) -> Option<i32> {
+        self.get_i32(FIELD_UNIT_DISPLAYID)
+    }
+    /// `UNIT_FIELD_NATIVEDISPLAYID`: the appearance no shapeshift touches; the collision prism
+    /// comes from it, so a druid in bear form keeps the druid's water lines.
+    pub fn unit_native_displayid(&self) -> Option<i32> {
+        self.get_i32(FIELD_UNIT_NATIVEDISPLAYID)
+    }
+    /// `UNIT_FIELD_FLAGS_2` (`[unit+0xd0]+0xd8`); bit `0x10` makes the unit a clone whose look
+    /// comes from `SMSG_MIRRORIMAGE_DATA` (the unit's component setup, `0x730100`).
+    pub fn unit_flags2(&self) -> u32 {
+        self.get_u32(FIELD_UNIT_FLAGS_2).unwrap_or(0)
+    }
+    /// `UNIT_FIELD_MOUNTDISPLAYID`: the mount's `CreatureDisplayInfo` id, the only mounted signal;
+    /// 0 once `SMSG_DISMOUNT` dropped it, until the field moves (`0x741a40`).
+    pub fn unit_mount_display_id(&self) -> u32 {
+        if self.mount_dropped() {
+            return 0;
+        }
+        self.get_u32(FIELD_UNIT_MOUNTDISPLAYID).unwrap_or(0)
+    }
+    /// `UNIT_FIELD_TARGET`: the guid this unit is attacking or interacting with.
+    pub fn unit_target(&self) -> Option<u64> {
+        self.get_guid(FIELD_UNIT_TARGET).filter(|&g| g != 0)
+    }
+    /// `UNIT_FIELD_CHANNEL_OBJECT`: what a channel is aimed at, possibly the caster itself.
+    pub fn unit_channel_object(&self) -> Option<u64> {
+        self.get_guid(FIELD_UNIT_CHANNEL_OBJECT).filter(|&g| g != 0)
+    }
+    /// `UNIT_CHANNEL_SPELL`: the spell being channelled, 0 for none.
+    pub fn unit_channel_spell(&self) -> u32 {
+        self.get_u32(FIELD_UNIT_CHANNEL_SPELL).unwrap_or(0)
+    }
+    /// `UNIT_FIELD_SUMMON`: the unit this one summoned; on our own descriptor, the `"pet"` unit.
+    pub fn unit_summon(&self) -> Option<u64> {
+        self.get_guid(FIELD_UNIT_SUMMON).filter(|&g| g != 0)
+    }
+    /// `UNIT_FIELD_CRITTER`: the companion this unit has out; the summon arm of
+    /// the active-spell test (`0x802cb0`) compares its entry bits with the spell's creature.
+    pub fn unit_critter(&self) -> Option<u64> {
+        self.get_guid(FIELD_UNIT_CRITTER).filter(|&g| g != 0)
+    }
+    /// `UNIT_FIELD_CHARM`: the unit this one charms.
+    pub fn unit_charm(&self) -> Option<u64> {
+        self.get_guid(FIELD_UNIT_CHARM).filter(|&g| g != 0)
+    }
+    /// A player's pet as the client reads it off the descriptor: `CHARM` if set, else `SUMMON`
+    /// (as `partypetN` and the party snapshot read it).
+    pub fn unit_pet_guid(&self) -> Option<u64> {
+        self.unit_charm().or_else(|| self.unit_summon())
+    }
+    /// `UNIT_FIELD_SUMMONEDBY`: the summoner of a pet, guardian or totem.
+    pub fn unit_summoned_by(&self) -> Option<u64> {
+        self.get_guid(FIELD_UNIT_SUMMONEDBY).filter(|&g| g != 0)
+    }
+    /// `UNIT_FIELD_CHARMEDBY`: whoever is charming this unit.
+    pub fn unit_charmed_by(&self) -> Option<u64> {
+        self.get_guid(FIELD_UNIT_CHARMEDBY).filter(|&g| g != 0)
+    }
+    /// The owner as the client's owner readers compute it: `CHARMEDBY` if set, else the fallback,
+    /// which differs by caller (one reader takes `CREATEDBY`, another `SUMMONEDBY`).
+    pub fn unit_owner(&self, fallback: OwnerFallback) -> Option<u64> {
+        self.unit_charmed_by().or_else(|| match fallback {
+            OwnerFallback::CreatedBy => self.unit_created_by(),
+            OwnerFallback::SummonedBy => self.unit_summoned_by(),
+        })
+    }
+    /// `UNIT_FIELD_CREATEDBY`: the creator of a totem or created object.
+    pub fn unit_created_by(&self) -> Option<u64> {
+        self.get_guid(FIELD_UNIT_CREATEDBY).filter(|&g| g != 0)
+    }
+    /// `UNIT_CREATED_BY_SPELL`: the summoning spell; requires it to feed a pet.
+    pub fn unit_created_by_spell(&self) -> Option<u32> {
+        self.get_u32(FIELD_UNIT_CREATED_BY_SPELL)
+            .filter(|&s| s != 0)
+    }
+    /// `UNIT_FIELD_PETNUMBER` is nonzero: a pet or charm, which the rank getter reports as rank 0.
+    /// vmangos writes 0 for guardians and totems (`CharmInfo::SetPetNumber` without the stat
+    /// window), so they keep their template's rank.
+    pub fn unit_is_pet_or_charm(&self) -> bool {
+        self.unit_pet_number() != 0
+    }
+    /// `UNIT_FIELD_PETNUMBER`: `GetUnitName` keys the pet-name cache on it when nonzero. A
+    /// `HIGHGUID_PET` guid's number is no substitute: a companion's is never filed in its charm
+    /// info, so no pet-name query answers it.
+    pub fn unit_pet_number(&self) -> u32 {
+        self.get_u32(FIELD_UNIT_PETNUMBER).unwrap_or(0)
+    }
+    /// `UNIT_FIELD_PET_NAME_TIMESTAMP`: changes when the pet is renamed, staling the name cache.
+    pub fn unit_pet_name_timestamp(&self) -> Option<u32> {
+        self.get_u32(FIELD_UNIT_PET_NAME_TIMESTAMP)
+    }
+    /// `UNIT_FIELD_HEALTH`: current hit points, 0 when dead.
+    pub fn unit_health(&self) -> Option<u32> {
+        self.get_u32(FIELD_UNIT_HEALTH)
+    }
+    /// Health as `0x71c2c0` reads it: the predicted copy `SMSG_HEALTH_UPDATE` set, else raw.
+    pub fn unit_predicted_health(&self) -> Option<u32> {
+        self.predicted_health().or_else(|| self.unit_health())
+    }
+    /// `UNIT_FIELD_MAXHEALTH`: full hit points.
+    pub fn unit_max_health(&self) -> Option<u32> {
+        self.get_u32(FIELD_UNIT_MAXHEALTH)
+    }
+    /// Really dead: health 0 with a known maximum, since a dead unit's create sends no health.
+    /// For how the unit looks, which a feigning hunter shares, use [`Self::unit_reads_dead`].
+    pub fn unit_is_dead(&self) -> bool {
+        self.unit_max_health().unwrap_or(0) > 0 && self.unit_health().unwrap_or(0) == 0
+    }
+    /// Reads as dead, as the reference's reads-dead test has it: health 0, `UNIT_DYNFLAG_DEAD`
+    /// (feign death) or stand state 7. Feign death sets only the flag (`Unit.cpp:9491`) and every
+    /// viewer, the feigner included, receives it.
+    pub fn unit_reads_dead(&self) -> bool {
+        self.unit_is_dead()
+            || self.unit_dynamic_flags() & UNIT_DYNFLAG_DEAD != 0
+            || self.unit_stand_state() == STAND_STATE_DEAD
+    }
+    /// Health as `UnitHealth` (`0x60eb60`) reads it: 0 under `UNIT_DYNFLAG_DEAD` for a unit
+    /// outside our party/raid and its pets (`!in_group`, `0x512a30`), else the predicted copy
+    /// `SMSG_HEALTH_UPDATE` set (`0x71c2cb`), else raw. `UnitHealthMax` has no such gate.
+    pub fn unit_shown_health_for(&self, in_group: bool) -> Option<u32> {
+        if !in_group && self.unit_dynamic_flags() & UNIT_DYNFLAG_DEAD != 0 {
+            return Some(0);
+        }
+        self.unit_predicted_health()
+    }
+    /// Health as `UnitHealth` reads it for a unit outside our group (`0x60eb60`).
+    pub fn unit_shown_health(&self) -> Option<u32> {
+        self.unit_shown_health_for(false)
+    }
+    /// Power as `UnitPower` (`0x60ed40`) reads it: 0 under `UNIT_DYNFLAG_DEAD` for a unit outside
+    /// our party/raid and its pets (`!in_group`, `0x512a30`), else divided by
+    /// [`power_display_scale`].
+    pub fn unit_shown_power_for(&self, ty: u8, in_group: bool) -> Option<u32> {
+        if !in_group && self.unit_dynamic_flags() & UNIT_DYNFLAG_DEAD != 0 {
+            return (ty < 7).then_some(0);
+        }
+        Some(self.unit_power(ty)? / power_display_scale(u32::from(ty)))
+    }
+    /// Power as `UnitPower` reads it for a unit outside our group (`0x60ed40`).
+    pub fn unit_shown_power(&self, ty: u8) -> Option<u32> {
+        self.unit_shown_power_for(ty, false)
+    }
+    /// Maximum power as `UnitManaMax` reads it: divided, with no dead gate.
+    pub fn unit_shown_max_power(&self, ty: u8) -> Option<u32> {
+        Some(self.unit_max_power(ty)? / power_display_scale(u32::from(ty)))
+    }
+    /// `UNIT_FIELD_LEVEL`: the unit's level.
+    pub fn unit_level(&self) -> Option<u32> {
+        self.get_u32(FIELD_UNIT_LEVEL)
+    }
+
+    /// `UNIT_FIELD_BYTES_0` byte 3: power type, 0 mana, 1 rage, 2 focus, 3 energy, 4 happiness.
+    pub fn unit_power_type(&self) -> u8 {
+        (self.unit_bytes_0().unwrap_or(0) >> 24) as u8
+    }
+    /// `UNIT_FIELD_BYTES_1` byte 0: stand state, 0 stand, 1 sit, 2 chair, 3 sleep, 4-6 low,
+    /// medium and high chair, 8 kneel; for a player, the echo of `CMSG_STANDSTATECHANGE`.
+    pub fn unit_stand_state(&self) -> u8 {
+        (self.get_u32(FIELD_UNIT_BYTES_1).unwrap_or(0) & 0xff) as u8
+    }
+    /// `UNIT_FIELD_PETEXPERIENCE` and `UNIT_FIELD_PETNEXTLEVELEXP`: `GetPetExperience`'s
+    /// `(currXP, nextXP)`; absent reads 0, the binding's own failure value, never nil.
+    pub fn unit_pet_experience(&self) -> (u32, u32) {
+        (
+            self.get_u32(FIELD_UNIT_PETEXPERIENCE).unwrap_or(0),
+            self.get_u32(FIELD_UNIT_PETNEXTLEVELEXP).unwrap_or(0),
+        )
+    }
+    /// `UNIT_FIELD_BYTES_1` byte 3, the anim tier (0 ground, 2 hover, 3 fly): a unit on a tier
+    /// plays that tier's rows (`0x7167e9`, read at `0x717708`).
+    pub fn unit_anim_tier(&self) -> u8 {
+        (self.get_u32(FIELD_UNIT_BYTES_1).unwrap_or(0) >> 24) as u8
+    }
+    /// `UNIT_FIELD_HOVERHEIGHT`: how far above the floor a hovering unit rests (yd). A unit's
+    /// create and every write of the field copy it into the mover (`0x73fcc0`, `0x71ca10`); a
+    /// field never sent reads 0.0, as the zeroed descriptor does.
+    pub fn unit_hover_height(&self) -> f32 {
+        self.get_f32(FIELD_UNIT_HOVERHEIGHT).unwrap_or(0.0)
+    }
+    /// `UNIT_FIELD_BYTES_1` byte 2, the visibility flags (AzerothCore `UnitStandFlags`).
+    fn unit_vis_flags(&self) -> u8 {
+        (self.get_u32(FIELD_UNIT_BYTES_1).unwrap_or(0) >> 16) as u8
+    }
+    /// `UNIT_FIELD_BYTES_1` byte 2 bit `0x2`, `UNIT_STAND_FLAGS_CREEP`: stealthed; read by the
+    /// usable check and the tracker.
+    pub fn unit_is_stealthed(&self) -> bool {
+        self.unit_vis_flags() & 0x2 != 0
+    }
+    /// `UNIT_FIELD_BYTES_1` byte 2 bit `0x1`, `UNIT_STAND_FLAGS_UNK1`, set by the ghost aura: it
+    /// only hides names and plates; the ghostly body is the aura's own visual kit (spell 8326, kit
+    /// 989).
+    pub fn unit_is_ghost_visual(&self) -> bool {
+        self.unit_vis_flags() & 0x1 != 0
+    }
+
+    /// `UNIT_FIELD_BYTES_1` byte 2 bit `0x4`, `UNIT_STAND_FLAGS_UNTRACKABLE`: no minimap dot at
+    /// all, quest or tracking.
+    pub fn unit_is_untrackable(&self) -> bool {
+        self.unit_vis_flags() & 0x4 != 0
+    }
+
+    /// `UNIT_FIELD_AURASTATE`: the aura-state bits (1 defense, 2 health under 20%, ...), which
+    /// the usable check tests as `1 << (state - 1)`.
+    pub fn unit_aura_state(&self) -> u32 {
+        self.get_u32(FIELD_UNIT_AURASTATE).unwrap_or(0)
+    }
+
+    /// `UNIT_FIELD_BYTES_2` byte 3, the shapeshift form, none while an early cancel stands (`0x71af70`).
+    pub fn unit_shapeshift_form(&self) -> u8 {
+        if self.unit_form_suppressed() {
+            return 0;
+        }
+        (self.get_u32(FIELD_UNIT_BYTES_2).unwrap_or(0) >> 24) as u8
+    }
+    /// `UNIT_FIELD_POWER1..7`: current power of type `ty`, on the wire's raw scale (`0x71c2e0`);
+    /// a predicted value `SMSG_POWER_UPDATE` set reads first, as `UnitPower` reads the client's
+    /// predicted copy.
+    pub fn unit_power(&self, ty: u8) -> Option<u32> {
+        if let Some(predicted) = self.predicted_power(ty) {
+            return Some(predicted);
+        }
+        (ty < 7).then(|| self.get_u32(FIELD_UNIT_POWER1 + u16::from(ty)))?
+    }
+    /// `UNIT_FIELD_MAXPOWER1..7`: maximum power of type `ty`, raw (`0x60ef40`).
+    pub fn unit_max_power(&self, ty: u8) -> Option<u32> {
+        (ty < 7).then(|| self.get_u32(FIELD_UNIT_MAXPOWER1 + u16::from(ty)))?
+    }
+    /// `UNIT_FIELD_BASE_MANA` (owner only): what `ManaCostPercentage` costs scale from.
+    pub fn unit_base_mana(&self) -> Option<u32> {
+        self.get_u32(FIELD_UNIT_BASE_MANA)
+    }
+    /// `UNIT_FIELD_BASE_HEALTH` (owner only): the basis for percentage health costs.
+    pub fn unit_base_health(&self) -> Option<u32> {
+        self.get_u32(FIELD_UNIT_BASE_HEALTH)
+    }
+    /// `UNIT_FIELD_FACTIONTEMPLATE` (public): the `FactionTemplate.dbc` row reactions use.
+    pub fn unit_faction_template(&self) -> Option<u32> {
+        self.get_u32(FIELD_UNIT_FACTIONTEMPLATE)
+    }
+    /// `UNIT_FIELD_FLAGS`: unit state flags; bit `0x0400_0000` is skinnable.
+    pub fn unit_flags(&self) -> u32 {
+        self.get_u32(FIELD_UNIT_FLAGS).unwrap_or(0)
+    }
+    /// `UNIT_FIELD_COMBATREACH`: melee reach, summed as `rA + rB + 1.333`, floor 5.0, by
+    /// the attack range gate; 1.5, the vanilla default, before it streams.
+    pub fn unit_combat_reach(&self) -> f32 {
+        self.get_f32(FIELD_UNIT_COMBATREACH).unwrap_or(1.5)
+    }
+    /// `UNIT_FIELD_BOUNDINGRADIUS`: horizontal radius in yards; the water-foam depth gate takes
+    /// `max(2 * radius, 1.0)`, so absent reads 0.
+    pub fn unit_bounding_radius(&self) -> f32 {
+        self.get_f32(FIELD_UNIT_BOUNDINGRADIUS).unwrap_or(0.0)
+    }
+    /// `UNIT_DYNAMIC_FLAGS`, per viewer: `0x1` lootable, `0x2` tracked, `0x20` dead.
+    pub fn unit_dynamic_flags(&self) -> u32 {
+        self.get_u32(FIELD_UNIT_DYNAMIC_FLAGS).unwrap_or(0)
+    }
+    /// `UNIT_DYNAMIC_FLAGS` bit `0x20` alone: `SetSelection`'s last-enemy stamp gates on
+    /// `HEALTH > 0 || dynflag 0x20`, not on [`Self::unit_reads_dead`].
+    pub fn unit_dynflag_dead(&self) -> bool {
+        self.unit_dynamic_flags() & UNIT_DYNFLAG_DEAD != 0
+    }
+    /// `UNIT_DYNAMIC_FLAGS` bit `0x4`: tapped, the only test in `UnitIsTapped`.
+    pub fn unit_tapped(&self) -> bool {
+        self.unit_dynamic_flags() & 0x4 != 0
+    }
+    /// `UNIT_DYNAMIC_FLAGS` bit `0x8`: tapped by me (`UnitIsTappedByPlayer`), which the server sets
+    /// per viewer; tapped but not by me is the grey unit frame.
+    pub fn unit_tapped_by_player(&self) -> bool {
+        self.unit_dynamic_flags() & 0x8 != 0
+    }
+    /// `UNIT_DYNAMIC_FLAGS` bit `0x1`: lootable by me, stripped per viewer by the server; gates
+    /// the loot cursor, right-click looting and the corpse sparkle.
+    pub fn unit_lootable(&self) -> bool {
+        self.unit_dynamic_flags() & 0x1 != 0
+    }
+    /// `UNIT_NPC_FLAGS` (`UnitDefines.h`): gossip `0x1`, questgiver `0x2`, vendor
+    /// `0x4`, flight master `0x8`, trainer `0x10`, ..., repair `0x4000`; cursor: first bit wins.
+    pub fn unit_npc_flags(&self) -> u32 {
+        self.get_u32(FIELD_UNIT_NPC_FLAGS).unwrap_or(0)
+    }
+    /// `UNIT_NPC_EMOTESTATE`: the looping `Emotes.dbc` state, which the server keeps while moving.
+    pub fn unit_emote_state(&self) -> u32 {
+        self.get_u32(FIELD_UNIT_NPC_EMOTESTATE).unwrap_or(0)
+    }
+    /// `UNIT_FIELD_BYTES_0`: race, class, gender and power type, bytes 0 to 3.
+    pub fn unit_bytes_0(&self) -> Option<u32> {
+        self.get_u32(FIELD_UNIT_BYTES_0)
+    }
+    /// `UNIT_VIRTUAL_ITEM_SLOT_ID + slot`: the `Item.dbc` id a creature holds in slot 0 main hand,
+    /// 1 off hand or 2 ranged (`0x725010`).
+    pub fn unit_virtual_item_entry(&self, slot: u8) -> Option<u32> {
+        (slot < 3).then(|| self.get_u32(FIELD_UNIT_VIRTUAL_ITEM_SLOT_ID + u16::from(slot)))?
+    }
+    /// `UNIT_FIELD_BYTES_2` byte 0: sheath state, 0 stowed, 1 melee drawn, 2 ranged drawn; for a
+    /// player, whatever they last sent in `CMSG_SETSHEATHED`.
+    pub fn unit_sheath_state(&self) -> Option<u8> {
+        self.get_u32(FIELD_UNIT_BYTES_2).map(|v| (v & 0xff) as u8)
+    }
+    /// `UNIT_FIELD_BYTES_2` byte 1, 3.3.5a's `UNIT_BYTE2_FLAG`s: PvP `0x1`, FFA PvP `0x4`,
+    /// sanctuary `0x8` (AzerothCore `UnitBytes2Flags`). The selection colour reads it at
+    /// `[unit+0xd0]+0x1d1` (`0x521e9f`); 0 when unstreamed.
+    pub fn unit_byte2_flags(&self) -> u8 {
+        self.get_u32(FIELD_UNIT_BYTES_2)
+            .map_or(0, |v| ((v >> 8) & 0xff) as u8)
+    }
+    /// `UNIT_FIELD_BYTES_2` byte 2, the pet flags: can be renamed `0x1`, can be abandoned `0x2`
+    /// (`[unit+0xd0]+0x1d2`, `0x5d38c0`, `0x5d3780`); 0 when unstreamed.
+    pub fn unit_pet_flags(&self) -> u8 {
+        self.get_u32(FIELD_UNIT_BYTES_2)
+            .map_or(0, |v| ((v >> 16) & 0xff) as u8)
+    }
+    /// `UNIT_FIELD_STAT0 + i`: primary stat `i` after buffs, 0 Str, 1 Agi, 2 Sta, 3 Int, 4 Spi.
+    pub fn unit_stat(&self, i: u8) -> Option<u32> {
+        (i < 5).then(|| self.get_u32(FIELD_UNIT_STAT0 + u16::from(i)))?
+    }
+    /// `UNIT_FIELD_RESISTANCES + i`: resistance `i`, signed, 0 armor, 1-6 the magic schools.
+    pub fn unit_resistance(&self, i: u8) -> Option<i32> {
+        (i < 7).then(|| self.get_i32(FIELD_UNIT_RESISTANCES + u16::from(i)))?
+    }
+    /// `UNIT_FIELD_ATTACK_POWER`: melee attack power before the split pos/neg mods.
+    pub fn unit_attack_power(&self) -> Option<i32> {
+        self.get_i32(FIELD_UNIT_ATTACK_POWER)
+    }
+    /// `UNIT_FIELD_ATTACK_POWER_MODS`: flat `(positive, negative)` mods, the low and high i16.
+    pub fn unit_attack_power_mods(&self) -> (i16, i16) {
+        let (lo, hi) = self
+            .get_u16_pair(FIELD_UNIT_ATTACK_POWER_MODS)
+            .unwrap_or((0, 0));
+        (lo as i16, hi as i16)
+    }
+    /// `UNIT_MOD_CAST_SPEED`: the cast-time multiplier, 1.0 unhasted.
+    pub fn unit_mod_cast_speed(&self) -> Option<f32> {
+        self.get_f32(FIELD_UNIT_MOD_CAST_SPEED)
+    }
+    /// `UNIT_FIELD_ATTACK_POWER_MULTIPLIER`: the percent bonus minus 1.0, so 0.0 is no bonus.
+    pub fn unit_attack_power_multiplier(&self) -> Option<f32> {
+        self.get_f32(FIELD_UNIT_ATTACK_POWER_MULTIPLIER)
+    }
+    /// `UNIT_FIELD_RANGED_ATTACK_POWER`: ranged attack power before the split pos/neg mods.
+    pub fn unit_ranged_attack_power(&self) -> Option<i32> {
+        self.get_i32(FIELD_UNIT_RANGED_ATTACK_POWER)
+    }
+    /// `UNIT_FIELD_RANGED_ATTACK_POWER_MODS`: the ranged `(positive, negative)` flat mods.
+    pub fn unit_ranged_attack_power_mods(&self) -> (i16, i16) {
+        let (lo, hi) = self
+            .get_u16_pair(FIELD_UNIT_RANGED_ATTACK_POWER_MODS)
+            .unwrap_or((0, 0));
+        (lo as i16, hi as i16)
+    }
+    /// `UNIT_FIELD_RANGED_ATTACK_POWER_MULTIPLIER`: the ranged percent bonus minus 1.0.
+    pub fn unit_ranged_attack_power_multiplier(&self) -> Option<f32> {
+        self.get_f32(FIELD_UNIT_RANGED_ATTACK_POWER_MULTIPLIER)
+    }
+    /// `UNIT_FIELD_MINDAMAGE`: the mainhand weapon's minimum damage.
+    pub fn unit_min_damage(&self) -> Option<f32> {
+        self.get_f32(FIELD_UNIT_MINDAMAGE)
+    }
+    /// `UNIT_FIELD_MAXDAMAGE`: the mainhand weapon's maximum damage.
+    pub fn unit_max_damage(&self) -> Option<f32> {
+        self.get_f32(FIELD_UNIT_MAXDAMAGE)
+    }
+    /// `UNIT_FIELD_MINOFFHANDDAMAGE`: the offhand minimum damage, sent even with no offhand worn.
+    pub fn unit_min_offhand_damage(&self) -> Option<f32> {
+        self.get_f32(FIELD_UNIT_MINOFFHANDDAMAGE)
+    }
+    /// `UNIT_FIELD_MAXOFFHANDDAMAGE`: the offhand weapon's maximum damage.
+    pub fn unit_max_offhand_damage(&self) -> Option<f32> {
+        self.get_f32(FIELD_UNIT_MAXOFFHANDDAMAGE)
+    }
+    /// `UNIT_FIELD_MINRANGEDDAMAGE`: the ranged weapon's minimum damage.
+    pub fn unit_min_ranged_damage(&self) -> Option<f32> {
+        self.get_f32(FIELD_UNIT_MINRANGEDDAMAGE)
+    }
+    /// `UNIT_FIELD_MAXRANGEDDAMAGE`: the ranged weapon's maximum damage.
+    pub fn unit_max_ranged_damage(&self) -> Option<f32> {
+        self.get_f32(FIELD_UNIT_MAXRANGEDDAMAGE)
+    }
+    /// `UNIT_FIELD_POWER_REGEN_FLAT_MODIFIER + power` (`interrupted` false) or its
+    /// `_INTERRUPTED_` twin: the power's regeneration per second out of casting, or while casting.
+    pub fn unit_power_regen(&self, power: u8, interrupted: bool) -> Option<f32> {
+        let base = if interrupted {
+            FIELD_UNIT_POWER_REGEN_INTERRUPTED_FLAT_MODIFIER
+        } else {
+            FIELD_UNIT_POWER_REGEN_FLAT_MODIFIER
+        };
+        (power < 7).then(|| self.get_f32(base + u16::from(power)))?
+    }
+    /// `UNIT_FIELD_MAXHEALTHMODIFIER`: the max-health multiplier less one.
+    pub fn unit_max_health_modifier(&self) -> Option<f32> {
+        self.get_f32(FIELD_UNIT_MAXHEALTHMODIFIER)
+    }
+    /// `UNIT_FIELD_POWER_COST_MODIFIER`: the lowest of `mask`'s schools, 0 for none (`0x5ee050`).
+    pub fn unit_power_cost_modifier(&self, mask: u32) -> i32 {
+        (0..SPELL_SCHOOLS)
+            .filter(|&school| mask & 1 << school != 0)
+            .map(|school| {
+                self.get_i32(FIELD_UNIT_POWER_COST_MODIFIER + school)
+                    .unwrap_or(0)
+            })
+            .min()
+            .unwrap_or(0)
+    }
+    /// `UNIT_FIELD_POWER_COST_MULTIPLIER`: 1 plus the lowest of `mask`'s schools (`0x5ee0b0`).
+    pub fn unit_power_cost_multiplier(&self, mask: u32) -> f64 {
+        (0..SPELL_SCHOOLS)
+            .filter(|&school| mask & 1 << school != 0)
+            .map(|school| {
+                self.get_f32(FIELD_UNIT_POWER_COST_MULTIPLIER + school)
+                    .unwrap_or(0.0)
+            })
+            .reduce(f32::min)
+            .map_or(1.0, |lowest| f64::from(lowest) + 1.0)
+    }
+    /// Both spell cost runs as raw words, which a cached cost compares.
+    pub fn unit_power_cost_words(&self) -> [u32; 14] {
+        std::array::from_fn(|i| {
+            self.get_u32(FIELD_UNIT_POWER_COST_MODIFIER + i as u16)
+                .unwrap_or(0)
+        })
+    }
+    /// `UNIT_FIELD_BASEATTACKTIME + i`: attack speed in ms, 0 mainhand, 1 offhand.
+    pub fn unit_base_attack_time(&self, i: u8) -> Option<u32> {
+        (i < 2).then(|| self.get_u32(FIELD_UNIT_BASEATTACKTIME + u16::from(i)))?
+    }
+    /// `UNIT_FIELD_RANGEDATTACKTIME`: ranged weapon attack speed in ms.
+    pub fn unit_ranged_attack_time(&self) -> Option<u32> {
+        self.get_u32(FIELD_UNIT_RANGEDATTACKTIME)
+    }
+}

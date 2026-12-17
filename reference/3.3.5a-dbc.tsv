@@ -1,0 +1,251 @@
+# Every DBC table the 3.3.5a client (build 12340) loads, one row per table loader.
+# 237 load at startup (`loaded_by=startup`); the rest load on demand.
+# columns / row_size are the loader's literal header checks: a file of any other width is a fatal error.
+# game_table is the slot a gt table is read through.
+# readers counts the functions that read the table past its load. It is a floor: a read through a
+# computed pointer is not seen. lua lists the Lua bindings (`:Name` a widget method) and opcodes the
+# incoming opcodes whose handler reads the table directly; a reader reached through a helper is
+# counted but not attributed.
+# 241 tables; 10 with no reader: the client loads them and never reads them.
+table	loaded_by	columns	row_size	game_table	readers	lua	opcodes
+Achievement	startup	62	248	-	28	AddTrackedAchievement|GetAchievementCategory|GetAchievementComparisonInfo|GetAchievementCriteriaInfo|GetAchievementInfo|GetAchievementInfoFromCriteria|GetAchievementLink|GetAchievementNumRewards|GetAchievementReward|GetCategoryNumAchievements|GetComparisonAchievementPoints|GetComparisonCategoryNumAchievements|GetNextAchievement|GetNumComparisonCompletedAchievements|GetNumCompletedAchievements|GetPreviousAchievement|GetTotalAchievementPoints	0x468|0x46a
+Achievement_Category	startup	20	80	-	5	GetCategoryInfo|GetCategoryList|GetStatisticsCategoryList	
+Achievement_Criteria	startup	31	124	-	10	GetAchievementCriteriaInfo|GetAchievementInfoFromCriteria|GetComparisonStatistic|GetStatistic	0x46a|0x47d
+AnimationData	startup	8	32	-	42		
+AreaGroup	startup	8	32	-	3	GetTradeSkillTools	
+AreaPOI	startup	54	216	-	5	GetMapLandmarkInfo	
+AreaTable	startup	36	144	-	58	CanHearthAndResurrectFromArea|EnumerateServerChannels|GetBindLocation|GetCharacterInfo|GetFriendInfo|GetGuildRosterInfo|GetRaidRosterInfo|GetSummonConfirmAreaName|GetTradeSkillTools|GetWhoInfo|GetWorldPVPQueueStatus|GetZonePVPInfo|IsSubZonePVPPOI|SearchLFGGetPartyResults|SearchLFGGetResults|UpdateMapHighlight	0x1b|0x1d|0x23|0xfa|0x112|0x113|0x147|0x155|0x157|0x158|0x166|0x16e|0x16f|0x178|0x1a9|0x1ab|0x1ae|0x1af|0x1b6|0x1b8|0x1ba|0x1c8|0x1c9|0x1d4|0x1d5|0x1f8|0x1fb|0x20d|0x219|0x21b|0x222|0x254|0x276|0x286|0x299|0x2a9|0x2aa|0x2eb|0x2fd|0x33a|0x378|0x37a|0x3a9|0x3c8|0x3c9|0x3e5|0x406|0x486|0x487|0x488|0x4c8|0x4e4|0x4ed|0x50a
+AreaTrigger	startup	10	40	-	2		
+AttackAnimKits	startup	5	20	-	0		
+AttackAnimTypes	startup	2	8	-	0		
+AuctionHouse	startup	21	84	-	3	CalculateAuctionDeposit|GetAuctionHouseDepositRate	
+BankBagSlotPrices	startup	2	8	-	2	GetBankSlotCost	
+BannedAddOns	startup	11	44	-	1		
+BarberShopStyle	startup	40	160	-	1		
+BattlemasterList	startup	32	128	-	11	CanJoinBattlefieldAsGroup|GetBattlefieldInfo|GetBattlefieldStatus|GetBattlegroundInfo|IsBattlefieldArena	0x2e8
+CameraShakes	startup	8	32	-	1		
+Cfg_Categories	startup	21	84	-	2		
+Cfg_Configs	startup	4	16	-	5	GetRealmInfo|GetServerName	
+CharacterFacialHairStyles	startup	8	32	-	2		
+CharBaseInfo	startup	2	2	-	3		
+CharHairGeosets	startup	6	24	-	1		
+CharSections	startup	10	40	-	1		
+CharStartOutfit	startup	77	296	-	1		
+CharTitles	startup	37	148	-	7	GetNumTitles|GetQuestLogRewardTitle|GetRewardTitle|GetTitleName	0x373
+ChatChannels	startup	37	148	-	14	AddChatWindowChannel|EnumerateServerChannels|GetChannelList|RemoveChatWindowChannel|ResetChatWindows	0x254|0x33a
+ChatProfanity	startup	3	12	-	1		
+ChrClasses	startup	60	240	-	50	CalendarEventGetInvite|FillLocalizedClassList|GetArenaTeamRosterInfo|GetAvailableClasses|GetAvailableRoles|GetBattlefieldScore|GetCharacterInfo|GetCreateBackgroundModel|GetDamageBonusStat|GetFriendInfo|GetGuildRosterInfo|GetInventoryItemsForSlot|GetPlayerInfoByGUID|GetRaidRosterInfo|GetSelectBackgroundModel|GetSelectedClass|GetWhoInfo|HasPetSpells|IsRaceClassValid|SearchLFGGetResults|SetLFGRoles|SetSelectedClass|UnitClass|UnitClassBase|UnitHasRelicSlot	
+ChrRaces	startup	69	276	-	46	GetAvailableRaces|GetCharacterInfo|GetCreateBackgroundModel|GetFacialHairCustomization|GetFactionForRace|GetHairCustomization|GetNameForRace|GetPlayerInfoByGUID|GetResSicknessDuration|GetSelectBackgroundModel|GetWhoInfo|UnitFactionGroup|UnitRace	0x1b|0x1d|0x23|0xfa|0x112|0x113|0x147|0x155|0x157|0x158|0x166|0x16e|0x16f|0x178|0x1a9|0x1ab|0x1ae|0x1af|0x1b6|0x1b8|0x1ba|0x1c8|0x1c9|0x1d4|0x1d5|0x1f8|0x1fb|0x20d|0x219|0x21b|0x222|0x276|0x286|0x299|0x2a9|0x2aa|0x2eb|0x2fd|0x378|0x37a|0x3a9|0x3c8|0x3c9|0x3e5|0x406|0x486|0x487|0x488|0x4c8|0x4ed|0x50a
+CinematicCamera	startup	7	28	-	3		
+CinematicSequences	startup	10	40	-	2		
+CreatureDisplayInfo	startup	16	64	-	26		
+CreatureDisplayInfoExtra	startup	21	84	-	4		
+CreatureFamily	startup	28	112	-	14	GetPetFoodTypes|GetPetIcon|GetPetTalentTree|GetStablePetFoodTypes|GetStablePetInfo|UnitCreatureFamily	
+CreatureModelData	startup	28	112	-	23		0x325
+CreatureMovementInfo	startup	2	8	-	1		
+CreatureSoundData	startup	38	152	-	5		0x325
+CreatureSpellData	startup	9	36	-	0		
+CreatureType	startup	19	76	-	4	UnitCreatureType	
+CurrencyCategory	startup	19	76	-	1		
+CurrencyTypes	startup	4	16	-	4		
+DanceMoves	startup	24	96	-	5		
+DeathThudLookups	startup	5	20	-	1		
+DeclinedWord	on-demand	2	8	-	1		
+DeclinedWordCases	on-demand	4	16	-	2		
+DestructibleModelData	startup	19	76	-	1		
+DungeonEncounter	startup	23	92	-	2		
+DungeonMap	startup	8	32	-	17	ClickLandmark|GetCurrentMapContinent|GetCurrentMapDungeonLevel|IsZoomOutAvailable|QuestMapUpdateAllQuests|QuestPOIGetIconInfo|SetMapByID|ZoomOut	
+DungeonMapChunk	startup	5	20	-	1		
+DurabilityCosts	startup	30	120	-	1		
+DurabilityQuality	startup	2	8	-	1		
+Emotes	startup	7	28	-	8		
+EmotesText	startup	19	76	-	3	DoEmote	
+EmotesTextData	startup	18	72	-	1		
+EmotesTextSound	startup	5	20	-	1		
+EnvironmentalDamage	startup	3	12	-	1		
+Exhaustion	startup	23	92	-	3	GetRestState|GetXPExhaustion	
+Faction	startup	57	228	-	28	GetWatchedFactionInfo	
+FactionGroup	startup	20	80	-	4	GetFactionForRace|GetZonePVPInfo|UnitFactionGroup	
+FactionTemplate	startup	14	56	-	19	GetFactionForRace|GetZonePVPInfo|UnitFactionGroup	
+FileData	startup	3	12	-	2		
+FootprintTextures	startup	2	8	-	1		
+FootstepTerrainLookup	startup	5	20	-	1		
+GameObjectArtKit	startup	8	32	-	1		
+GameObjectDisplayInfo	startup	19	76	-	8		
+GameTables	startup	3	12	-	1		
+GameTips	startup	18	72	-	1		
+GemProperties	startup	5	20	-	5		
+GlyphProperties	startup	4	16	-	7	GetGlyphSocketInfo|GlyphMatchesSocket	
+GlyphSlot	startup	3	12	-	5	GetGlyphSocketInfo|GlyphMatchesSocket	
+GMSurveyAnswers	startup	20	80	-	2		
+GMSurveyCurrentSurvey	startup	2	8	-	4		
+GMSurveyQuestions	startup	18	72	-	3		
+GMSurveySurveys	startup	11	44	-	4		
+GMTicketCategory	startup	18	72	-	1	GetGMTicketCategories	
+GroundEffectDoodad	startup	3	12	-	1		
+GroundEffectTexture	startup	11	44	-	3		
+gtBarberShopCostBase	startup	1	4	0	2	GetBarberShopStyleInfo	
+gtChanceToMeleeCrit	startup	1	4	2	1		
+gtChanceToMeleeCritBase	startup	1	4	3	1		
+gtChanceToSpellCrit	startup	1	4	4	1		
+gtChanceToSpellCritBase	startup	1	4	5	1		
+gtCombatRatings	startup	1	4	1	1		
+gtNPCManaCostScaler	startup	1	4	6	1		
+gtOCTClassCombatRatingScalar	startup	2	8	11	1		
+gtOCTRegenHP	startup	1	4	7	1		
+gtOCTRegenMP	startup	1	4	8	0		
+gtRegenHPPerSpt	startup	1	4	9	1		
+gtRegenMPPerSpt	startup	1	4	10	1		
+HelmetGeosetVisData	startup	8	32	-	1		
+HolidayDescriptions	startup	18	72	-	1		
+HolidayNames	startup	18	72	-	3		
+Holidays	startup	55	220	-	7	CalendarGetHolidayInfo	
+Item	startup	8	32	-	36	GetGuildBankItemInfo|GetItemIcon|GetTradeSkillIcon|GetTrainerServiceIcon|PickupGuildBankItem|PickupItem	
+ItemBagFamily	startup	18	72	-	1		
+ItemClass	startup	20	80	-	5	GetAuctionItemClasses|GetItemInfo	
+ItemCondExtCosts	startup	4	16	-	0		
+ItemDisplayInfo	startup	25	100	-	35		
+ItemExtendedCost	startup	16	64	-	6	:SetMerchantCostItem|GetMerchantItemCostInfo|GetMerchantItemCostItem|GetMerchantItemInfo|ShowMerchantSellCursor	
+ItemGroupSounds	startup	5	20	-	2		
+ItemLimitCategory	startup	20	80	-	6	GetItemUniqueness	0x1b|0x1d|0x23|0xfa|0x112|0x113|0x147|0x155|0x157|0x158|0x166|0x16e|0x16f|0x178|0x1a9|0x1ab|0x1ae|0x1af|0x1b6|0x1b8|0x1ba|0x1c8|0x1c9|0x1d4|0x1d5|0x1f8|0x1fb|0x20d|0x219|0x21b|0x222|0x276|0x286|0x299|0x2a9|0x2aa|0x2eb|0x2fd|0x378|0x37a|0x3a9|0x3c8|0x3c9|0x3e5|0x406|0x486|0x487|0x488|0x4c8|0x4ed|0x50a
+ItemPetFood	startup	18	72	-	3	GetPetFoodTypes|GetStablePetFoodTypes	
+ItemPurchaseGroup	startup	26	104	-	1		
+ItemRandomProperties	startup	24	96	-	3		
+ItemRandomSuffix	startup	29	116	-	4		
+ItemSet	startup	53	212	-	1		
+ItemSubClass	startup	44	176	-	17	GetAuctionInvTypes|GetAuctionItemSubClasses|GetInventoryItemCount|GetItemInfo|GetTradeSkillInfo|GetTradeSkillSubClasses|QueryAuctionItems	
+ItemSubClassMask	startup	19	76	-	4		
+ItemVisualEffects	startup	2	8	-	1		
+ItemVisuals	startup	6	24	-	6		
+Languages	startup	18	72	-	8	GetDefaultLanguage|GetLanguageByIndex|GetNumLanguages	
+LanguageWords	startup	3	12	-	1		
+LfgDungeonExpansion	startup	8	32	-	1		
+LfgDungeonGroup	startup	21	84	-	5	SetLFGHeaderCollapsed	
+LfgDungeons	startup	49	196	-	30	:SetLFGDungeonReward|CalendarEventGetTextures|ClearLFGDungeon|GetLFDChoiceCollapseState|GetLFGCompletionReward|GetLFGDungeonRewardInfo|GetLFGDungeonRewards|GetLFGQueueStats|GetPartyLFGBackfillInfo|IsInLFGDungeon|IsLFGDungeonJoinable|SearchLFGGetEncounterResults|SearchLFGGetResults|SearchLFGJoin|SetLFGDungeon	0x1ff|0x200|0x293|0x2bb|0x361|0x363|0x364|0x365|0x367|0x368|0x369|0x36d|0x36f|0x372|0x398
+Light	startup	15	60	-	4		
+LightFloatBand	startup	34	136	-	1		
+LightIntBand	startup	34	136	-	1		
+LightParams	startup	9	36	-	3		
+LightSkybox	startup	3	12	-	1		
+LiquidMaterial	startup	3	12	-	4		
+LiquidType	startup	45	180	-	19		
+LoadingScreens	startup	4	16	-	1		
+LoadingScreenTaxiSplines	startup	19	76	-	1		
+Lock	startup	33	132	-	2		
+LockType	startup	53	212	-	4		
+MailTemplate	startup	35	140	-	2	GetInboxText	0x23b
+Map	startup	66	264	-	55	CalendarGetDayEvent|CalendarGetRaidInfo|CanMapChangeDifficulty|GetBattlefieldInfo|GetBattlefieldMapIconScale|GetBattlefieldStatus|GetInstanceInfo|GetMapContinents|GetSavedInstanceInfo|IsInInstance|IsUsableItem|UpdateMapHighlight	0x3e|0x40|0x63|0x236|0x31f|0x320
+MapDifficulty	startup	23	92	-	2		0x20e
+Material	startup	5	20	-	4		
+Movie	startup	3	12	-	2		
+MovieFileData	startup	2	8	-	1		
+MovieVariation	startup	3	12	-	1		
+NameGen	startup	4	16	-	1		
+NamesProfanity	startup	3	12	-	1		
+NamesReserved	startup	3	12	-	1		
+NPCSounds	startup	5	20	-	2		
+ObjectEffect	startup	12	48	-	1		
+ObjectEffectGroup	startup	2	8	-	1		
+ObjectEffectModifier	startup	8	32	-	1		
+ObjectEffectPackage	startup	2	8	-	1		
+ObjectEffectPackageElem	startup	4	16	-	1		
+OverrideSpellData	startup	12	48	-	5		
+Package	startup	20	80	-	5	GetInboxHeaderInfo|GetNumPackages|GetPackageInfo|GetSendMailPrice|SelectPackage	
+PageTextMaterial	startup	2	8	-	2	GetQuestBackgroundMaterial|ItemTextGetMaterial	
+PaperDollItemFrame	startup	3	12	-	4	EquipItemByName|GetInventoryItemsForSlot|GetInventorySlotInfo	
+ParticleColor	startup	10	40	-	1		
+PetPersonality	startup	24	96	-	1		
+PowerDisplay	startup	6	15	-	4	UnitPowerType	
+PvpDifficulty	startup	6	24	-	1		
+QuestFactionReward	startup	11	44	-	1		
+QuestInfo	startup	18	72	-	1		
+QuestSort	startup	18	72	-	2		
+QuestXP	startup	11	44	-	1		
+RandPropPoints	startup	16	64	-	1		
+Resistances	startup	20	80	-	2		
+ScalingStatDistribution	startup	22	88	-	3		
+ScalingStatValues	startup	24	96	-	2		
+ScreenEffect	startup	10	40	-	1		
+ServerMessages	startup	18	72	-	1		0x291
+SheatheSoundLookups	startup	7	28	-	0		
+SkillCostsData	startup	5	20	-	1		
+SkillLine	startup	56	224	-	27	BuySkillTier|GetSkillLineInfo|GetSpellTabInfo|GetTradeSkillInfo|GetTradeSkillLine|GetTradeSkillSubClasses|GetTrainerServiceSkillLine|GetTrainerServiceSkillReq|GetTrainerServiceStepIncrease|GetTrainerSkillLines	
+SkillLineAbility	startup	14	56	-	4		
+SkillLineCategory	startup	19	76	-	4	GetSkillLineInfo	
+SkillRaceClassInfo	startup	8	32	-	1		
+SkillTiers	startup	33	132	-	1		
+SoundAmbience	startup	3	12	-	1		
+SoundEmitters	startup	10	40	-	0		
+SoundEntries	startup	30	120	-	6		
+SoundEntriesAdvanced	startup	24	96	-	1		
+SoundFilter	startup	2	8	-	1		
+SoundFilterElem	startup	13	52	-	1		
+SoundProviderPreferences	startup	24	96	-	1		
+SoundSamplePreferences	startup	17	68	-	0		
+SoundWaterType	startup	4	16	-	0		
+SpamMessages	startup	2	8	-	1		
+Spell	startup	234	936	-	332	:GetSpell|:SetHyperlink|:SetTradeSkillItem|:SetTrainerService|:TryOn|CancelUnitBuff|CastSpellByID|CastSpellByName|DismissCompanion|GetActionInfo|GetCompanionInfo|GetCursorInfo|GetItemSpell|GetMacroSpell|GetPetActionInfo|GetPossessInfo|GetQuestLogRewardSpell|GetQuestLogSpellLink|GetQuestSpellLink|GetResSicknessDuration|GetRewardSpell|GetShapeshiftFormInfo|GetSpellInfo|GetSpellLink|GetSpellName|GetTalentInfo|GetTalentLink|GetTrackingInfo|GetTrackingTexture|GetTradePlayerItemInfo|GetTradeSkillDescription|GetTradeSkillIcon|GetTradeSkillInfo|GetTradeSkillItemLink|GetTradeSkillNumMade|GetTradeSkillNumReagents|GetTradeSkillReagentInfo|GetTradeSkillReagentItemLink|GetTradeSkillRecipeLink|GetTradeSkillTools|GetTradeTargetItemInfo|GetTrainerServiceAbilityReq|GetTrainerServiceDescription|GetTrainerServiceIcon|GetTrainerServiceItemLink|GetTrainerServiceSkillLine|GetTrainerServiceStepIncrease|GetTrainerServiceStepReq|GlyphMatchesSocket|HasSoulstone|IsAttackSpell|IsConsumableItem|IsConsumableSpell|IsDressableItem|IsHarmfulItem|IsHarmfulSpell|IsHelpfulItem|IsHelpfulSpell|IsItemInRange|IsPassiveSpell|IsPossessBarVisible|IsQuestLogSpecialItemInRange|IsSpellInRange|IsTrainerServiceSkillStep|IsUsableItem|IsUsableSpell|ItemHasRange|SetMultiCastSpell|SetTracking|SpellHasRange|SpellTargetUnit|UnitCastingInfo|UnitChannelInfo	0x1e|0xb0|0x130|0x133|0x134|0x138|0x139|0x13a|0x14d|0x152|0x170|0x1e2|0x1e7|0x216|0x22f|0x230|0x260|0x262|0x269|0x277|0x278|0x27c|0x28c|0x298|0x2b8|0x2c2|0x2c3|0x2c6|0x2d2|0x2e4|0x2f4|0x329|0x33b|0x39d|0x412|0x413|0x41f|0x421|0x464|0x47c|0x499|0x49a|0x4b7|0x4eb|0x4f7|0x4fa|0x506
+SpellCastTimes	startup	4	16	-	3		
+SpellCategory	startup	2	8	-	3		
+SpellChainEffects	startup	48	177	-	1		
+SpellDescriptionVariables	startup	2	8	-	1		
+SpellDifficulty	startup	5	20	-	1		
+SpellDispelType	startup	21	84	-	4		
+SpellDuration	startup	4	16	-	3	GetResSicknessDuration	
+SpellEffectCameraShakes	startup	4	16	-	4		0x1b|0x1d|0x23|0xfa|0x112|0x113|0x147|0x155|0x157|0x158|0x166|0x16e|0x16f|0x178|0x1a9|0x1ab|0x1ae|0x1af|0x1b6|0x1b8|0x1ba|0x1c8|0x1c9|0x1d4|0x1d5|0x1f8|0x1fb|0x20d|0x219|0x21b|0x222|0x276|0x286|0x299|0x2a9|0x2aa|0x2eb|0x2fd|0x378|0x37a|0x3a9|0x3c8|0x3c9|0x3e5|0x406|0x486|0x487|0x488|0x4c8|0x4ed|0x50a
+SpellFocusObject	startup	18	72	-	4	GetTradeSkillTools	
+SpellIcon	startup	2	8	-	29	GetAchievementInfo|GetAchievementInfoFromCriteria|GetCompanionInfo|GetGlyphSocketInfo|GetPetActionInfo|GetPossessInfo|GetQuestLogRewardSpell|GetRewardSpell|GetShapeshiftFormInfo|GetSpellInfo|GetSpellTabInfo|GetTalentInfo|GetTalentTabInfo|GetTrackingInfo|GetTrackingTexture|GetTradeSkillIcon|GetTrainerServiceIcon|UnitCastingInfo|UnitChannelInfo	0x1e|0x152|0x170|0x1e7|0x216|0x22f|0x230|0x269|0x277|0x278|0x28c|0x2b8|0x2c2|0x2c3|0x2d2|0x2e4|0x2f4|0x329|0x33b|0x39d|0x412|0x413|0x41f|0x421|0x464|0x47c|0x4b7|0x4eb|0x4f7|0x4fa|0x506
+SpellItemEnchantment	startup	38	152	-	23	:SetExistingSocketGem|GetContainerItemGems|GetExistingSocketInfo|GetExistingSocketLink|GetInventoryItemGems|GetItemGem	0x1d7
+SpellItemEnchantmentCondition	startup	31	64	-	1		
+SpellMechanic	startup	18	72	-	6		
+SpellMissile	startup	15	60	-	7		
+SpellMissileMotion	startup	5	20	-	5		
+SpellRadius	startup	4	16	-	3		
+SpellRange	startup	40	160	-	5		
+SpellRuneCost	startup	5	20	-	4		
+SpellShapeshiftForm	startup	35	140	-	26		
+SpellVisual	startup	32	128	-	11		
+SpellVisualEffectName	startup	7	28	-	17		
+SpellVisualKit	startup	38	152	-	37		0x1f7|0x4bf
+SpellVisualKitAreaModel	startup	3	12	-	1		
+SpellVisualKitModelAttach	startup	10	40	-	1		
+StableSlotPrices	startup	2	8	-	2	BuyStableSlot|GetNextStableSlotCost	
+Startup_Strings	on-demand	19	76	-	5		
+Stationery	startup	4	16	-	5	GetInboxHeaderInfo|GetInboxText|GetSelectedStationeryTexture	
+StringLookups	startup	2	8	-	1		
+SummonProperties	startup	6	24	-	9		
+Talent	startup	23	92	-	7	:SetHyperlink|GetTalentPrereqs	
+TalentTab	startup	24	96	-	5	GetPetTalentTree|GetStablePetInfo|GetTalentTabInfo	
+TaxiNodes	startup	24	96	-	5		
+TaxiPath	startup	4	16	-	2		
+TaxiPathNode	startup	11	44	-	6		
+TeamContributionPoints	startup	2	8	-	1		
+TerrainType	startup	6	24	-	5		
+TerrainTypeSounds	startup	1	4	-	2		
+TotemCategory	startup	20	80	-	8	GetTradeSkillTools|SetMultiCastSpell	
+TransportAnimation	startup	7	28	-	2		
+TransportPhysics	startup	11	44	-	1		
+TransportRotation	startup	7	28	-	2		
+UISoundLookups	startup	3	12	-	0		
+UnitBlood	startup	10	40	-	2		
+UnitBloodLevels	startup	4	16	-	1		
+Vehicle	startup	40	160	-	2		
+VehicleSeat	startup	58	232	-	7		
+VehicleUIIndicator	startup	2	8	-	1		
+VehicleUIIndSeat	startup	5	20	-	1		
+VideoHardware	on-demand	23	92	-	2		
+VocalUISounds	startup	7	28	-	1		
+WeaponImpactSounds	startup	23	92	-	1		
+WeaponSwingSounds2	startup	4	16	-	1		
+Weather	startup	8	32	-	1		0x1e|0x152|0x170|0x1e7|0x216|0x22f|0x230|0x269|0x277|0x278|0x28c|0x2b8|0x2c2|0x2c3|0x2d2|0x2e4|0x2f4|0x329|0x33b|0x39d|0x412|0x413|0x41f|0x421|0x464|0x47c|0x4b7|0x4eb|0x4f7|0x4fa|0x506
+WMOAreaTable	startup	28	112	-	1		
+WorldChunkSounds	startup	9	36	-	1		
+WorldMapArea	startup	11	44	-	30	ClickLandmark|DungeonUsesTerrainMap|GetCurrentMapDungeonLevel|GetCurrentMapZone|GetMapOverlayInfo|IsZoomOutAvailable|QuestMapUpdateAllQuests|SetDungeonMapLevel|SetMapByID|UpdateMapHighlight|ZoomOut	
+WorldMapContinent	startup	14	56	-	5	UpdateMapHighlight	
+WorldMapOverlay	startup	17	68	-	3	GetMapOverlayInfo|UpdateMapHighlight	
+WorldMapTransforms	startup	10	40	-	1		
+WorldSafeLocs	startup	22	88	-	2	GetMapLandmarkInfo	
+WorldStateUI	startup	63	252	-	4	GetBattlefieldStatInfo|GetWorldStateUIInfo	
+WorldStateZoneSounds	startup	8	32	-	1		
+ZoneIntroMusicTable	startup	5	20	-	1		
+ZoneMusic	startup	8	32	-	1		

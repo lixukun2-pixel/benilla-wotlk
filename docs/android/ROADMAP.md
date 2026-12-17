@@ -1,0 +1,40 @@
+# aNilla-WotLK — Android 3.3.5a 移植演进路线图（M1 ~ M4）
+
+本路线图结合了 **Onixaz/benilla-wotlk（3.3.5a 引擎）** 与 **Martze96/iNilla（1.12.1 移动端交互架构）** 的核心经验，目标是打造不重写暴雪原生 FrameXML/Lua 界面的完整安卓手游版 3.3.5a 客户端。
+
+## 架构设计原则（借鉴 iNilla）
+
+1. **三层解耦**：
+   - `anilla-core`（纯 Rust，零 Bevy）：触控手势状态机、HUD 布局编辑器模型、手柄 4 层 32 键映射、服务器配置/账号、HTTP 断点续传 + SHA-256 数据同步、Wi-Fi 远程调试控制台。
+   - `anilla-platform`（纯 Rust OS 抽象）：将 Android JNI/NDK（软键盘 IME、挖孔安全区 Insets、剪切板、震动、常亮、KeyStore）封装在薄层内，桌面端为空实现，从而支持在 PC 上用 `$ANILLA_TOUCH=1` 排练全套触控 HUD。
+   - `benilla-app/src/anilla/`（Bevy 插件）：仅通过 **两条极窄接缝** 与游戏通信——`synth.rs`（按 `Bindings.xml` 命令名驱动 `BindingsState` / `UiScript::execute_binding`）与 `mouse.rs`（跨 3 帧 `move → press → release` 虚拟鼠标事件注入 `PreUpdate`）。
+2. **持续上游同步**：尽量减少对原仓核心文件的侵入（Carries），保持与 `Onixaz/benilla-wotlk` 主仓可 `git merge` 同步。
+
+---
+
+## 阶段里程碑
+
+### M1：交叉编译出壳子与最小 APK（当前已完成脚手架）
+- [x] 隔离 `arboard`、`mimalloc`、`lua-src` (`LUA_USE_POSIX`)、桌面 `video`/`server_alert` 路径
+- [x] 创建 `crates/anilla-android`（`cdylib` + `#[bevy_main]` + 沙盒路径与 `android-env.txt`）
+- [x] 创建 `android/`（`GameActivity` 2.0.2 + Gradle 8.6 + AGP 8.4 + 横屏全屏 + `libc++_shared.so` 打包）
+- [x] 配置 `.github/workflows/android-apk.yml` 与 `scripts/android/build-apk.{sh,ps1}`
+- [ ] **下一步验收**：推送至 GitHub 跑通首次 Actions 构建，真机安装并验证打开登录界面
+
+### M2：真机 Vulkan 渲染、音频与防 OOM 达标
+- [ ] 在骁龙（Adreno）与天玑（Mali）真机排查 20 个 WGSL 着色器的 `wgpu` 限制与驱动差异
+- [ ] 接入 `AppLifecycle::Suspended / Running` 暂停与恢复 Kira/Oboe 音频流及 Surface 重建
+- [ ] 在 `benilla-assets` 中增加移动端强制 `baseMip = 1` 环境变量或预设（将 RGBA8 解码贴图内存压降 75%）
+- [ ] 外接蓝牙键鼠登录 AzerothCore 3.3.5a，完成艾尔文森林与达拉然 15 分钟稳定性实测
+
+### M3：移植 `iNilla` 触控 HUD + 手柄支持（真·脱离键鼠可玩）
+- [ ] 移植 `anilla-core` 手势引擎与 4 层手柄映射，对接 Bevy `TouchInput` 与 Android 手柄（`GilrsPlugin` / `MotionEvent`）
+- [ ] 在 `benilla-app/src/bindings.rs` 增加 `Held::Synth` 接缝，在 `benilla-ui` 增加 `eval_plain`
+- [ ] 补齐 3.3.5a 专属绑定与径向菜单入口（载具动作条与下车、焦点目标、LFG 地下城查找器、成就、坐骑宠物栏）
+- [ ] 接入 Android JNI：系统软键盘 IME（含顶部悬浮聊天条解决横屏遮挡、中文输入法组合提交）、挖孔屏 Safe Area 避让、剪切板与震动反馈
+- [ ] 移植 Wi-Fi 浏览器远程控制台（电脑浏览器实时看日志、跑 Lua、抓截图）
+
+### M4：极致性能与傻瓜化分发
+- [ ] 离线/后台异步将高频 BLP2 贴图转码缓存为手机原生硬件压缩格式 **ASTC 4x4 / 6x6**，彻底根除无 BC 解压导致的 4~6 倍显存膨胀
+- [ ] 升级 HTTP 断点续传数据下载器支持 3.3.5a 两级目录（`Data/` + `Data/<locale>/` + `Wow.exe`）与多语言/插件同步
+- [ ] 补充 Release 签名配置与自动化版本号发布流水线

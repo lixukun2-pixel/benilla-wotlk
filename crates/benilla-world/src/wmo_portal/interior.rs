@@ -1,0 +1,1751 @@
+//! The WMO-interior claims published each frame: [`CurrentWmoInterior`], the player's claim by the
+//! render seed's ray (faces and portal crossings), and [`CurrentAreaInterior`], the zone-text claim
+//! (faces only, the light node's `+0x90` bit 0 set). A doorway portal under the eye seeds the
+//! render flood without making you indoors.
+
+use bevy::math::Affine3A;
+use bevy::prelude::*;
+
+/// The `WMOAreaTable` catalog: each WMO group's `AreaTable` id and audio identity; absent when the
+/// client data did not load. A room's zone name comes from here before the terrain chunk's.
+#[derive(Resource)]
+pub(crate) struct WmoAreas(pub(crate) benilla_formats::WmoAreaCatalog);
+
+pub(super) fn load_wmo_areas(
+    mut commands: Commands,
+    assets: Option<Res<benilla_assets::WorldAssets>>,
+) {
+    let Some(assets) = assets else { return };
+    let loaded = {
+        use benilla_assets::LockRecover;
+        let mut chain = assets.chain.lock_recover();
+        benilla_formats::load_wmo_area_catalog(&mut chain)
+    };
+    match loaded {
+        Ok(cat) => {
+            info!("wmo: {} WMO area rows", cat.len());
+            commands.insert_resource(WmoAreas(cat));
+        }
+        Err(e) => warn!("wmo: WMOAreaTable failed to load: {e:#}"),
+    }
+}
+
+use benilla_assets::coords::{bevy_to_wow, wow_to_bevy};
+use benilla_assets::{AdtTile, WmoModel};
+
+use super::seed::{down_ray_claim, down_ray_seeds, link_ray, up_ray_claim, DownRayClaim};
+use super::{WmoPortalInstance, WmoRoom, WorldCamera, EXTERIOR, EXTERIOR_LIT};
+use crate::terrain_stream::{terrain_height_under, PropLobeLight, TerrainStreamer};
+use crate::world_unit::ObjectLink;
+
+/// The WMO interior the player is in: the `WMOAreaTable` keys of the group owning the nearest
+/// surface under the probe ([`down_ray_seeds`]), or `None` in the open world.
+#[derive(Resource, Default, Clone, Copy, PartialEq, Eq)]
+pub struct CurrentWmoInterior(pub Option<WmoInteriorKeys>);
+
+/// The room the player stands in: the claim [`CurrentWmoInterior`] names, as a placement identity.
+/// It scopes the liquid query: a building's MLIQ pool holds only a subject in that placement.
+#[derive(Resource, Default, Clone, Copy, PartialEq, Eq)]
+pub struct PlayerWmoRoom(pub Option<WmoRoom>);
+
+/// The WMO room a remote unit stands in, its own liquid claim, re-rayed only when the unit moves
+/// or a building streams in or out.
+#[derive(Component, Clone, Default, PartialEq)]
+#[component(storage = "SparseSet")]
+pub struct UnitWmoRoom {
+    room: Option<WmoRoom>,
+    /// The other groups of [`Self::room`]'s placement a GameObject is linked into, those its box
+    /// overlaps (`0x7c2d30`); empty for a unit, which links into one room.
+    also: Vec<u16>,
+    /// Where the claim was last sampled, and the WMO-residency generation then: the re-test gate.
+    at: Vec3,
+    generation: u32,
+    /// The link inputs the claim was cast from: a GameObject's arrive with its model, after its
+    /// first claim, and must re-cast it.
+    link: Option<ObjectLink>,
+}
+
+impl UnitWmoRoom {
+    /// The room, for the liquid query's scope key.
+    pub fn room(&self) -> Option<WmoRoom> {
+        self.room
+    }
+
+    /// The other groups of the room's placement the body is linked into: the draw election's
+    /// further rooms ([`super::room_pvs_visible`]).
+    pub fn also_linked(&self) -> &[u16] {
+        &self.also
+    }
+
+    /// A synthetic claim for tests of a room consumer. Not `#[cfg(test)]`: the consumer under test
+    /// is `benilla-app`'s, and a dependent crate does not compile this one's test cfg.
+    pub fn claimed(room: WmoRoom) -> Self {
+        Self {
+            room: Some(room),
+            ..Self::default()
+        }
+    }
+}
+
+/// `WMOAreaTable` lookup keys: `(WMOID, NameSetID, WMOGroupID)`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct WmoInteriorKeys {
+    pub wmo_id: u32,
+    pub name_set: u32,
+    pub group_area_id: u32,
+}
+
+/// Height (yd) above the feet of [`CurrentWmoInterior`]'s probe. The position-cast legs cast from
+/// the feet: a lifted origin can take terrain buried above a floor as nearest.
+pub const INTERIOR_PROBE_HEIGHT: f32 = 1.7;
+
+/// Float-safety lift (yd) for the position-cast legs: feet rest on the floor plane, and a coplanar
+/// `z <= eye.z` test must not lose the floor to rounding.
+pub(crate) const POSITION_PROBE_LIFT: f32 = 0.1;
+
+/// The zone-text indoor claim, the light node's `[node+0x90]` bit 0: the keys of the group owning
+/// the nearest face under the player (faces only, EXTERIOR excluded, terrain raced, 1000 yd), or
+/// `None` outdoors.
+#[derive(Resource, Default, Clone, Copy, PartialEq, Eq)]
+pub struct CurrentAreaInterior(pub Option<WmoInteriorKeys>);
+
+/// The MOGP id of the nearest WMO group under the player, interior or exterior, 0 when terrain is
+/// nearer (`[0xadf330]`, written at `0x7a1640`): the world map's floor key.
+#[derive(Resource, Default, Clone, Copy, PartialEq, Eq)]
+pub struct CurrentWmoGroup(pub u32);
+
+/// The keys of the nearest WMO group under the player, interior or exterior, `None` when terrain
+/// is nearer: the group whose `WMOAreaTable.AreaTableID` the area lookup takes
+/// (`0x77fa00`, which skips no group class). Dalaran's streets
+/// are exterior groups whose rows name Dalaran (4395) and Dalaran City (4613).
+#[derive(Resource, Default, Clone, Copy, PartialEq, Eq)]
+pub struct CurrentAreaWmo(pub Option<WmoInteriorKeys>);
+
+/// Track [`CurrentAreaInterior`] (first interior claim), and [`CurrentWmoGroup`] and
+/// [`CurrentAreaWmo`] (nearest claim, the one link `0x7c28f0` keeps) from the faces-only down-ray;
+/// the camera stands in before login.
+pub(super) fn track_area_interior(
+    wmos: Res<Assets<WmoModel>>,
+    viewer: Res<crate::view::Viewer>,
+    cam: Query<&GlobalTransform, With<WorldCamera>>,
+    instances: Query<&WmoPortalInstance>,
+    streamer: Res<TerrainStreamer>,
+    adt_tiles: Res<Assets<AdtTile>>,
+    mut current: ResMut<CurrentAreaInterior>,
+    mut standing: ResMut<CurrentWmoGroup>,
+    mut area_wmo: ResMut<CurrentAreaWmo>,
+) {
+    // Cast from the position, lifted only for float safety, as the client does.
+    let eye_world = if let Some(body) = viewer.at {
+        body + Vec3::Y * POSITION_PROBE_LIFT
+    } else if let Some(cam_t) = cam.iter().next() {
+        cam_t.translation()
+    } else {
+        return;
+    };
+    let terrain = terrain_height_under(&streamer, &adt_tiles, eye_world);
+    let mut found = None;
+    let mut nearest: Option<(f32, WmoInteriorKeys)> = None;
+    for inst in &instances {
+        let Some(model) = wmos.get(&inst.handle) else {
+            continue;
+        };
+        if model.wmo_id == 0 {
+            continue;
+        }
+        let local_from_world = inst.world_from_local.inverse();
+        let eye_local = bevy_to_wow(local_from_world.transform_point3(eye_world));
+        if !column_in_collision_bounds(model.collision_bounds, eye_local, false) {
+            continue; // no face of this building can own the probe column
+        }
+        let terrain_local = terrain.map(|z| terrain_z_local(&local_from_world, eye_world, z));
+        // The zone-text law is `0x8` alone: a `0x40`-only street group is indoors for naming
+        // (`[node+0x90]` bit 0 is set before the `0x40` test).
+        let Some(claim) = down_ray_claim(
+            &model.group_collision_tris,
+            &model.group_collision_bounds,
+            &model.group_collision_grids,
+            &model.group_nav,
+            eye_local,
+            terrain_local,
+            EXTERIOR,
+        ) else {
+            continue;
+        };
+        let group_area_id = model
+            .group_nav
+            .get(claim.group)
+            .map_or(0, |g| g.area_table_id);
+        let keys = WmoInteriorKeys {
+            wmo_id: model.wmo_id,
+            name_set: u32::from(inst.name_set),
+            group_area_id,
+        };
+        // Static placements only, so `0x7a1640`'s exterior skip on a moved (0x400) one never applies.
+        if nearest.is_none_or(|(depth, _)| claim.depth < depth) {
+            nearest = Some((claim.depth, keys));
+        }
+        if !claim.outdoor && found.is_none() {
+            found = Some(keys);
+        }
+    }
+    if current.0 != found {
+        current.0 = found;
+    }
+    standing.set_if_neq(CurrentWmoGroup(nearest.map_or(0, |(_, k)| k.group_area_id)));
+    area_wmo.set_if_neq(CurrentAreaWmo(nearest.map(|(_, k)| k)));
+}
+
+/// Track [`CurrentWmoInterior`] and [`PlayerWmoRoom`] from the character, where the client's audio
+/// listener sits (`SoundListenerAtCharacter` default 1), not the camera, which stands in before
+/// login. Portal-less models count, unlike in the PVS.
+pub(super) fn track_current_interior(
+    wmos: Res<Assets<WmoModel>>,
+    viewer: Res<crate::view::Viewer>,
+    cam: Query<&GlobalTransform, With<WorldCamera>>,
+    instances: Query<(Entity, &WmoPortalInstance)>,
+    streamer: Res<TerrainStreamer>,
+    adt_tiles: Res<Assets<AdtTile>>,
+    mut current: ResMut<CurrentWmoInterior>,
+    mut room: ResMut<PlayerWmoRoom>,
+) {
+    let eye_world = if let Some(body) = viewer.at {
+        body + Vec3::Y * INTERIOR_PROBE_HEIGHT
+    } else if let Some(cam_t) = cam.iter().next() {
+        cam_t.translation()
+    } else {
+        return;
+    };
+    // The terrain leg, sampled once for the column (the area lookup races the same two probes): a
+    // tunnel under a hill must not claim the player on the grass above it.
+    let terrain = terrain_height_under(&streamer, &adt_tiles, eye_world);
+    let mut found = None;
+    let mut found_room = None;
+    for (entity, inst) in &instances {
+        let Some(model) = wmos.get(&inst.handle) else {
+            continue;
+        };
+        if model.wmo_id == 0 {
+            continue;
+        }
+        let local_from_world = inst.world_from_local.inverse();
+        let eye_local = bevy_to_wow(local_from_world.transform_point3(eye_world));
+        let terrain_local = terrain.map(|z| terrain_z_local(&local_from_world, eye_world, z));
+        if let Some(gi) = down_ray_seeds(model, eye_local, terrain_local).in_group {
+            found = Some(WmoInteriorKeys {
+                wmo_id: model.wmo_id,
+                name_set: u32::from(inst.name_set),
+                group_area_id: model.group_nav.get(gi).map_or(0, |g| g.area_table_id),
+            });
+            // The same claim as a placement identity, the liquid query's scope key.
+            found_room = Some(WmoRoom {
+                instance: entity,
+                group: gi as u16,
+            });
+            break;
+        }
+    }
+    if current.0 != found {
+        current.0 = found;
+    }
+    if room.0 != found_room {
+        room.0 = found_room;
+    }
+}
+
+/// Squared distance (yd²) a unit must move before its room is re-rayed: a room changes at doorways,
+/// so the claim may lag a transition by this much, well inside the wade band.
+const UNIT_ROOM_RESAMPLE_DIST_SQ: f32 = 0.25 * 0.25;
+
+/// Maintain [`UnitWmoRoom`] on every net entity with the faces-only down-ray of the zone-text
+/// claim, cast from the unit's own position as the client casts its position legs. Which leg the
+/// reference's per-unit liquid depth uses, and whether it scopes to the group rather than the
+/// placement, is untraced.
+pub(super) fn track_unit_interiors(
+    mut commands: Commands,
+    wmos: Res<Assets<WmoModel>>,
+    instances: Query<(Entity, &WmoPortalInstance)>,
+    streamer: Res<TerrainStreamer>,
+    adt_tiles: Res<Assets<AdtTile>>,
+    residency: Res<crate::interior::WmoResidency>,
+    mut units: Query<(
+        Entity,
+        &GlobalTransform,
+        &crate::world_unit::WorldUnit,
+        Option<&mut UnitWmoRoom>,
+    )>,
+    footprints: Query<&WmoFootprint>,
+) {
+    let generation = residency.generation();
+    for (entity, transform, body, claim) in &mut units {
+        // World position, not the local one: a mounted unit's `Transform` is seat-relative.
+        let pos = transform.translation();
+        // A settled unit keeps its room; the generation leg re-claims one a building streamed in
+        // under, or it would read the lake overhead forever.
+        if let Some(claim) = claim.as_ref() {
+            if claim.generation == generation
+                && claim.link == body.link
+                && pos.distance_squared(claim.at) < UNIT_ROOM_RESAMPLE_DIST_SQ
+            {
+                continue;
+            }
+        }
+        let (room, also) = match body.link {
+            // A GameObject (`0x7c2e70`): one cast from its collision-box centre, not its feet, and
+            // every other interior group of the hit placement its box overlaps.
+            Some(link) => {
+                let cast = object_link_cast(transform, &link);
+                let room = room_cast(
+                    &wmos,
+                    &instances,
+                    &footprints,
+                    &streamer,
+                    &adt_tiles,
+                    cast.probe,
+                    cast.mid,
+                    cast.at,
+                );
+                let also = room.map_or_else(Vec::new, |room| {
+                    room_overlaps(&wmos, &instances, &footprints, room, cast.bbox)
+                });
+                (room, also)
+            }
+            None => {
+                // `0x7370d0`: a unit links from half its collision height through its model
+                // matrix, the cast 0.1 above that (`0x7c2a70`).
+                let mid = transform.transform_point(Vec3::Y * (body.height * 0.5));
+                let room = room_cast(
+                    &wmos,
+                    &instances,
+                    &footprints,
+                    &streamer,
+                    &adt_tiles,
+                    mid + Vec3::Y * POSITION_PROBE_LIFT,
+                    mid,
+                    mid,
+                );
+                // Trace `room`: a unit's link when it changes, beside the feet's for comparison.
+                if benilla_assets::trace::enabled_for("room")
+                    && claim.as_ref().is_none_or(|c| c.room != room)
+                {
+                    let up = Vec3::Y * POSITION_PROBE_LIFT;
+                    let feet = room_cast(
+                        &wmos,
+                        &instances,
+                        &footprints,
+                        &streamer,
+                        &adt_tiles,
+                        pos + up,
+                        pos,
+                        pos,
+                    );
+                    let w = benilla_assets::coords::bevy_to_wow(pos);
+                    benilla_assets::trace::line(
+                        "room",
+                        &format!(
+                            "{entity} at=[{:.2},{:.2},{:.2}] h={:.3} mid={room:?} feet={feet:?}{}",
+                            w[0],
+                            w[1],
+                            w[2],
+                            body.height,
+                            if feet == room { "" } else { " DIFFERS" }
+                        ),
+                    );
+                }
+                (room, Vec::new())
+            }
+        };
+        let next = UnitWmoRoom {
+            room,
+            also,
+            at: pos,
+            generation,
+            link: body.link,
+        };
+        match claim {
+            Some(mut claim) => {
+                if *claim != next {
+                    *claim = next;
+                }
+            }
+            // `try_insert`: a unit despawned this frame by the net teardown must not panic here.
+            None => {
+                commands.entity(entity).try_insert(next);
+            }
+        }
+    }
+}
+
+/// A GameObject's link cast (`0x7c2e70`) in world space ([`object_link_cast`]).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ObjectLinkCast {
+    /// Where the cast starts.
+    pub(crate) probe: Vec3,
+    /// The point an interior group's box must hold.
+    pub(crate) mid: Vec3,
+    /// The anchor itself, where the upward retry starts (`0x7c28f0`).
+    pub(crate) at: Vec3,
+    /// The object's world box `(min, max)`: the header box's corners placed by the transform.
+    pub(crate) bbox: (Vec3, Vec3),
+}
+
+/// A GameObject's link cast (`0x7c2e70`): the anchor is its collision-box centre placed by the
+/// body's transform (`0x7438e0`); the cast starts 4 yd above it, no higher than its world box's
+/// top + 0.1, and `mid`, the point an interior group's box must hold, is the anchor + 0.15. A model
+/// whose origin sits under its floor (Utgarde's glowing anvils, 3.5 yd under the box centre) links
+/// into the room it stands in. A degenerate header box is a point at the origin (`0x780240`).
+pub(crate) fn object_link_cast(transform: &GlobalTransform, link: &ObjectLink) -> ObjectLinkCast {
+    let at = transform.transform_point(link.anchor);
+    let [lo, hi] = link.bbox;
+    let bbox = if hi.cmpgt(lo).all() {
+        (0..8).fold((Vec3::INFINITY, Vec3::NEG_INFINITY), |(min, max), i| {
+            let corner = transform.transform_point(Vec3::new(
+                if i & 1 == 0 { lo.x } else { hi.x },
+                if i & 2 == 0 { lo.y } else { hi.y },
+                if i & 4 == 0 { lo.z } else { hi.z },
+            ));
+            (min.min(corner), max.max(corner))
+        })
+    } else {
+        let origin = transform.translation();
+        (origin, origin)
+    };
+    ObjectLinkCast {
+        probe: Vec3::new(at.x, (at.y + 4.0).min(bbox.1.y + 0.1), at.z),
+        mid: at + Vec3::Y * 0.15,
+        at,
+        bbox,
+    }
+}
+
+/// Groups an object's box never links into on overlap (`0x7c2d30`): the exterior bit `0x8` and
+/// the `0x410080` bits the link cast skips (`0x7c25d0`).
+const OVERLAP_SKIP: u32 = 0x0041_0088;
+
+/// The other groups of an interior hit's placement a GameObject is linked into (`0x7c2d30`): those
+/// whose MOGI box the object's box overlaps, once that box overlaps the building's MOHD box, the
+/// object's world box re-boxed in the placement's frame. The reference links an exterior claim
+/// into every overlapping exterior group as well (`0x7c2bf0`); those links only submit the object
+/// through a portal view (`0x799f80`), which the window gate's merged rect already holds, so the
+/// exterior cull decides it alone and none are kept.
+fn room_overlaps(
+    wmos: &Assets<WmoModel>,
+    instances: &Query<(Entity, &WmoPortalInstance)>,
+    footprints: &Query<&WmoFootprint>,
+    room: WmoRoom,
+    bbox: (Vec3, Vec3),
+) -> Vec<u16> {
+    let Ok((_, inst)) = instances.get(room.instance) else {
+        return Vec::new();
+    };
+    let Some(model) = wmos.get(&inst.handle) else {
+        return Vec::new();
+    };
+    let local_from_world = footprints
+        .get(room.instance)
+        .map_or_else(|_| inst.world_from_local.inverse(), |f| f.local_from_world);
+    overlapping_groups(model, &local_from_world, bbox, room.group)
+}
+
+/// [`room_overlaps`] on one placement: every group but `hit` free of [`OVERLAP_SKIP`] whose box
+/// meets the object's, in group order. Box tests are inclusive (`0x78f370`).
+pub(crate) fn overlapping_groups(
+    model: &WmoModel,
+    local_from_world: &Affine3A,
+    (lo, hi): (Vec3, Vec3),
+    hit: u16,
+) -> Vec<u16> {
+    let (min, max) = (0..8).fold(
+        ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]),
+        |(mut min, mut max), i| {
+            let corner = Vec3::new(
+                if i & 1 == 0 { lo.x } else { hi.x },
+                if i & 2 == 0 { lo.y } else { hi.y },
+                if i & 4 == 0 { lo.z } else { hi.z },
+            );
+            let local = bevy_to_wow(local_from_world.transform_point3(corner));
+            for k in 0..3 {
+                min[k] = min[k].min(local[k]);
+                max[k] = max[k].max(local[k]);
+            }
+            (min, max)
+        },
+    );
+    let meets =
+        |bmin: [f32; 3], bmax: [f32; 3]| (0..3).all(|k| bmax[k] >= min[k] && bmin[k] <= max[k]);
+    if model
+        .root_bbox
+        .is_some_and(|(bmin, bmax)| !meets(bmin, bmax))
+    {
+        return Vec::new();
+    }
+    model
+        .group_nav
+        .iter()
+        .enumerate()
+        .filter(|&(g, nav)| {
+            g != hit as usize && nav.flags & OVERLAP_SKIP == 0 && meets(nav.bbox_min, nav.bbox_max)
+        })
+        .map(|(g, _)| g as u16)
+        .collect()
+}
+
+/// The link step (`0x7c28f0`): one faces-only room cast down from `probe_world`, linking as the
+/// reference links a world object (`0x7c2a70`): an interior group must hold the body's own point
+/// `mid_world`. When the cast hits no face of any building and no terrain lies under its top, it
+/// casts again from `origin_world` 1000 yd up, with no terrain race.
+#[allow(clippy::too_many_arguments)]
+fn room_cast(
+    wmos: &Assets<WmoModel>,
+    instances: &Query<(Entity, &WmoPortalInstance)>,
+    footprints: &Query<&WmoFootprint>,
+    streamer: &TerrainStreamer,
+    adt_tiles: &Assets<AdtTile>,
+    probe_world: Vec3,
+    mid_world: Vec3,
+    origin_world: Vec3,
+) -> Option<WmoRoom> {
+    // The terrain counts only under the cast's top; none on a WMO-only map.
+    let terrain =
+        terrain_height_under(streamer, adt_tiles, probe_world).filter(|&z| z <= probe_world.y);
+    link_step(terrain, |terrain, up| {
+        let from = if up { origin_world } else { probe_world };
+        room_ray(wmos, instances, footprints, from, mid_world, terrain, up)
+    })
+}
+
+/// The link step's order (`0x7c28f0`): the down cast races `terrain`; only when it hit no face and
+/// there is no terrain under it does the upward cast run, with no race.
+fn link_step(terrain: Option<f32>, cast: impl Fn(Option<f32>, bool) -> RoomRay) -> Option<WmoRoom> {
+    let down = cast(terrain, false);
+    if down.room.is_some() || down.hit || terrain.is_some() {
+        return down.room;
+    }
+    cast(None, true).room
+}
+
+/// What one [`room_ray`] found: the room it links, and whether any building's face was hit at all,
+/// the link step's retry test (`0x7c28f0`).
+struct RoomRay {
+    room: Option<WmoRoom>,
+    hit: bool,
+}
+
+/// One link cast through every building, down or up: the first placement whose hit is interior
+/// and not beaten by nearer terrain names the room.
+fn room_ray(
+    wmos: &Assets<WmoModel>,
+    instances: &Query<(Entity, &WmoPortalInstance)>,
+    footprints: &Query<&WmoFootprint>,
+    probe_world: Vec3,
+    mid_world: Vec3,
+    terrain: Option<f32>,
+    up: bool,
+) -> RoomRay {
+    let mut hit = false;
+    for (entity, inst) in instances {
+        let footprint = footprints.get(entity).ok();
+        if footprint.is_some_and(|f| !f.holds(probe_world)) {
+            continue; // the bounds test below would reject it
+        }
+        let Some(model) = wmos.get(&inst.handle) else {
+            continue;
+        };
+        if model.wmo_id == 0 {
+            continue; // as the player's own claim skips it
+        }
+        let local_from_world =
+            footprint.map_or_else(|| inst.world_from_local.inverse(), |f| f.local_from_world);
+        let probe_local = bevy_to_wow(local_from_world.transform_point3(probe_world));
+        if !column_in_collision_bounds(model.link_faces.bounds, probe_local, up) {
+            continue; // no link face of this building can own the probe column
+        }
+        let Some(link) = link_ray(
+            &model.link_faces,
+            &model.group_nav,
+            super::seed::LinkPortals::of(model),
+            probe_local,
+            bevy_to_wow(local_from_world.transform_point3(mid_world)),
+            up,
+        ) else {
+            continue;
+        };
+        hit = true;
+        // Strictly nearer terrain wins the column, as in the down-ray's race.
+        let terrain_local = terrain.map(|z| terrain_z_local(&local_from_world, probe_world, z));
+        if terrain_local.is_some_and(|tz| tz <= probe_local[2] && probe_local[2] - tz < link.depth)
+        {
+            continue;
+        }
+        if link.interior {
+            return RoomRay {
+                room: Some(WmoRoom {
+                    instance: entity,
+                    group: link.group as u16,
+                }),
+                hit,
+            };
+        }
+    }
+    RoomRay { room: None, hit }
+}
+
+/// Whether a world position is indoors for the unit light law: the nearest surface under it is a
+/// face of a WMO group with neither `0x8` nor `0x40`, the lighting-class fork on `MOGI & 0x48`. A
+/// WMO without a `WMOAreaTable` identity counts.
+pub fn indoors_at<'a>(
+    wmos: &Assets<WmoModel>,
+    instances: impl IntoIterator<Item = &'a WmoPortalInstance>,
+    streamer: &TerrainStreamer,
+    adt_tiles: &Assets<AdtTile>,
+    feet_world: Vec3,
+) -> bool {
+    matches!(
+        indoor_verdict_at(
+            wmos,
+            instances.into_iter().map(|inst| ((), inst)),
+            streamer,
+            adt_tiles,
+            feet_world,
+            LightAttach::DownRay,
+        )
+        .0,
+        IndoorVerdict::DayNight | IndoorVerdict::Baked { .. }
+    )
+}
+
+/// Which attach a light node uses to find its WMO group: `[node+0x90]` bit `0x2000`, set at node
+/// creation from the typemask and read by the dispatch, which has no subclass test: the lane
+/// follows the object kind, not the shading law.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum LightAttach {
+    /// Units, players and ADT/WMO doodads: the down-ray attach, from the node position
+    /// (`[node+0xa8]`).
+    DownRay,
+    /// GameObjects: the containment attach, from the world bounding-box centre (`[node+0x5c]`); on
+    /// a downward miss it retries 1000 yd up.
+    Containment,
+}
+
+/// A position's interior light verdict, with the footprint bake when indoors.
+pub enum IndoorVerdict {
+    /// No WMO face under the position: the exterior law, MCSH-driven 2.5/0.5 intensity.
+    Outdoors,
+    /// An outdoor-class WMO face (`MOGI & 0x48`) is nearest: the exterior law at the forced-lit
+    /// 2.5, not sampling the terrain MCSH beneath (the reference sets skip-shadow
+    /// `[node+0xd] |= 0x2` on its WMO branch for every node subclass).
+    OutdoorsOnWmo,
+    /// Indoors, but the footprint ray missed every MOCV face or the hit face's MOPY bit 0x1 selects
+    /// the exterior colours: the plain matte variant.
+    DayNight,
+    /// Indoors over a baked floor: the hit's barycentric MOCV bytes and the hit group's MOLR lobes
+    /// in world (Bevy) space, colour × intensity.
+    Baked {
+        mocv: [u8; 3],
+        lobes: Vec<PropLobeLight>,
+    },
+}
+
+/// A position's interior light verdict: the [`down_ray_claim`] classify runs per placement and the
+/// nearest claim across placements wins, the client's one global nearest hit. An interior winner
+/// runs the footprint ray on that placement's mesh; the MOLR lobes come from the footprint hit's
+/// group, where the reference's link between the two rays is untraced.
+///
+/// `anchor_world` is the attach's anchor ([`LightAttach`]). Also returns the winning room as
+/// `(key, group)`, or `None` outdoors: the per-(instance, group) render record the attach creates
+/// (`[P+0x98]`), where the interior-fog gate is asked. Pass `()` as the key to skip it.
+pub fn indoor_verdict_at<'a, K: Copy>(
+    wmos: &'a Assets<WmoModel>,
+    instances: impl IntoIterator<Item = (K, &'a WmoPortalInstance)>,
+    streamer: &TerrainStreamer,
+    adt_tiles: &Assets<AdtTile>,
+    anchor_world: Vec3,
+    attach: LightAttach,
+) -> (IndoorVerdict, Option<(K, usize)>) {
+    let buildings = verdict_buildings(wmos, instances);
+    indoor_verdict_among(&buildings, streamer, adt_tiles, anchor_world, attach)
+}
+
+/// A placed building's cached inverse and the world XZ box (Bevy x, z) of its walking and link
+/// faces' bounds together, stamped once its model loads. A down-ray outside the box can hit none of
+/// either set's faces, the same rejection each local-space bounds test makes, without the transform.
+#[derive(Component, Clone, Copy, Debug)]
+pub struct WmoFootprint {
+    pub local_from_world: bevy::math::Affine3A,
+    lo: Vec2,
+    hi: Vec2,
+}
+
+impl WmoFootprint {
+    fn of(inst: &WmoPortalInstance, model: &WmoModel) -> Self {
+        // Padded past float noise in the corner transforms; a model without bounds holds nothing.
+        const PAD: f32 = 0.05;
+        let bounds = benilla_assets::union_bounds(model.collision_bounds, model.link_faces.bounds);
+        let (lo, hi) = bounds.map_or(
+            (Vec2::splat(f32::INFINITY), Vec2::splat(f32::NEG_INFINITY)),
+            |(min, max)| {
+                let mut lo = Vec2::splat(f32::INFINITY);
+                let mut hi = Vec2::splat(f32::NEG_INFINITY);
+                for i in 0..8 {
+                    let c = [
+                        if i & 1 == 0 { min[0] } else { max[0] },
+                        if i & 2 == 0 { min[1] } else { max[1] },
+                        if i & 4 == 0 { min[2] } else { max[2] },
+                    ];
+                    let w = inst.world_from_local.transform_point3(wow_to_bevy(c));
+                    lo = lo.min(Vec2::new(w.x, w.z));
+                    hi = hi.max(Vec2::new(w.x, w.z));
+                }
+                (lo - PAD, hi + PAD)
+            },
+        );
+        Self {
+            local_from_world: inst.world_from_local.inverse(),
+            lo,
+            hi,
+        }
+    }
+
+    /// Whether a vertical column through `world` crosses the building's collision bounds.
+    pub fn holds(&self, world: Vec3) -> bool {
+        world.x >= self.lo.x && world.x <= self.hi.x && world.z >= self.lo.y && world.z <= self.hi.y
+    }
+}
+
+/// Stamp [`WmoFootprint`] on each building whose model has loaded; placements never move.
+pub(super) fn stamp_wmo_footprints(
+    mut commands: Commands,
+    wmos: Res<Assets<WmoModel>>,
+    pending: Query<(Entity, &WmoPortalInstance), Without<WmoFootprint>>,
+) {
+    for (entity, inst) in &pending {
+        if let Some(model) = wmos.get(&inst.handle) {
+            commands
+                .entity(entity)
+                .try_insert(WmoFootprint::of(inst, model));
+        }
+    }
+}
+
+/// A resident building made ready for many verdicts in one frame: its loaded model and inverse
+/// placement, so each verdict skips the asset lookup and the inverse per building.
+pub struct VerdictBuilding<'a, K> {
+    key: K,
+    inst: &'a WmoPortalInstance,
+    model: &'a WmoModel,
+    local_from_world: bevy::math::Affine3A,
+    footprint: Option<WmoFootprint>,
+}
+
+/// The loaded buildings among `instances`, for [`indoor_verdict_among`].
+pub fn verdict_buildings<'a, K: Copy>(
+    wmos: &'a Assets<WmoModel>,
+    instances: impl IntoIterator<Item = (K, &'a WmoPortalInstance)>,
+) -> Vec<VerdictBuilding<'a, K>> {
+    instances
+        .into_iter()
+        .filter_map(|(key, inst)| {
+            Some(VerdictBuilding {
+                key,
+                inst,
+                model: wmos.get(&inst.handle)?,
+                local_from_world: inst.world_from_local.inverse(),
+                footprint: None,
+            })
+        })
+        .collect()
+}
+
+/// [`verdict_buildings`] over stamped buildings: each keeps its [`WmoFootprint`], so a ray skips
+/// the transform of every building whose box its column misses.
+pub fn verdict_buildings_stamped<'a>(
+    wmos: &'a Assets<WmoModel>,
+    instances: impl IntoIterator<Item = (Entity, &'a WmoPortalInstance, Option<&'a WmoFootprint>)>,
+) -> Vec<VerdictBuilding<'a, Entity>> {
+    instances
+        .into_iter()
+        .filter_map(|(key, inst, footprint)| {
+            Some(VerdictBuilding {
+                key,
+                inst,
+                model: wmos.get(&inst.handle)?,
+                local_from_world: footprint
+                    .map_or_else(|| inst.world_from_local.inverse(), |f| f.local_from_world),
+                footprint: footprint.copied(),
+            })
+        })
+        .collect()
+}
+
+/// [`indoor_verdict_at`] against buildings prepared once for the frame.
+pub fn indoor_verdict_among<K: Copy>(
+    buildings: &[VerdictBuilding<'_, K>],
+    streamer: &TerrainStreamer,
+    adt_tiles: &Assets<AdtTile>,
+    anchor_world: Vec3,
+    attach: LightAttach,
+) -> (IndoorVerdict, Option<(K, usize)>) {
+    let probe_world = anchor_world + Vec3::Y * POSITION_PROBE_LIFT;
+    let terrain = terrain_height_under(streamer, adt_tiles, probe_world);
+    let mut best: Option<(DownRayClaim, &WmoModel, &WmoPortalInstance, [f32; 3], K)> = None;
+    // The containment lane's upward retry (+1000 yd) runs only when the whole downward pass found
+    // nothing, so no claim is arbitrated against one cast the other way.
+    for retry_up in [false, true] {
+        if retry_up && (best.is_some() || !matches!(attach, LightAttach::Containment)) {
+            break;
+        }
+        for b in buildings {
+            if b.footprint.is_some_and(|f| !f.holds(probe_world)) {
+                continue; // the bounds test below would reject it
+            }
+            let (key, inst, model, local_from_world) = (b.key, b.inst, b.model, b.local_from_world);
+            let probe_local = bevy_to_wow(local_from_world.transform_point3(probe_world));
+            if !column_in_collision_bounds(model.collision_bounds, probe_local, retry_up) {
+                continue; // no face of this building can own the probe column
+            }
+            let terrain_local = terrain.map(|z| terrain_z_local(&local_from_world, probe_world, z));
+            let claim = if retry_up {
+                up_ray_claim(
+                    &model.group_collision_tris,
+                    &model.group_collision_bounds,
+                    &model.group_collision_grids,
+                    &model.group_nav,
+                    probe_local,
+                    EXTERIOR | EXTERIOR_LIT,
+                )
+            } else {
+                down_ray_claim(
+                    &model.group_collision_tris,
+                    &model.group_collision_bounds,
+                    &model.group_collision_grids,
+                    &model.group_nav,
+                    probe_local,
+                    terrain_local,
+                    EXTERIOR | EXTERIOR_LIT,
+                )
+            };
+            let Some(claim) = claim else {
+                continue;
+            };
+            if best.as_ref().is_none_or(|(b, ..)| claim.depth < b.depth) {
+                best = Some((claim, model, inst, probe_local, key));
+            }
+        }
+    }
+    let Some((claim, model, inst, probe_local, key)) = best else {
+        return (IndoorVerdict::Outdoors, None);
+    };
+    if claim.outdoor {
+        return (IndoorVerdict::OutdoorsOnWmo, None);
+    }
+    // The room is the attach ray's group, not the footprint sample's: the render record hangs off
+    // the attach, and the footprint ray only picks the bake colours.
+    let room = Some((key, claim.group));
+    // The footprint sample, on the winning placement only (an unbounded upward retry would let a
+    // deck overhead adopt a unit in the open); the down-ray lane never retries upward.
+    let sample = footprint_sample(model, probe_local).or_else(|| {
+        matches!(attach, LightAttach::Containment)
+            .then(|| footprint_sample_above(model, probe_local))
+            .flatten()
+    });
+    let Some((gi, mocv, mopy_daynight)) = sample else {
+        return (IndoorVerdict::DayNight, room);
+    };
+    if mopy_daynight {
+        return (IndoorVerdict::DayNight, room);
+    }
+    let lobes = model
+        .group_light_refs
+        .get(gi)
+        .into_iter()
+        .flatten()
+        .filter_map(|&li| model.lights.get(li as usize))
+        .filter(|l| l.is_omni())
+        .map(|l| PropLobeLight {
+            pos: inst
+                .world_from_local
+                .transform_point3(wow_to_bevy(l.position)),
+            color_i: l.color.map(|c| c * l.intensity.max(0.0)),
+            atten_start: l.attenuation_start,
+            atten_end: l.attenuation_end,
+        })
+        .collect();
+    (IndoorVerdict::Baked { mocv, lobes }, room)
+}
+
+/// The footprint down-ray: the nearest render face below the probe in the interior groups (faces
+/// pre-filtered by the client's BSP mask 0x88), with its group, its barycentric MOCV in bytes (the
+/// reference takes a byte colour) and whether MOPY bit 0x1 selects day/night. An exact tie keeps
+/// the later face, in face order rather than BSP order; no floor was seen with one.
+pub(super) fn footprint_sample(
+    model: &WmoModel,
+    probe_local: [f32; 3],
+) -> Option<(usize, [u8; 3], bool)> {
+    footprint_scan(model, probe_local, false, None).map(|(g, c, m, _)| (g, c, m))
+}
+
+/// The footstep material ray, the second of the client's two: re-cast over `group`'s render faces,
+/// the winning face's `MOPY` material → `MOMT` ground type. `None` is the client's `-1`, silent:
+/// never a reason to fall back to terrain, since the building won the column.
+pub(crate) fn surface_terrain_sample(
+    model: &WmoModel,
+    group: usize,
+    probe_local: [f32; 3],
+) -> Option<u32> {
+    let (_, _, _, material) = footprint_scan(model, probe_local, false, Some(group))?;
+    // The client indexes MOMT unchecked, safe because every `0xFF` face was dropped at parse.
+    model
+        .material_ground_type
+        .get(usize::from(material))
+        .copied()
+}
+
+/// The containment attach's upward retry (re-cast to `anchor.z + 1000`): the nearest render face
+/// above the probe.
+pub(super) fn footprint_sample_above(
+    model: &WmoModel,
+    probe_local: [f32; 3],
+) -> Option<(usize, [u8; 3], bool)> {
+    footprint_scan(model, probe_local, true, None).map(|(g, c, m, _)| (g, c, m))
+}
+
+/// The footprint and material rays: `up` flips which side of the probe a face must lie on (the
+/// nearest in the cast's direction wins); `only_group` holds the material ray to the group the
+/// arbitration chose, since the nearest render face overall can belong to another.
+fn footprint_scan(
+    model: &WmoModel,
+    probe_local: [f32; 3],
+    up: bool,
+    only_group: Option<usize>,
+) -> Option<(usize, [u8; 3], bool, u8)> {
+    let (px, py, pz) = (probe_local[0], probe_local[1], probe_local[2]);
+    let mut best: Option<(f32, usize, [f32; 3], bool, u8)> = None;
+    for (gi, fp) in model.group_footprints.iter().enumerate() {
+        let Some(fp) = fp else { continue };
+        if only_group.is_some_and(|g| g != gi) {
+            continue;
+        }
+        // Broad phase on the face-derived bounds, never an authored box, so the cull is exact: skip
+        // a group whose XY bounds exclude the column or whose faces all lie past the probe.
+        if let Some(Some((min, max))) = model.group_footprint_bounds.get(gi) {
+            let past_probe = if up { max[2] < pz } else { min[2] > pz };
+            if px < min[0] || px > max[0] || py < min[1] || py > max[1] || past_probe {
+                continue;
+            }
+        }
+        // Narrow phase: the column index, else every face. The index yields faces in ascending
+        // order, so the later-face-wins tie resolves as the linear scan does.
+        let mut consider = |ti: usize| {
+            let Some(tri) = fp.indices.get(ti * 3..ti * 3 + 3) else {
+                return;
+            };
+            let (Some(&a), Some(&b), Some(&c)) = (
+                fp.positions.get(tri[0] as usize),
+                fp.positions.get(tri[1] as usize),
+                fp.positions.get(tri[2] as usize),
+            ) else {
+                return;
+            };
+            // 2D barycentric in the down-ray's projection (x/y), inclusive edges.
+            let det = (b[0] - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (b[1] - a[1]);
+            if det.abs() < 1e-9 {
+                return;
+            }
+            let wb = ((px - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (py - a[1])) / det;
+            let wc = ((b[0] - a[0]) * (py - a[1]) - (px - a[0]) * (b[1] - a[1])) / det;
+            let wa = 1.0 - wb - wc;
+            if wa < 0.0 || wb < 0.0 || wc < 0.0 {
+                return;
+            }
+            let z = wa * a[2] + wb * b[2] + wc * c[2];
+            let (past_probe, farther) = match up {
+                false => (z > pz, best.is_some_and(|(bz, ..)| z < bz)),
+                true => (z < pz, best.is_some_and(|(bz, ..)| z > bz)),
+            };
+            if past_probe || farther {
+                return;
+            }
+            let (Some(ca), Some(cb), Some(cc)) = (
+                fp.mocv.get(tri[0] as usize),
+                fp.mocv.get(tri[1] as usize),
+                fp.mocv.get(tri[2] as usize),
+            ) else {
+                return;
+            };
+            let mocv = [
+                wa * f32::from(ca[0]) + wb * f32::from(cb[0]) + wc * f32::from(cc[0]),
+                wa * f32::from(ca[1]) + wb * f32::from(cb[1]) + wc * f32::from(cc[1]),
+                wa * f32::from(ca[2]) + wb * f32::from(cb[2]) + wc * f32::from(cc[2]),
+            ];
+            let mopy = fp.mopy_flags.get(ti).is_some_and(|f| f & 0x1 != 0);
+            let material = fp.mopy_material.get(ti).copied().unwrap_or(0xFF);
+            best = Some((z, gi, mocv, mopy, material));
+        };
+        match model.group_footprint_grids.get(gi).and_then(Option::as_ref) {
+            Some(grid) => grid.candidates(px, py).for_each(&mut consider),
+            None => (0..fp.indices.len() / 3).for_each(&mut consider),
+        }
+    }
+    best.map(|(_, gi, mocv, mopy, material)| {
+        let bytes = mocv.map(|v| v.round().clamp(0.0, 255.0) as u8);
+        let light = model
+            .group_footprints
+            .get(gi)
+            .and_then(Option::as_ref)
+            .map_or(bytes, |fp| fp.sample_light(bytes));
+        (gi, light, mopy, material)
+    })
+}
+
+/// Whether a probe column (model-local) can hit any of a building's collision faces: inside the
+/// face AABB in XY with faces on the cast's side. Exact, and one test per building in open country.
+fn column_in_collision_bounds(
+    bounds: Option<([f32; 3], [f32; 3])>,
+    probe: [f32; 3],
+    up: bool,
+) -> bool {
+    bounds.is_some_and(|(min, max)| {
+        probe[0] >= min[0]
+            && probe[0] <= max[0]
+            && probe[1] >= min[1]
+            && probe[1] <= max[1]
+            // The cast's own half-space: a downward ray hits nothing in a building wholly above the
+            // probe, an upward one nothing in a building wholly below it.
+            && if up { max[2] >= probe[2] } else { min[2] <= probe[2] }
+    })
+}
+
+/// The terrain surface under `eye_world` (raw WoW `z`) as a placement's model-space `z`, the frame
+/// the down-ray races in; exact for a yaw-only placement, where a vertical column stays vertical.
+pub fn terrain_z_local(local_from_world: &Affine3A, eye_world: Vec3, terrain_wow_z: f32) -> f32 {
+    let eye_wow = bevy_to_wow(eye_world);
+    let surface = wow_to_bevy([eye_wow[0], eye_wow[1], terrain_wow_z]);
+    bevy_to_wow(local_from_world.transform_point3(surface))[2]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use benilla_assets::footprint_tri_bounds;
+    use benilla_formats::FootprintTris;
+
+    /// A model with nothing but footprint groups, all the sample reads.
+    fn bare_model() -> WmoModel {
+        WmoModel {
+            root_bbox: None,
+            convex_volume: Vec::new(),
+            wmo_id: 0,
+            submeshes: Vec::new(),
+            submesh_group: Vec::new(),
+            portal_vertices: Vec::new(),
+            portal_infos: Vec::new(),
+            portal_refs: Vec::new(),
+            group_nav: Vec::new(),
+            fogs: Vec::new(),
+            skybox: None,
+            group_collision_tris: Vec::new(),
+            group_detail_tris: Vec::new(),
+            group_detail_grids: Vec::new(),
+            group_collision_bounds: Vec::new(),
+            group_collision_grids: Vec::new(),
+            collision_bounds: None,
+            collision: None,
+            collision_camera: None,
+            link_faces: Default::default(),
+            collision_pick: None,
+            collision_decal_blended: None,
+            doodads: Vec::new(),
+            doodad_sets: Vec::new(),
+            lights: Vec::new(),
+            group_bounds: Vec::new(),
+            group_footprints: Vec::new(),
+            material_ground_type: Vec::new(),
+            material_diff_color: Vec::new(),
+            group_footprint_bounds: Vec::new(),
+            group_footprint_grids: Vec::new(),
+            group_light_refs: Vec::new(),
+            group_liquids: Vec::new(),
+            group_doodad_refs: Vec::new(),
+            movement: None,
+            doodad_base: Default::default(),
+            doodad_owner: Default::default(),
+            doodad_groups: Default::default(),
+        }
+    }
+
+    /// Two single-face footprint groups: group 0 owns the floor under the probe (z = 0), group 1
+    /// sits far off in XY with a higher face (z = 5) that would shadow it through a broken cull.
+    fn two_group_footprints() -> Vec<Option<FootprintTris>> {
+        let face = |offset: [f32; 3], material: u8| FootprintTris {
+            positions: vec![
+                [offset[0], offset[1], offset[2]],
+                [offset[0] + 10.0, offset[1], offset[2]],
+                [offset[0], offset[1] + 10.0, offset[2]],
+            ],
+            indices: vec![0, 1, 2],
+            mocv: vec![[10, 20, 30]; 3],
+            mopy_flags: vec![0],
+            mopy_material: vec![material],
+            sample_scale: 1,
+            sample_ambient: [0; 3],
+        };
+        vec![
+            Some(face([-5.0, -5.0, 0.0], 1)),
+            Some(face([100.0, 100.0, 5.0], 2)),
+        ]
+    }
+
+    /// A dungeon-scale footprint group: an `n × n` grid of floor quads at a sawtooth height, so a
+    /// column's answer depends on which face wins; 64 faces or more, so `ColumnGrid` indexes it.
+    fn slab_field(n: usize) -> FootprintTris {
+        let (mut positions, mut indices, mut mocv, mut mopy_flags) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let mut mopy_material = Vec::new();
+        for iy in 0..n {
+            for ix in 0..n {
+                let (x, y) = (ix as f32 * 4.0, iy as f32 * 4.0);
+                // Sawtooth z: a mis-picked face changes the verdict.
+                let z = ((ix + iy) % 3) as f32 * 0.5;
+                let base = positions.len() as u16;
+                positions.extend_from_slice(&[
+                    [x, y, z],
+                    [x + 4.0, y, z],
+                    [x + 4.0, y + 4.0, z],
+                    [x, y + 4.0, z],
+                ]);
+                let shade = ((ix * 7 + iy * 13) % 200) as u8;
+                mocv.extend_from_slice(&[[shade, shade / 2, shade / 3]; 4]);
+                indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+                mopy_flags.extend_from_slice(&[0, 0]);
+                mopy_material.extend_from_slice(&[0, 0]);
+            }
+        }
+        FootprintTris {
+            positions,
+            indices,
+            mocv,
+            mopy_flags,
+            mopy_material,
+            sample_scale: 1,
+            sample_ambient: [0; 3],
+        }
+    }
+
+    /// The material ray reads the hit face's material inside the group the arbitration chose; a
+    /// group with no face under the column is silent, the client's `-1`.
+    #[test]
+    fn material_ray_resolves_per_group_and_bounds_checks() {
+        let mut model = bare_model();
+        model.group_footprints = two_group_footprints();
+        model.group_footprint_bounds = footprint_tri_bounds(&model.group_footprints);
+        // A root MOMT: material 0 unauthored ("None"), 1 = Wood (TerrainType 4), 2 = Snow (3).
+        model.material_ground_type = vec![10, 4, 3];
+        assert_eq!(surface_terrain_sample(&model, 0, [0.0, 0.0, 2.0]), Some(4));
+        // Group 1's only face is 100 yd away: silent, never group 0's face.
+        assert_eq!(surface_terrain_sample(&model, 1, [0.0, 0.0, 2.0]), None);
+        assert_eq!(
+            surface_terrain_sample(&model, 1, [103.0, 103.0, 7.0]),
+            Some(3)
+        );
+        // A material id past the root's MOMT is silent.
+        model.material_ground_type = vec![10];
+        assert_eq!(surface_terrain_sample(&model, 0, [0.0, 0.0, 2.0]), None);
+    }
+
+    /// The column index never changes a verdict, the sawtooth's exact-z ties included.
+    #[test]
+    fn footprint_column_index_is_exact() {
+        let mut model = bare_model();
+        model.group_footprints = vec![Some(slab_field(12))];
+        model.group_footprint_bounds = footprint_tri_bounds(&model.group_footprints);
+        let grids = benilla_assets::footprint_tri_grids(&model.group_footprints);
+        assert!(grids[0].is_some(), "the field must actually be indexed");
+        let mut probed_hits = 0;
+        for gx in -2..=50 {
+            for gy in -2..=50 {
+                let probe = [gx as f32 * 1.1, gy as f32 * 0.9, 3.0];
+                model.group_footprint_grids = Vec::new();
+                let linear = footprint_sample(&model, probe);
+                model.group_footprint_grids = grids.clone();
+                let indexed = footprint_sample(&model, probe);
+                assert_eq!(
+                    linear, indexed,
+                    "column {probe:?}: the index changed the footprint verdict"
+                );
+                probed_hits += usize::from(linear.is_some());
+            }
+        }
+        assert!(
+            probed_hits > 500,
+            "the sweep must land on the field, got {probed_hits} hits"
+        );
+    }
+
+    /// The broad phase is a pure skip: the verdict with face bounds equals the verdict with none.
+    #[test]
+    fn footprint_bounds_cull_is_exact() {
+        let mut model = bare_model();
+        model.group_footprints = two_group_footprints();
+        // Over group 0's face; the unculled baseline first.
+        let probe = [-1.0, -1.0, 2.0];
+        let unculled = footprint_sample(&model, probe);
+        assert_eq!(unculled, Some((0, [10, 20, 30], false)));
+        model.group_footprint_bounds = footprint_tri_bounds(&model.group_footprints);
+        assert_eq!(footprint_sample(&model, probe), unculled);
+        // Between the groups: both agree on a miss.
+        model.group_footprint_bounds = Vec::new();
+        assert_eq!(footprint_sample(&model, [50.0, 50.0, 2.0]), None);
+        model.group_footprint_bounds = footprint_tri_bounds(&model.group_footprints);
+        assert_eq!(footprint_sample(&model, [50.0, 50.0, 2.0]), None);
+        // Below every face: the min-z leg and the scan agree on a miss.
+        model.group_footprint_bounds = Vec::new();
+        assert_eq!(footprint_sample(&model, [-1.0, -1.0, -1.0]), None);
+        model.group_footprint_bounds = footprint_tri_bounds(&model.group_footprints);
+        assert_eq!(footprint_sample(&model, [-1.0, -1.0, -1.0]), None);
+    }
+
+    /// The area tracker names the group under the player interior or exterior (`0x7a1640`), while
+    /// the zone-text claim stays the interior one: a room, a courtyard, then open ground.
+    #[test]
+    fn the_standing_group_is_named_indoors_and_out() {
+        use bevy::ecs::system::RunSystemOnce;
+
+        // Group 0 a room over x < 0, group 1 an EXTERIOR courtyard over x > 0, both floored at 0.
+        let slab = |x0: f32, x1: f32| {
+            vec![
+                [[x0, -5.0, 0.0], [x1, -5.0, 0.0], [x1, 5.0, 0.0]],
+                [[x0, -5.0, 0.0], [x1, 5.0, 0.0], [x0, 5.0, 0.0]],
+            ]
+        };
+        let nav = |flags, area_table_id| benilla_assets::WmoGroupNav {
+            flags,
+            bbox_min: [-10.0, -5.0, 0.0],
+            bbox_max: [10.0, 5.0, 10.0],
+            ref_start: 0,
+            ref_count: 0,
+            area_table_id,
+            fog_indices: [0; 4],
+            group_liquid: benilla_formats::NO_GROUP_LIQUID,
+        };
+        let mut model = bare_model();
+        model.wmo_id = 77;
+        model.group_collision_tris = vec![slab(-10.0, 0.0), slab(0.0, 10.0)];
+        let (bounds, all) = benilla_assets::collision_tri_bounds(&model.group_collision_tris);
+        model.group_collision_bounds = bounds;
+        model.collision_bounds = all;
+        model.group_nav = vec![nav(0, 501), nav(EXTERIOR, 502)];
+
+        let mut world = World::new();
+        world.init_resource::<Assets<WmoModel>>();
+        world.init_resource::<Assets<AdtTile>>();
+        world.init_resource::<TerrainStreamer>();
+        world.init_resource::<crate::view::Viewer>();
+        world.init_resource::<CurrentAreaInterior>();
+        world.init_resource::<CurrentWmoGroup>();
+        world.init_resource::<CurrentAreaWmo>();
+        let handle = world.resource_mut::<Assets<WmoModel>>().add(model);
+        world.spawn(WmoPortalInstance {
+            handle,
+            world_from_local: Affine3A::IDENTITY,
+            name_set: 3,
+            visible: vec![true; 2],
+            interior_fog: vec![false; 2],
+            liquid_visited: vec![false; 2],
+            views: Vec::new(),
+            flooded: vec![None; 2],
+        });
+        let mut stand = |wow: [f32; 3]| {
+            world.resource_mut::<crate::view::Viewer>().at = Some(wow_to_bevy(wow));
+            world.run_system_once(track_area_interior).unwrap();
+            (
+                world.resource::<CurrentAreaInterior>().0,
+                world.resource::<CurrentWmoGroup>().0,
+                world.resource::<CurrentAreaWmo>().0,
+            )
+        };
+        let keys = |group_area_id| WmoInteriorKeys {
+            wmo_id: 77,
+            name_set: 3,
+            group_area_id,
+        };
+        let (room, courtyard) = (keys(501), keys(502));
+        assert_eq!(stand([-5.0, 0.0, 0.0]), (Some(room), 501, Some(room)));
+        // The area lookup names the courtyard too, as Dalaran's streets.
+        assert_eq!(
+            stand([5.0, 0.0, 0.0]),
+            (None, 502, Some(courtyard)),
+            "the courtyard"
+        );
+        assert_eq!(stand([50.0, 0.0, 0.0]), (None, 0, None), "open ground");
+    }
+
+    /// Across buildings the floor key is the nearest hit's group (`0x7c28f0` keeps one per slot),
+    /// an exterior one included, while the zone-text claim still names the interior below it.
+    #[test]
+    fn the_standing_group_is_the_nearest_hit_across_buildings() {
+        use bevy::ecs::system::RunSystemOnce;
+
+        // One single-group building: a 20 x 10 floor at `z` with the given flags and MOGP id.
+        let building = |wmo_id: u32, z: f32, flags: u32, area_table_id: u32| {
+            let mut model = bare_model();
+            model.wmo_id = wmo_id;
+            model.group_collision_tris = vec![vec![
+                [[-10.0, -5.0, z], [10.0, -5.0, z], [10.0, 5.0, z]],
+                [[-10.0, -5.0, z], [10.0, 5.0, z], [-10.0, 5.0, z]],
+            ]];
+            let (bounds, all) = benilla_assets::collision_tri_bounds(&model.group_collision_tris);
+            model.group_collision_bounds = bounds;
+            model.collision_bounds = all;
+            model.group_nav = vec![benilla_assets::WmoGroupNav {
+                flags,
+                bbox_min: [-10.0, -5.0, z],
+                bbox_max: [10.0, 5.0, z + 10.0],
+                ref_start: 0,
+                ref_count: 0,
+                area_table_id,
+                fog_indices: [0; 4],
+                group_liquid: benilla_formats::NO_GROUP_LIQUID,
+            }];
+            model
+        };
+        // The exterior building is spawned first, so query order alone cannot decide.
+        let run = |exterior_z: f32, interior_z: f32| {
+            let mut world = World::new();
+            world.init_resource::<Assets<WmoModel>>();
+            world.init_resource::<Assets<AdtTile>>();
+            world.init_resource::<TerrainStreamer>();
+            world.init_resource::<crate::view::Viewer>();
+            world.init_resource::<CurrentAreaInterior>();
+            world.init_resource::<CurrentWmoGroup>();
+            world.init_resource::<CurrentAreaWmo>();
+            for model in [
+                building(10, exterior_z, EXTERIOR, 601),
+                building(20, interior_z, 0, 701),
+            ] {
+                let handle = world.resource_mut::<Assets<WmoModel>>().add(model);
+                world.spawn(WmoPortalInstance {
+                    handle,
+                    world_from_local: Affine3A::IDENTITY,
+                    name_set: 0,
+                    visible: vec![true],
+                    interior_fog: vec![false],
+                    liquid_visited: vec![false],
+                    views: Vec::new(),
+                    flooded: vec![None],
+                });
+            }
+            world.resource_mut::<crate::view::Viewer>().at = Some(wow_to_bevy([0.0, 0.0, 1.0]));
+            world.run_system_once(track_area_interior).unwrap();
+            (
+                world.resource::<CurrentAreaInterior>().0,
+                world.resource::<CurrentWmoGroup>().0,
+                world.resource::<CurrentAreaWmo>().0,
+            )
+        };
+        let keys = |wmo_id, group_area_id| WmoInteriorKeys {
+            wmo_id,
+            name_set: 0,
+            group_area_id,
+        };
+        let interior = Some(keys(20, 701));
+        // The area lookup takes the nearest group, the exterior deck included.
+        assert_eq!(
+            run(0.0, -3.0),
+            (interior, 601, Some(keys(10, 601))),
+            "the nearer exterior deck"
+        );
+        assert_eq!(
+            run(-3.0, 0.0),
+            (interior, 701, interior),
+            "the nearer interior floor"
+        );
+    }
+
+    /// The containment attach's upward retry: after a downward miss the nearest face above answers,
+    /// with the group, MOCV and MOPY it gives from below.
+    #[test]
+    fn the_upward_retry_finds_the_floor_a_sunk_object_sits_under() {
+        let mut model = bare_model();
+        model.group_footprints = two_group_footprints();
+        model.group_footprint_bounds = footprint_tri_bounds(&model.group_footprints);
+
+        // 2 cm under group 0's face at z = 0, as a portcullis spawned below its own slab sits.
+        let sunk = [-1.0, -1.0, -0.02];
+        assert_eq!(
+            footprint_sample(&model, sunk),
+            None,
+            "the downward leg has nothing below it — this is the whole defect"
+        );
+        assert_eq!(
+            footprint_sample_above(&model, sunk),
+            Some((0, [10, 20, 30], false)),
+            "the retry finds the slab it is sunk into, and reads the same bake"
+        );
+        // From above the legs swap roles: the retry must not become a second downward scan.
+        let over = [-1.0, -1.0, 2.0];
+        assert_eq!(
+            footprint_sample(&model, over),
+            Some((0, [10, 20, 30], false))
+        );
+        assert_eq!(
+            footprint_sample_above(&model, over),
+            None,
+            "nothing above the probe, so the retry declines rather than re-finding the floor"
+        );
+        // The upward leg honours the broad phase: group 1's face (z = 5) is off this column in XY.
+        assert_eq!(footprint_sample_above(&model, [-1.0, -1.0, 1.0]), None);
+    }
+
+    /// The derived bounds cover only vertices a face references: an orphan must not inflate them.
+    #[test]
+    fn footprint_bounds_ignore_unreferenced_vertices() {
+        let mut fps = two_group_footprints();
+        if let Some(fp) = fps[0].as_mut() {
+            fp.positions.push([1000.0, 1000.0, 1000.0]); // orphan
+        }
+        let bounds = footprint_tri_bounds(&fps);
+        let (min, max) = bounds[0].expect("group 0 has faces");
+        assert!(max[0] <= 5.0 + 1e-6 && max[1] <= 5.0 + 1e-6);
+        assert_eq!(min[2], 0.0);
+    }
+
+    /// `0x7c2e70` on `VR_Anvil_Glow_01` (collision box z 1.47..5.65, header box top 5.59, scale
+    /// 0.98): the cast starts at the box top + 0.1, under the centre + 4, and `mid` is the
+    /// collision-box centre + 0.15, both above an origin that sits 3.5 yd under the centre.
+    #[test]
+    fn an_object_links_from_its_collision_box_centre() {
+        let feet = Vec3::new(10.0, 20.0, -5.0);
+        let t = GlobalTransform::from(
+            Transform::from_translation(feet)
+                .with_rotation(Quat::from_rotation_y(2.0))
+                .with_scale(Vec3::splat(0.98)),
+        );
+        let anchor = Vec3::new(0.0, (1.47 + 5.65) * 0.5, 0.0);
+        let link = |bbox| ObjectLink { anchor, bbox };
+        let cast = object_link_cast(
+            &t,
+            &link([Vec3::new(-1.0, 1.45, -1.0), Vec3::new(1.0, 5.59, 1.0)]),
+        );
+        assert!(
+            (cast.mid.y - (feet.y + 3.56 * 0.98 + 0.15)).abs() < 1e-4,
+            "{}",
+            cast.mid
+        );
+        assert!(
+            (cast.probe.y - (feet.y + 5.59 * 0.98 + 0.1)).abs() < 1e-4,
+            "{}",
+            cast.probe
+        );
+        assert!((cast.probe.xz() - feet.xz()).length() < 1e-4);
+        assert!((cast.at.y - (feet.y + 3.56 * 0.98)).abs() < 1e-4);
+        assert!((cast.bbox.1.y - (feet.y + 5.59 * 0.98)).abs() < 1e-4);
+        // A tall box: the cast starts the full 4 yd above the anchor.
+        let cast = object_link_cast(
+            &t,
+            &link([Vec3::new(-1.0, 0.0, -1.0), Vec3::new(1.0, 20.0, 1.0)]),
+        );
+        assert!((cast.probe.y - (feet.y + 3.56 * 0.98 + 4.0)).abs() < 1e-4);
+        // A degenerate box is a point at the origin (`0x780240`), which caps the cast there.
+        let cast = object_link_cast(&t, &link([Vec3::ZERO; 2]));
+        assert_eq!(cast.bbox, (feet, feet));
+        assert!((cast.probe.y - (feet.y + 0.1)).abs() < 1e-4);
+    }
+
+    /// A GameObject is claimed on its first frame, before its model resolves; the link inputs that
+    /// arrive with the model re-cast the claim, though the body has not moved.
+    #[test]
+    fn a_late_link_anchor_recasts_the_claim() {
+        use bevy::ecs::system::RunSystemOnce;
+
+        let mut world = World::new();
+        world.init_resource::<Assets<WmoModel>>();
+        world.init_resource::<Assets<AdtTile>>();
+        world.init_resource::<TerrainStreamer>();
+        world.init_resource::<crate::interior::WmoResidency>();
+        let body = world
+            .spawn((GlobalTransform::from_xyz(1.0, 2.0, 3.0), unit(None)))
+            .id();
+        world.run_system_once(track_unit_interiors).unwrap();
+        assert_eq!(world.get::<UnitWmoRoom>(body).unwrap().link, None);
+
+        let link = Some(ObjectLink {
+            anchor: Vec3::new(0.0, 3.5, 0.0),
+            bbox: [Vec3::splat(-1.0), Vec3::splat(4.0)],
+        });
+        world.entity_mut(body).insert(unit(link));
+        world.run_system_once(track_unit_interiors).unwrap();
+        assert_eq!(world.get::<UnitWmoRoom>(body).unwrap().link, link);
+    }
+
+    /// A body with the given GameObject link inputs, or a unit with none.
+    fn unit(link: Option<ObjectLink>) -> crate::world_unit::WorldUnit {
+        crate::world_unit::WorldUnit {
+            wades: false,
+            character_light: false,
+            scale: 1.0,
+            height: 1.0,
+            bound: None,
+            link,
+        }
+    }
+
+    /// A building of groups, each a 10 x 10 floor (WoW XY) at `z` under its MOGI box `[x, x+10] x
+    /// [0, 10] x [z, z+10]`, linked by its interior faces.
+    fn floors(groups: &[(f32, f32, u32)]) -> WmoModel {
+        let mut model = bare_model();
+        model.wmo_id = 1;
+        model.root_bbox = Some(([-100.0; 3], [100.0; 3]));
+        let tris: Vec<_> = groups
+            .iter()
+            .map(|&(x, z, _)| {
+                vec![
+                    [[x, 0.0, z], [x + 10.0, 0.0, z], [x + 10.0, 10.0, z]],
+                    [[x, 0.0, z], [x + 10.0, 10.0, z], [x, 10.0, z]],
+                ]
+            })
+            .collect();
+        model.link_faces = benilla_assets::WmoLinkFaces::new(tris, vec![Vec::new(); groups.len()]);
+        model.group_nav = groups
+            .iter()
+            .map(|&(x, z, flags)| benilla_assets::WmoGroupNav {
+                flags,
+                bbox_min: [x, 0.0, z],
+                bbox_max: [x + 10.0, 10.0, z + 10.0],
+                ref_start: 0,
+                ref_count: 0,
+                area_table_id: 0,
+                fog_indices: [0; 4],
+                group_liquid: benilla_formats::NO_GROUP_LIQUID,
+            })
+            .collect();
+        model
+    }
+
+    /// A world with one building at the identity placement, its PVS bits as given.
+    fn world_with(model: WmoModel, visible: Vec<bool>) -> (World, Entity) {
+        let mut world = World::new();
+        world.init_resource::<Assets<WmoModel>>();
+        world.init_resource::<Assets<AdtTile>>();
+        world.init_resource::<TerrainStreamer>();
+        world.init_resource::<crate::interior::WmoResidency>();
+        let n = visible.len();
+        let handle = world.resource_mut::<Assets<WmoModel>>().add(model);
+        let building = world
+            .spawn(WmoPortalInstance {
+                handle,
+                world_from_local: Affine3A::IDENTITY,
+                name_set: 0,
+                visible,
+                interior_fog: vec![false; n],
+                liquid_visited: vec![false; n],
+                views: Vec::new(),
+                flooded: vec![None; n],
+            })
+            .id();
+        (world, building)
+    }
+
+    /// `0x7c2e70` → `0x7c2d30`: a GameObject straddling two interior rooms is linked into the one
+    /// its cast hits and the other its box overlaps, never into an exterior group (`0x8`), a
+    /// `0x410080` group or one its box misses; a unit at the same spot takes one room. The draw
+    /// election (`0x793270`) then submits the object when either room is in the PVS.
+    #[test]
+    fn an_object_links_into_every_interior_room_its_box_overlaps() {
+        use bevy::ecs::system::RunSystemOnce;
+
+        // Rooms 0 and 1 meet at x = 0; 2 is exterior and 3 flagged `0x80`, their floors below and
+        // their boxes around the object; 4 is an interior room 20 yd off.
+        let model = floors(&[
+            (-10.0, 0.0, 0),
+            (0.0, 0.0, 0),
+            (-10.0, -5.0, EXTERIOR),
+            (-10.0, -5.0, 0x80),
+            (20.0, 0.0, 0),
+        ]);
+        let (mut world, building) = world_with(model, vec![false, true, true, true, true]);
+        // 1 yd inside room 0 on its floor; a 4 yd box reaches 1 yd into room 1.
+        let at = GlobalTransform::from_translation(wow_to_bevy([-1.0, 5.0, 0.0]));
+        let link = ObjectLink {
+            anchor: Vec3::new(0.0, 1.0, 0.0),
+            bbox: [Vec3::new(-2.0, 0.0, -2.0), Vec3::new(2.0, 2.0, 2.0)],
+        };
+        let object = world.spawn((at, unit(Some(link)))).id();
+        let body = world.spawn((at, unit(None))).id();
+        world.run_system_once(track_unit_interiors).unwrap();
+
+        let room = |g| {
+            Some(WmoRoom {
+                instance: building,
+                group: g,
+            })
+        };
+        let claim = world.get::<UnitWmoRoom>(object).unwrap().clone();
+        assert_eq!(claim.room(), room(0), "the cast's hit");
+        assert_eq!(claim.also_linked(), &[1], "and the room its box overlaps");
+        let unit_claim = world.get::<UnitWmoRoom>(body).unwrap().clone();
+        assert_eq!(unit_claim.room(), room(0));
+        assert!(
+            unit_claim.also_linked().is_empty(),
+            "a unit links into one room"
+        );
+
+        let drawn = |e: Entity| {
+            move |rooms: Query<&UnitWmoRoom>,
+                  instances: Query<&WmoPortalInstance>,
+                  wmos: Res<Assets<WmoModel>>| {
+                super::super::room_pvs_visible(rooms.get(e).ok(), &instances, &wmos)
+            }
+        };
+        assert!(
+            world.run_system_once(drawn(object)).unwrap(),
+            "room 0 is dark, room 1 is lit: the object draws with room 1"
+        );
+        assert!(
+            !world.run_system_once(drawn(body)).unwrap(),
+            "the unit's one room is dark"
+        );
+    }
+
+    /// `0x7c2d30` tests the object's box against the building's MOHD box first, and its world box
+    /// re-boxed in the placement's frame (`0x7c2d30` boxes the world box again).
+    #[test]
+    fn overlap_links_need_the_building_box_and_take_the_placement_frame() {
+        let mut model = floors(&[(-10.0, 0.0, 0), (0.0, 0.0, 0)]);
+        let local = Affine3A::IDENTITY;
+        let near = (wow_to_bevy([-3.0, 4.0, 0.0]), wow_to_bevy([1.0, 6.0, 2.0]));
+        let (a, b) = near;
+        let near = (a.min(b), a.max(b));
+        assert_eq!(overlapping_groups(&model, &local, near, 0), vec![1]);
+        // A touching face counts (`0x78f370` is inclusive).
+        let (a, b) = (wow_to_bevy([-3.0, 4.0, 0.0]), wow_to_bevy([0.0, 6.0, 2.0]));
+        assert_eq!(
+            overlapping_groups(&model, &local, (a.min(b), a.max(b)), 0),
+            vec![1]
+        );
+        // Turned 90 degrees, room 1 lies along the world's other axis.
+        let turned = Affine3A::from_rotation_y(std::f32::consts::FRAC_PI_2).inverse();
+        let (a, b) = (wow_to_bevy([-3.0, 4.0, 0.0]), wow_to_bevy([-1.0, 6.0, 2.0]));
+        let world_box = (a.min(b), a.max(b));
+        assert_eq!(
+            overlapping_groups(&model, &local, world_box, 0),
+            Vec::<u16>::new()
+        );
+        assert_eq!(overlapping_groups(&model, &turned, world_box, 0), vec![1]);
+        // Outside the MOHD box nothing links.
+        model.root_bbox = Some(([-10.0, 0.0, 5.0], [10.0, 10.0, 10.0]));
+        assert!(overlapping_groups(&model, &local, near, 0).is_empty());
+    }
+
+    /// `0x7c28f0`: the upward cast runs only when the down cast hit no face and there is no terrain
+    /// under it, and it races no terrain.
+    #[test]
+    fn the_link_retries_upward_only_with_no_hit_and_no_terrain() {
+        let room = Some(WmoRoom {
+            instance: Entity::from_raw_u32(7).unwrap(),
+            group: 3,
+        });
+        let calls = std::cell::RefCell::new(Vec::new());
+        let step = |terrain, down: RoomRay| {
+            calls.borrow_mut().clear();
+            let down = std::cell::Cell::new(Some(down));
+            let found = link_step(terrain, |t, up| {
+                calls.borrow_mut().push((t, up));
+                if up {
+                    RoomRay { room, hit: true }
+                } else {
+                    down.take().unwrap()
+                }
+            });
+            (found, calls.borrow().clone())
+        };
+        let miss = || RoomRay {
+            room: None,
+            hit: false,
+        };
+        assert_eq!(
+            step(None, miss()),
+            (room, vec![(None, false), (None, true)]),
+            "nothing below: the retry links the room above"
+        );
+        assert_eq!(
+            step(Some(-4.0), miss()),
+            (None, vec![(Some(-4.0), false)]),
+            "terrain below suppresses it"
+        );
+        assert_eq!(
+            step(
+                None,
+                RoomRay {
+                    room: None,
+                    hit: true
+                }
+            ),
+            (None, vec![(None, false)]),
+            "an exterior face below suppresses it"
+        );
+    }
+
+    /// `0x7370d0`: a unit links from half its collision height through its model matrix, so a box
+    /// that holds its feet but not its middle does not take it; a smaller or scaled-down body's
+    /// middle falls inside.
+    #[test]
+    fn a_unit_links_from_half_its_collision_height() {
+        use bevy::ecs::system::RunSystemOnce;
+
+        let mut model = floors(&[(-10.0, 0.0, 0)]);
+        model.group_nav[0].bbox_max[2] = 0.5;
+        let (mut world, building) = world_with(model, vec![true]);
+        let at = Transform::from_translation(wow_to_bevy([-5.0, 5.0, 0.0]));
+        let body = |height: f32| crate::world_unit::WorldUnit {
+            height,
+            ..unit(None)
+        };
+        let tall = world.spawn((GlobalTransform::from(at), body(2.0))).id();
+        let short = world.spawn((GlobalTransform::from(at), body(0.6))).id();
+        let scaled = world
+            .spawn((
+                GlobalTransform::from(at.with_scale(Vec3::splat(0.5))),
+                body(1.2),
+            ))
+            .id();
+        world.run_system_once(track_unit_interiors).unwrap();
+        let room = |e| world.get::<UnitWmoRoom>(e).unwrap().room();
+        let inside = Some(WmoRoom {
+            instance: building,
+            group: 0,
+        });
+        assert_ne!(room(tall), inside, "the middle is above the box");
+        assert_eq!(room(short), inside);
+        assert_eq!(room(scaled), inside, "the matrix scales the point");
+    }
+
+    /// The upward cast through the real ray: a body under a floor with nothing below it links into
+    /// the room above, as an object, and as a unit.
+    #[test]
+    fn a_body_under_a_floor_with_nothing_below_links_into_the_room_above() {
+        use bevy::ecs::system::RunSystemOnce;
+
+        // One interior room whose floor is 3 yd above the bodies; its box reaches down to them.
+        let mut model = floors(&[(-10.0, 3.0, 0)]);
+        model.group_nav[0].bbox_min[2] = -2.0;
+        let (mut world, building) = world_with(model, vec![true]);
+        let at = GlobalTransform::from_translation(wow_to_bevy([-5.0, 5.0, 0.0]));
+        let object = world
+            .spawn((
+                at,
+                unit(Some(ObjectLink {
+                    anchor: Vec3::new(0.0, 0.5, 0.0),
+                    bbox: [Vec3::splat(-0.5), Vec3::splat(1.0)],
+                })),
+            ))
+            .id();
+        let body = world.spawn((at, unit(None))).id();
+        world.run_system_once(track_unit_interiors).unwrap();
+        let room = Some(WmoRoom {
+            instance: building,
+            group: 0,
+        });
+        assert_eq!(world.get::<UnitWmoRoom>(object).unwrap().room(), room);
+        assert_eq!(world.get::<UnitWmoRoom>(body).unwrap().room(), room);
+    }
+}

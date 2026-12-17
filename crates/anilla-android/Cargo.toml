@@ -1,0 +1,25 @@
+[package]
+name = "anilla-android"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Android GameActivity launcher (`cdylib`) for benilla-wotlk (3.3.5a)"
+
+[lints]
+workspace = true
+
+[lib]
+name = "anilla_android"
+crate-type = ["lib", "cdylib"]
+
+[features]
+# Default to player build (no dev probes/egui) for lean Android APKs.
+default = []
+dev = ["benilla-app/dev"]
+
+[dependencies]
+benilla-app = { path = "../benilla-app", default-features = false }
+bevy.workspace = true
+
+[build-dependencies]
+benilla-buildstamp = { path = "../benilla-buildstamp" }
