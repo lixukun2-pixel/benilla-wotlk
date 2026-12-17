@@ -4,13 +4,14 @@ plugins {
 
 android {
     namespace 'com.anilla.wotlk'
-    compileSdk 34
+    // games-activity 4.4.0 (matched to android-activity 0.6.1) targets compileSdk 35.
+    compileSdk 35
 
     defaultConfig {
         applicationId "com.anilla.wotlk"
         // Android 8.0+: Vulkan 1.1, AAudio/Oboe, Bionic POSIX/localeconv, adaptive icons.
         minSdk 26
-        targetSdk 34
+        targetSdk 35
         versionCode 1
         versionName "0.1.0-m1"
 
@@ -35,10 +36,8 @@ android {
         sourceCompatibility JavaVersion.VERSION_17
         targetCompatibility JavaVersion.VERSION_17
     }
-
-    buildFeatures {
-        prefab true
-    }
+    // Note: Do NOT enable `prefab true` here — android-activity 0.6.1 statically compiles its own
+    // matched GameActivity 4.4.0 C++ glue into `libanilla_android.so`.
 }
 
 dependencies {

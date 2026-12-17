@@ -1,9 +1,9 @@
 [versions]
-# Matches Bevy 0.18.1 official android_example + android-activity 0.6.1.
-agp = "8.4.0"
-appcompat = "1.6.1"
-material = "1.10.0"
-gamesActivity = "2.0.2"
+# Matches android-activity 0.6.1 bundled GameActivity C++ glue (4.4.0) + compileSdk 35.
+agp = "8.7.3"
+appcompat = "1.7.0"
+material = "1.12.0"
+gamesActivity = "4.4.0"
 
 [libraries]
 appcompat = { group = "androidx.appcompat", name = "appcompat", version.ref = "appcompat" }

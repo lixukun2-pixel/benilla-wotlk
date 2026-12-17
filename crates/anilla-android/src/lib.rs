@@ -5,6 +5,8 @@
 //! - Resolve the writable external app directory (`/Android/data/<pkg>/files`) via
 //!   `bevy::android::ANDROID_APP`, set `BENILLA_HOME` and `WOW_INSTALL`, and create the expected
 //!   folders (`WoW/`, `benilla-config/`) on first launch.
+//! - Write on-device diagnostics and panic reports to `benilla-config/android-boot.log` so startup
+//!   issues can be diagnosed straight from the phone's file manager without ADB.
 //! - Load optional `benilla-config/android-env.txt` (`KEY=VALUE` lines) so server host, login
 //!   credentials, and `$WOW_*` tuning knobs can be edited on-device before a touch launcher exists.
 //! - Apply safe mobile graphics defaults (MSAA off, exterior shadows off, reduced clutter/farclip,
@@ -39,6 +41,9 @@ pub fn main() {
         },
     );
 
+    #[cfg(target_os = "android")]
+    append_boot_log(&format!("rust: benilla_app::run_with returned {exit:?}"));
+
     if !matches!(exit, benilla_app::AppExit::Success) {
         eprintln!("anilla-android: exited with {exit:?}");
     }
@@ -60,6 +65,24 @@ fn log_android_lifecycle(mut events: MessageReader<bevy::window::AppLifecycle>) 
 }
 
 #[cfg(target_os = "android")]
+static BOOT_LOG_PATH: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
+#[cfg(target_os = "android")]
+fn append_boot_log(line: &str) {
+    use std::io::Write;
+    let Some(path) = BOOT_LOG_PATH.get() else {
+        return;
+    };
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        let _ = writeln!(f, "{line}");
+    }
+}
+
+#[cfg(target_os = "android")]
 fn prepare_android_environment() {
     use std::fs;
     use std::path::{Path, PathBuf};
@@ -67,9 +90,9 @@ fn prepare_android_environment() {
     // Disable ANSI color codes so Android logcat output stays readable.
     set_env_default("NO_COLOR", "1");
 
+    let non_empty = |p: Option<PathBuf>| p.filter(|d| !d.as_os_str().is_empty());
     let root = bevy::android::ANDROID_APP.get().and_then(|app| {
-        app.external_data_path()
-            .or_else(|| app.internal_data_path())
+        non_empty(app.external_data_path()).or_else(|| non_empty(app.internal_data_path()))
     });
 
     let Some(root) = root else {
@@ -83,6 +106,21 @@ fn prepare_android_environment() {
     let _ = fs::create_dir_all(&config_dir);
     let _ = fs::create_dir_all(&wow_dir);
 
+    let _ = BOOT_LOG_PATH.set(config_dir.join("android-boot.log"));
+    append_boot_log(&format!(
+        "rust: entered android_main; root={} config={} wow={}",
+        root.display(),
+        config_dir.display(),
+        wow_dir.display()
+    ));
+
+    // Mirror Rust panics into android-boot.log so crashes are visible without ADB.
+    let prev_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        append_boot_log(&format!("RUST PANIC: {info}"));
+        prev_hook(info);
+    }));
+
     std::env::set_var("BENILLA_HOME", &config_dir);
 
     // Load user overrides from `<files>/benilla-config/android-env.txt` before applying defaults.
@@ -93,8 +131,16 @@ fn prepare_android_environment() {
     // Resolve the 3.3.5a client install folder unless `android-env.txt` already set one.
     if std::env::var_os("WOW_INSTALL").is_none() && std::env::var_os("WOW_DATA").is_none() {
         if let Some(install_root) = detect_install_root(&root, &wow_dir) {
+            append_boot_log(&format!(
+                "rust: detected WoW install at {}",
+                install_root.display()
+            ));
             std::env::set_var("WOW_INSTALL", &install_root);
         } else {
+            append_boot_log(&format!(
+                "rust: no Data/ found under {} — waiting for user files",
+                wow_dir.display()
+            ));
             write_setup_hint(&root, &wow_dir);
             // Explicitly signal no install so `benilla-formats` does not probe read-only APK paths.
             std::env::set_var("WOW_INSTALL", "");
@@ -102,6 +148,14 @@ fn prepare_android_environment() {
     }
 
     apply_mobile_defaults();
+    append_boot_log(&format!(
+        "rust: launching benilla_app (WOW_INSTALL={:?} WOW_HOST={:?} WOW_MSAA={:?} WOW_FARCLIP={:?} WOW_RENDER_SCALE={:?})",
+        std::env::var_os("WOW_INSTALL"),
+        std::env::var_os("WOW_HOST"),
+        std::env::var_os("WOW_MSAA"),
+        std::env::var_os("WOW_FARCLIP"),
+        std::env::var_os("WOW_RENDER_SCALE"),
+    ));
 
     fn detect_install_root(root: &Path, wow_dir: &Path) -> Option<PathBuf> {
         if wow_dir.join("Data").is_dir() {
