@@ -42,12 +42,21 @@ jobs:
     name: Build aNilla-WotLK (aarch64-linux-android)
     runs-on: ubuntu-latest
     timeout-minutes: 90
+    env:
+      CARGO_INCREMENTAL: 0
+      # Match upstream ci.yml: cap parallel rustc jobs so benilla-app does not OOM on the runner.
+      CARGO_BUILD_JOBS: 2
 
     steps:
-      - name: Free disk space on runner
+      - name: Free disk space and add swap on runner
         run: |
           df -h
-          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost /usr/local/lib/android/sdk/platforms/android-33 /usr/local/lib/android/sdk/platforms/android-32 || true
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost /opt/hostedtoolcache/CodeQL || true
+          sudo fallocate -l 12G /mnt/swapfile
+          sudo chmod 600 /mnt/swapfile
+          sudo mkswap /mnt/swapfile
+          sudo swapon /mnt/swapfile
+          free -h
           df -h
 
       - name: Checkout repository
@@ -67,7 +76,8 @@ jobs:
 
       - name: Install Rust toolchain + Android target
         run: |
-          rustup show
+          rustup toolchain install
+          rustc -V
           rustup target add aarch64-linux-android
 
       - name: Rust cache
@@ -76,7 +86,9 @@ jobs:
           key: android-aarch64-${{ inputs.lto || 'off' }}
 
       - name: Install cargo-ndk
-        uses: taiki-e/install-action@cargo-ndk
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-ndk
 
       - name: Locate Android NDK and SDK
         shell: bash
