@@ -3,7 +3,7 @@
 //! Responsibilities in M1:
 //! - Expose `#[bevy_main]` so `GameActivity` boots Bevy into `libanilla_android.so`.
 //! - Resolve the writable external app directory (`/Android/data/<pkg>/files`) via
-//!   `bevy::winit::ANDROID_APP`, set `BENILLA_HOME` and `WOW_INSTALL`, and create the expected
+//!   `bevy::android::ANDROID_APP`, set `BENILLA_HOME` and `WOW_INSTALL`, and create the expected
 //!   folders (`WoW/`, `benilla-config/`) on first launch.
 //! - Load optional `benilla-config/android-env.txt` (`KEY=VALUE` lines) so server host, login
 //!   credentials, and `$WOW_*` tuning knobs can be edited on-device before a touch launcher exists.
@@ -67,7 +67,7 @@ fn prepare_android_environment() {
     // Disable ANSI color codes so Android logcat output stays readable.
     set_env_default("NO_COLOR", "1");
 
-    let root = bevy::winit::ANDROID_APP.get().and_then(|app| {
+    let root = bevy::android::ANDROID_APP.get().and_then(|app| {
         app.external_data_path()
             .or_else(|| app.internal_data_path())
     });

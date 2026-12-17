@@ -84,6 +84,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           key: android-aarch64-${{ inputs.lto || 'off' }}
+          cache-on-failure: true
 
       - name: Install cargo-ndk
         uses: taiki-e/install-action@v2
