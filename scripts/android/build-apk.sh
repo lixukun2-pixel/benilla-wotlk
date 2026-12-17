@@ -18,8 +18,8 @@ API_LEVEL="${ANILLA_API_LEVEL:-26}"
 LTO_MODE="${ANILLA_ANDROID_LTO:-off}"
 JNI_DIR="android/app/src/main/jniLibs"
 
-# 1. Resolve Android NDK directory.
-NDK_DIR="${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-${ANDROID_NDK_LATEST_HOME:-}}}"
+# 1. Resolve Android NDK directory (prefer stable LTS ANDROID_NDK_ROOT over bleeding-edge previews).
+NDK_DIR="${ANDROID_NDK_ROOT:-${ANDROID_NDK_HOME:-${ANDROID_NDK_LATEST_HOME:-}}}"
 if [ -z "$NDK_DIR" ] && [ -n "${ANDROID_HOME:-}" ] && [ -d "$ANDROID_HOME/ndk" ]; then
   NDK_DIR="$(ls -d "$ANDROID_HOME"/ndk/* 2>/dev/null | sort -V | tail -n 1 || true)"
 fi
@@ -28,6 +28,7 @@ if [ -z "$NDK_DIR" ] || [ ! -d "$NDK_DIR" ]; then
   exit 1
 fi
 export ANDROID_NDK_HOME="$NDK_DIR"
+export ANDROID_NDK_ROOT="$NDK_DIR"
 
 # 2. Locate libc++_shared.so for aarch64-linux-android inside the NDK.
 LIBCXX_PATH="$(find "$NDK_DIR/toolchains/llvm/prebuilt" -path "*/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so" 2>/dev/null | head -n 1 || true)"
@@ -45,11 +46,11 @@ echo "==> libc++:     $LIBCXX_PATH"
 mkdir -p "$JNI_DIR/arm64-v8a"
 CARGO_PROFILE_PLAY_LTO="$LTO_MODE" \
   cargo ndk \
-    -t arm64-v8a \
-    -p "$API_LEVEL" \
-    -o "$JNI_DIR" \
+    --target arm64-v8a \
+    --platform "$API_LEVEL" \
+    --output-dir "$JNI_DIR" \
     build \
-    -p anilla-android \
+    --package anilla-android \
     --no-default-features \
     --profile play
 

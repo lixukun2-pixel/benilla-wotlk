@@ -26,9 +26,9 @@ $ErrorActionPreference = "Stop"
 $RootDir = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
 Set-Location $RootDir
 
-# 1. 定位 Android NDK
-$NdkDir = $env:ANDROID_NDK_HOME
-if (-not $NdkDir) { $NdkDir = $env:ANDROID_NDK_ROOT }
+# 1. 定位 Android NDK（优先 LTS ANDROID_NDK_ROOT）
+$NdkDir = $env:ANDROID_NDK_ROOT
+if (-not $NdkDir) { $NdkDir = $env:ANDROID_NDK_HOME }
 if (-not $NdkDir -and $env:ANDROID_HOME) {
     $ndkParent = Join-Path $env:ANDROID_HOME "ndk"
     if (Test-Path $ndkParent) {
@@ -40,10 +40,11 @@ if (-not $NdkDir -or -not (Test-Path $NdkDir)) {
     throw "未找到 Android NDK，请设置 `$env:ANDROID_NDK_HOME 或在 `$env:ANDROID_HOME\ndk\ 下安装 NDK。"
 }
 $env:ANDROID_NDK_HOME = $NdkDir
+$env:ANDROID_NDK_ROOT = $NdkDir
 
 if ($CheckOnly) {
     Write-Host "==> Running cargo ndk check (arm64-v8a, API $ApiLevel)..."
-    cargo ndk -t arm64-v8a -p $ApiLevel check -p anilla-android --no-default-features
+    cargo ndk --target arm64-v8a --platform $ApiLevel check --package anilla-android --no-default-features
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     Write-Host "==> Check passed!"
     exit 0
@@ -68,7 +69,7 @@ Write-Host "==> libc++:    $($LibCxx.FullName)"
 
 # 3. 编译 Rust cdylib
 $env:CARGO_PROFILE_PLAY_LTO = $Lto
-cargo ndk -t arm64-v8a -p $ApiLevel -o $JniDir build -p anilla-android --no-default-features --profile play
+cargo ndk --target arm64-v8a --platform $ApiLevel --output-dir $JniDir build --package anilla-android --no-default-features --profile play
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 # 4. 复制 libc++_shared.so
