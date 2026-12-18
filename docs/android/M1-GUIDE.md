@@ -7,7 +7,7 @@
 | 目录 / 文件 | 分类 | 说明 |
 | --- | --- | --- |
 | `crates/anilla-android/` | Android 启动器 Crate | 导出 `#[bevy_main]` 与 `libanilla_android.so`（`cdylib`），负责沙盒路径初始化、`android-env.txt` 加载、移动端防 OOM 默认参数及生命周期日志 |
-| `android/` | Android Gradle 壳子 | 基于 Bevy 0.18.1 官方验证的 `GameActivity`（`androidx.games:games-activity:2.0.2` + AGP 8.4 + Gradle 8.6），强制横屏沉浸式全屏、常亮、自动打包 `arm64-v8a` |
+| `android/` | Android Gradle 壳子 | 基于 `GameActivity` 4.4.0（对齐 `android-activity 0.6.1`）+ AGP 8.7.3 + Gradle 8.9 + `compileSdk 35`，强制横屏沉浸式全屏、常亮、自动打包 `arm64-v8a` |
 | `scripts/android/` | 构建脚本 | `build-apk.sh`（Linux / macOS / GitHub Actions）与 `build-apk.ps1`（Windows 高配机） |
 | `.github/workflows/android-apk.yml` | 云端 CI 打包 | GitHub Actions 免费云端 Linux Runner 自动交叉编译并产出可安装 `.apk` |
 | `docs/android/` | 移植文档 | `M1-GUIDE.md`（本文档）与 `ROADMAP.md`（M1~M4 演进蓝图） |
@@ -22,6 +22,7 @@
 4. `crates/benilla-app/src/lib.rs`：Android 下禁用 `MiMalloc` 全局分配器，并将初始 `Window` 设为 `visible: true` + `BorderlessFullscreen`。
 5. `crates/benilla-app/src/video.rs`：`apply_window_mode` 在 Android 下跳过桌面分辨率拟合与显示模式切换。
 6. `crates/benilla-app/src/ui_script/server_alert.rs`：`open_in_browser` 在 Android 下不调用桌面 `xdg-open`。
+7. `crates/benilla-formats/src/chain.rs`：Android 下遇到国服 3.3.5a 自带的 `alternate.MPQ` 时打印警告并跳过，避免拒载整个 MPQ 补丁链导致纯黑屏。
 
 ---
 
@@ -45,7 +46,7 @@
 1. 从你的 GitHub 仓库 `git clone` 到本地（或直接拷贝整个 `d:\benilla-wotlk` 文件夹）。
 2. 安装工具链：
    - Rust：`rustup target add aarch64-linux-android`、`cargo install cargo-ndk`
-   - Android SDK（Platform 34）+ NDK（r26+）+ JDK 17 + Gradle 8.6+（或安装 Android Studio）
+   - Android SDK（Platform 35）+ NDK（r27 LTS）+ JDK 17 + Gradle 8.9+（或安装 Android Studio）
 3. 一键本地构建：
    - **Windows PowerShell**：
      ```powershell
@@ -86,8 +87,9 @@
              ├── lichking-locale-zhCN.MPQ
              └── patch-zhCN*.MPQ
    ```
-4. 编辑 `/Android/data/com.anilla.wotlk/files/benilla-config/android-env.txt`，填入你的 3.3.5a 服务器地址（例如 `WOW_HOST=192.168.1.100:3724`，也可配置自动登录账号密码与画质参数）。
-5. **M1 阶段尚未集成触控 HUD**，请外接蓝牙/USB 键鼠操作登录与进世界验证；若发生闪退或渲染异常，可在电脑端运行：
+4. 国服 `zhCN` 客户端 `Data/` 目录通常自带 `alternate.MPQ`（和谐补丁包）：新版 APK 已自动跳过该文件；若使用旧版 APK 遇到黑屏，请临时将其重命名为 `alternate.MPQ.disabled`。
+5. 编辑 `/Android/data/com.anilla.wotlk/files/benilla-config/android-env.txt`，填入你的 3.3.5a 服务器地址（例如 `WOW_HOST=192.168.1.100:3724`，也可配置自动登录账号密码与画质参数）。
+6. **M1 阶段尚未集成触控 HUD**，请外接蓝牙/USB 键鼠操作登录与进世界验证；若发生闪退或渲染异常，可在电脑端运行：
    ```bash
    adb logcat -s RustStdoutStderr:I Bevy:D anilla-android:I AndroidRuntime:E
    ```

@@ -14,12 +14,12 @@
 
 ## 阶段里程碑
 
-### M1：交叉编译出壳子与最小 APK（当前已完成脚手架）
+### M1：交叉编译出壳子与最小 APK（已完成并真机验证通过）
 - [x] 隔离 `arboard`、`mimalloc`、`lua-src` (`LUA_USE_POSIX`)、桌面 `video`/`server_alert` 路径
-- [x] 创建 `crates/anilla-android`（`cdylib` + `#[bevy_main]` + 沙盒路径与 `android-env.txt`）
-- [x] 创建 `android/`（`GameActivity` 2.0.2 + Gradle 8.6 + AGP 8.4 + 横屏全屏 + `libc++_shared.so` 打包）
+- [x] 创建 `crates/anilla-android`（`cdylib` + `#[bevy_main]` + 沙盒路径、`android-boot.log` 与 `android-env.txt`）
+- [x] 创建 `android/`（`GameActivity` 4.4.0 对齐 `android-activity 0.6.1` + Gradle 8.9 + AGP 8.7.3 + `compileSdk 35` + 横屏全屏 + `libc++_shared.so` 打包）
 - [x] 配置 `.github/workflows/android-apk.yml` 与 `scripts/android/build-apk.{sh,ps1}`
-- [ ] **下一步验收**：推送至 GitHub 跑通首次 Actions 构建，真机安装并验证打开登录界面
+- [x] **真机验收**：GitHub Actions 产出 APK，小米 14（SM8650 / Adreno 750 / Vulkan + 原生 BC 贴图 / Oboe 音频）安装并点亮 3.3.5a 简体中文登录界面；Android 端兼容跳过国服 `alternate.MPQ` 防止黑屏
 
 ### M2：真机 Vulkan 渲染、音频与防 OOM 达标
 - [ ] 在骁龙（Adreno）与天玑（Mali）真机排查 20 个 WGSL 着色器的 `wgpu` 限制与驱动差异

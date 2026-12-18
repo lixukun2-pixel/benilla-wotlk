@@ -115,7 +115,13 @@ fn mount_order(layout: &ArchiveLayout, files: &[String], locale: &str) -> Result
             .cloned()
     };
     if let Some(found) = layout.unsupported.iter().find_map(|u| find(u)) {
-        bail!("{found} is mounted by a mechanism benilla does not implement");
+        if cfg!(target_os = "android") {
+            // aNilla-wotlk: zhCN 3.3.5a installs ship `alternate.MPQ`; skip it on Android rather
+            // than refusing the whole patch chain (which leaves the client on a black screen).
+            eprintln!("benilla-formats: skipping unsupported archive {found} on Android");
+        } else {
+            bail!("{found} is mounted by a mechanism benilla does not implement");
+        }
     }
     let mut order = Vec::new();
     for base in layout.base {
