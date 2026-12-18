@@ -2,6 +2,40 @@ plugins {
     alias(libs.plugins.android.application)
 }
 
+// Materialize a fixed, shared PKCS12 debug keystore from `android/debug-signing/` using Gradle's
+// own JDK so every GitHub Actions run and local dev build shares one debug signature and can
+// overwrite-install without losing `/Android/data/com.anilla.wotlk/files/`.
+// NOTE: Debug-only! Never reuse this public key for release distribution.
+def resolveSharedDebugKeystore = {
+    def keyFile = rootProject.file("debug-signing/debug-key.pk8")
+    def certFile = rootProject.file("debug-signing/debug-cert.cer")
+    if (!keyFile.exists() || !certFile.exists()) {
+        return null
+    }
+    def outFile = rootProject.file(".gradle/anilla-debug.keystore")
+    long srcMtime = Math.max(keyFile.lastModified(), certFile.lastModified())
+    if (!outFile.exists() || outFile.lastModified() < srcMtime) {
+        outFile.parentFile.mkdirs()
+        def keySpec = new java.security.spec.PKCS8EncodedKeySpec(keyFile.bytes)
+        def privKey = java.security.KeyFactory.getInstance("RSA").generatePrivate(keySpec)
+        def cert = certFile.withInputStream { input ->
+            java.security.cert.CertificateFactory.getInstance("X.509").generateCertificate(input)
+        }
+        def ks = java.security.KeyStore.getInstance("PKCS12")
+        char[] pass = "android".toCharArray()
+        ks.load(null, pass)
+        ks.setKeyEntry(
+            "androiddebugkey",
+            privKey,
+            pass,
+            [cert] as java.security.cert.Certificate[]
+        )
+        outFile.withOutputStream { out -> ks.store(out, pass) }
+    }
+    return outFile
+}
+def sharedDebugKeystore = resolveSharedDebugKeystore()
+
 android {
     namespace 'com.anilla.wotlk'
     // games-activity 4.4.0 (matched to android-activity 0.6.1) targets compileSdk 35.
@@ -20,8 +54,21 @@ android {
         }
     }
 
+    signingConfigs {
+        debug {
+            if (sharedDebugKeystore != null) {
+                storeFile = sharedDebugKeystore
+                storeType = "PKCS12"
+                storePassword = "android"
+                keyAlias = "androiddebugkey"
+                keyPassword = "android"
+            }
+        }
+    }
+
     buildTypes {
         debug {
+            signingConfig = signingConfigs.debug
             // Note: Rust `libanilla_android.so` is compiled with `--profile play` (-O3),
             // so debug APKs run at near-release speed while remaining auto-signed and logcat-debuggable.
             debuggable true

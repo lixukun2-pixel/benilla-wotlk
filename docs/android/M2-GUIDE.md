@@ -23,7 +23,8 @@ M2 聚焦**真机进世界稳定性、前后台音频生命周期、显存防 OO
 
 ## 二、真机 M2 验收清单
 
-1. 下载并覆盖安装 GitHub Actions 产出的 **`anilla-wotlk-m2-arm64-v8a`** (`app-debug.apk`)。
+1. 下载并安装 GitHub Actions 产出的 **`anilla-wotlk-m2-arm64-v8a`** (`app-debug.apk`)。
+   - **首次切到固定调试签名时**（若旧版是早期随机签名装的）：请先将 `/Android/data/com.anilla.wotlk/files/` 下的 `WoW` 与 `benilla-config` 剪切移出到 `/Download/anilla-backup/`，卸载旧版、装新版打开一次再移回即可，避免卸载清空客户端数据。自此版本起 `android/debug-signing/` 已固定调试签名，**之后每次更新均可直接覆盖安装**。
 2. 编辑 `/Android/data/com.anilla.wotlk/files/benilla-config/android-env.txt`，填好 `WOW_HOST`、`WOW_USER`、`WOW_PASS`、`WOW_CHAR`（或只填 `WOW_HOST` 后用手指/蓝牙键盘输入登录）。
 3. 依次验证以下 5 项并将 `benilla-config/android-boot.log` 反馈回来：
    - **触控选角进世界**：单指点击“进入世界”、长按 NPC 对话、滑动转镜头、双指缩放。
