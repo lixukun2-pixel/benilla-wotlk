@@ -29,13 +29,14 @@
 - [x] 固定开发调试签名（`android/debug-signing/`）实现无缝覆盖安装，并兼容跳过 `android-env.txt` 的 UTF-8 BOM 头
 - [x] **真机验收**：小米 14（Adreno 750 / Vulkan + 原生 BC 直传）连接本地 AzerothCore 3.3.5a 进世界稳态 42~53 FPS、VmRSS 收敛 ~2.29 GB、Oboe 0 underrun、切后台音频暂停与回前台不黑屏/保活均验收通过
 
-### M3：移植 `iNilla` 触控 HUD + 手柄支持（真·脱离键鼠可玩）
-- [ ] 移植 `anilla-core` 手势引擎与 4 层手柄映射，对接 Bevy `TouchInput` 与 Android 手柄（`GilrsPlugin` / `MotionEvent`）
-- [ ] 在 `benilla-app/src/bindings.rs` 增加 `Held::Synth` 接缝，在 `benilla-ui` 增加 `eval_plain`
-- [ ] 补齐 3.3.5a 专属绑定与径向菜单入口（载具动作条与下车、焦点目标、LFG 地下城查找器、成就、坐骑宠物栏）
-- [ ] 接入 Android JNI：系统软键盘 IME（含顶部悬浮聊天条解决横屏遮挡、中文输入法组合提交）、挖孔屏 Safe Area 避让、剪切板与震动反馈
-- [ ] 切后台短期前台保活服务（防止 Android 15+/HyperOS 5 秒 `SOCK_DESTROY` 强杀后台 TCP 连接）与消除 Android 端 `bevy_winit` 光标/抓取日志刷屏
-- [ ] 移植 Wi-Fi 浏览器远程控制台（电脑浏览器实时看日志、跑 Lua、抓截图）
+### M3：移植 `iNilla` 触控 HUD + 手柄支持（真·脱离键鼠可玩 — M3a 核心已完成待真机验收）
+- [x] 建立纯 Rust `crates/anilla-core`（多指手势路由、左悬浮摇杆、3.3.5a 绑定表、4 层手柄映射），对接 Bevy `TouchInput` 与 `Gamepad`
+- [x] 在 `benilla-app/src/bindings.rs` 增加 `SynthBindings` + `Held::Synth` 接缝，在 `char_select` 暴露只读 `MobileClientState` 快照
+- [x] 实现程序化 2D 触控 HUD 叠加层（悬浮摇杆、跳跃/交互/切目标/自动奔跑/技能 1~4、动态载具下车 `VEHICLEEXIT`、3.3.5a 8 键径向菜单含 LFG/天赋/法术书/任务/地图/背包/角色/ESC、一键折叠与登录自动隐藏）
+- [x] 接入安卓原生软键盘 IME（焦点自动弹出 + `KB` 手动开关 + `Ime::Commit`/`GameTextInput` 前缀 diff 支持中文提交与退格/回车）与挖孔屏左右安全边距可配项
+- [x] 接入切后台 `shortService` 前台保活服务（`KeepAliveService.java`）并消除 Android 端 `bevy_winit` 光标/抓取刷屏日志与音频周期抖动误报
+- [ ] **M3a 真机验收**：小米 14 覆盖安装 `anilla-wotlk-m3a-arm64-v8a`，验证多指摇杆+转视角+技能、径向菜单、中文软键盘聊天与后台保活
+- [ ] **M3b 进阶增强**：HUD 拖拽布局编辑器与配置持久化、JNI 实时读取系统挖孔 `DisplayCutout` 像素、顶部悬浮聊天预览条、Wi-Fi 浏览器远程控制台（电脑看日志/跑 Lua/抓图）
 
 ### M4：极致性能与傻瓜化分发
 - [ ] 离线/后台异步将高频 BLP2 贴图转码缓存为手机原生硬件压缩格式 **ASTC 4x4 / 6x6**，彻底根除无 BC 解压导致的 4~6 倍显存膨胀

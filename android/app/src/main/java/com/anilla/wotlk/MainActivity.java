@@ -1,11 +1,13 @@
 package com.anilla.wotlk;
 
+import android.content.Intent;
 import android.os.Build;
 import android.os.Bundle;
 import android.util.Log;
 import android.view.View;
 import android.view.WindowManager;
 
+import androidx.core.content.ContextCompat;
 import androidx.core.view.WindowCompat;
 import androidx.core.view.WindowInsetsCompat;
 import androidx.core.view.WindowInsetsControllerCompat;
@@ -49,7 +51,38 @@ public class MainActivity extends GameActivity {
     @Override
     protected void onResume() {
         super.onResume();
+        stopKeepAliveService();
         hideSystemUi();
+    }
+
+    @Override
+    protected void onPause() {
+        if (!isFinishing() && !isChangingConfigurations()) {
+            startKeepAliveService();
+        }
+        super.onPause();
+    }
+
+    @Override
+    protected void onDestroy() {
+        stopKeepAliveService();
+        super.onDestroy();
+    }
+
+    private void startKeepAliveService() {
+        try {
+            Intent intent = new Intent(this, KeepAliveService.class);
+            ContextCompat.startForegroundService(this, intent);
+        } catch (Throwable t) {
+            Log.w(TAG, "KeepAliveService start skipped: " + t.getMessage());
+        }
+    }
+
+    private void stopKeepAliveService() {
+        try {
+            stopService(new Intent(this, KeepAliveService.class));
+        } catch (Throwable ignored) {
+        }
     }
 
     @Override

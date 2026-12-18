@@ -4,6 +4,9 @@
     <!-- Required for WoW 3.3.5a auth (realmd) and world server TCP sockets. -->
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <!-- Short-lived foreground service while briefly backgrounded to prevent 5s OS TCP teardown. -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 
     <!-- Prefer Vulkan 1.1+ capable hardware (non-fatal if queried on emulators). -->
     <uses-feature
@@ -40,6 +43,11 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+
+        <service
+            android:name=".KeepAliveService"
+            android:exported="false"
+            android:foregroundServiceType="shortService" />
     </application>
 
 </manifest>

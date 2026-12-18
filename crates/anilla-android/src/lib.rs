@@ -1,17 +1,21 @@
 //! Android `GameActivity` entry point for `benilla-wotlk` (WoW 3.3.5a, build 12340).
 //!
-//! Responsibilities in M1/M2:
+//! Responsibilities in M1–M3:
 //! - Expose `#[bevy_main]` so `GameActivity` boots Bevy into `libanilla_android.so`.
 //! - Resolve the writable external app directory (`/Android/data/<pkg>/files`) via
 //!   `bevy::android::ANDROID_APP`, set `BENILLA_HOME` and `WOW_INSTALL`, and create the expected
 //!   folders (`WoW/`, `benilla-config/`) on first launch.
 //! - Write on-device diagnostics, GPU/BC/FPS/RSS telemetry, lifecycle transitions, and panic
 //!   reports to `benilla-config/android-boot.log` so issues can be diagnosed without ADB.
-//! - Load optional `benilla-config/android-env.txt` (`KEY=VALUE` lines) so server host, login
-//!   credentials, and `$WOW_*` tuning knobs can be edited on-device before a touch launcher exists.
-//! - Provide a minimal M2 touch-to-mouse bridge (`touch`) for clicking login/character UI,
-//!   right-click interacting, dragging the camera, and pinch-zooming.
+//! - Load optional `benilla-config/android-env.txt` (`KEY=VALUE` lines, UTF-8 BOM safe).
+//! - Provide M3 mobile controls: procedural 2D touch HUD (floating joystick, jump/interact/target/
+//!   skills 1..4/auto-run/vehicle-exit/3.3.5a radial menu), multi-touch camera steering & pinch
+//!   zoom, Android soft keyboard (IME) bridge, and 4-layer Bluetooth/USB gamepad support.
 
+mod gamepad;
+mod hud;
+mod hud_art;
+mod ime;
 mod telemetry;
 mod touch;
 
@@ -40,7 +44,13 @@ pub fn main() {
             ..Default::default()
         },
         |app| {
-            app.add_plugins((telemetry::TelemetryPlugin, touch::TouchPlugin));
+            app.add_plugins((
+                telemetry::TelemetryPlugin,
+                touch::TouchPlugin,
+                hud::TouchHudPlugin,
+                ime::ImePlugin,
+                gamepad::GamepadBridgePlugin,
+            ));
         },
     );
 
@@ -140,7 +150,7 @@ fn prepare_android_environment() {
 
     apply_mobile_defaults();
     append_boot_log(&format!(
-        "rust: launching benilla_app (WOW_INSTALL={:?} WOW_HOST={:?} WOW_MSAA={:?} WOW_FARCLIP={:?} WOW_RENDER_SCALE={:?} WOW_BASE_MIP={:?} WOW_TEX_MAX_DIM={:?} ANILLA_M2_TOUCH={:?})",
+        "rust: launching benilla_app (WOW_INSTALL={:?} WOW_HOST={:?} WOW_MSAA={:?} WOW_FARCLIP={:?} WOW_RENDER_SCALE={:?} WOW_BASE_MIP={:?} WOW_TEX_MAX_DIM={:?} ANILLA_TOUCH={:?} ANILLA_GAMEPAD={:?})",
         std::env::var_os("WOW_INSTALL"),
         std::env::var_os("WOW_HOST"),
         std::env::var_os("WOW_MSAA"),
@@ -148,7 +158,8 @@ fn prepare_android_environment() {
         std::env::var_os("WOW_RENDER_SCALE"),
         std::env::var_os("WOW_BASE_MIP"),
         std::env::var_os("WOW_TEX_MAX_DIM"),
-        std::env::var_os("ANILLA_M2_TOUCH"),
+        std::env::var_os("ANILLA_TOUCH"),
+        std::env::var_os("ANILLA_GAMEPAD"),
     ));
 
     fn detect_install_root(root: &Path, wow_dir: &Path) -> Option<PathBuf> {
@@ -164,7 +175,10 @@ fn prepare_android_environment() {
 
 #[cfg(target_os = "android")]
 fn apply_mobile_defaults() {
-    // Conservative M1/M2 mobile defaults to prevent Adreno/Mali GPU panics (MSAA / shadow maps)
+    // Silence noisy Android `bevy_winit` unsupported desktop cursor-position logs by default
+    // while still honoring user-provided `RUST_LOG` in `android-env.txt`.
+    set_env_default("RUST_LOG", "info,wgpu=error,naga=warn,bevy_winit=off");
+    // Conservative mobile defaults to prevent Adreno/Mali GPU panics (MSAA / shadow maps)
     // and reduce RAM pressure on busy cities like Dalaran.
     set_env_default("WOW_MSAA", "1");
     set_env_default("WOW_EXT_SHADOW", "0");
@@ -187,7 +201,7 @@ fn ensure_sample_env_file(path: &std::path::Path) {
         return;
     }
     let sample = "\
-# aNilla-wotlk (Android M2) 启动参数配置
+# aNilla-wotlk (Android M3) 启动参数配置
 # 取消对应行首的 # 即可生效，修改后完全关闭并重新打开 App：
 #
 # WOW_HOST=192.168.1.100:3724
@@ -205,8 +219,10 @@ fn ensure_sample_env_file(path: &std::path::Path) {
 # WOW_BASE_MIP=0
 # WOW_TEX_MAX_DIM=512
 #
-# 基础触控桥接（1=开启单指点击/长按右键/滑动转视角/双指缩放，0=关闭仅用键鼠）：
-# ANILLA_M2_TOUCH=1
+# M3 触控 HUD 与蓝牙手柄开关（1=开启，0=关闭）：
+# ANILLA_TOUCH=1
+# ANILLA_TOUCH_INSET_X=34
+# ANILLA_GAMEPAD=1
 ";
     let _ = std::fs::write(path, sample);
 }

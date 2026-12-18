@@ -47,21 +47,56 @@ pub(crate) struct CharSelectPlugin {
     pub(crate) start: ClientState,
 }
 
+/// Read-only snapshot of client session state for mobile touch HUD, IME, and gamepad overlays.
+#[derive(Resource, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MobileClientState {
+    pub in_world: bool,
+    pub loading: bool,
+    pub typing: bool,
+    pub over_ui: bool,
+    pub autorun: bool,
+    pub in_vehicle: bool,
+}
+
 /// Mirror the session's screen onto the engine's one-bit "is there a world" fact, in one place so
 /// no transition can forget it.
 pub(crate) fn publish_world_live(
     state: Res<State<ClientState>>,
     mut live: ResMut<benilla_world::schedule::WorldLive>,
+    mut mobile: Option<ResMut<MobileClientState>>,
+    cover: Option<Res<crate::loading_screen::LoadingScreen>>,
+    capture: Option<Res<crate::ui_script::UiKeyboardCapture>>,
+    hover: Option<Res<crate::ui_script::PlayerUiHover>>,
+    player: Option<Res<crate::player::Player>>,
+    mover: Option<Res<crate::vehicle::MoverGlobal>>,
+    self_guid: Option<Res<crate::net::SelfGuid>>,
 ) {
-    let now = benilla_world::schedule::WorldLive(*state.get() == ClientState::InWorld);
+    let in_world = *state.get() == ClientState::InWorld;
+    let now = benilla_world::schedule::WorldLive(in_world);
     if *live != now {
         *live = now;
+    }
+    if let Some(mut mobile) = mobile {
+        let next = MobileClientState {
+            in_world,
+            loading: cover.is_some_and(|c| c.covering()),
+            typing: capture.is_some_and(|c| c.typing),
+            over_ui: hover.is_some_and(|h| h.0.is_some()),
+            autorun: player.is_some_and(|p| p.autorun),
+            in_vehicle: mover.is_some_and(|m| {
+                m.0 != 0 && self_guid.as_deref().and_then(|s| s.0) != Some(m.0)
+            }),
+        };
+        if *mobile != next {
+            *mobile = next;
+        }
     }
 }
 
 impl Plugin for CharSelectPlugin {
     fn build(&self, app: &mut App) {
         app.insert_state(self.start)
+            .init_resource::<MobileClientState>()
             .add_message::<WorldEntryCommitted>()
             .configure_sets(Update, InWorldGated.run_if(in_state(ClientState::InWorld)))
             .init_resource::<Roster>()

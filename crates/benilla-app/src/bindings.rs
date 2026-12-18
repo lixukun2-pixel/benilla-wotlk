@@ -136,6 +136,45 @@ pub(crate) struct BindingsState {
     keep_smoothing: bool,
 }
 
+/// Synthetic binding command queue for mobile touch HUD and gamepad overlays.
+///
+/// Drained inside [`latch_and_dispatch`] so every synthetic press/release/tap runs through the
+/// real `Bindings.xml` and `UiScript::execute_binding` pipeline alongside physical inputs.
+#[derive(Resource, Default)]
+pub struct SynthBindings {
+    ops: Vec<SynthOp>,
+}
+
+#[derive(Clone, Debug)]
+enum SynthOp {
+    Press(String),
+    Release(String),
+    Tap(String),
+    ReleaseAll,
+}
+
+impl SynthBindings {
+    /// Press and hold a `Bindings.xml` command until [`Self::release`] or [`Self::release_all`].
+    pub fn press(&mut self, command: impl Into<String>) {
+        self.ops.push(SynthOp::Press(command.into()));
+    }
+
+    /// Release a previously pressed synthetic binding command (`runOnUp` runs with `"up"`).
+    pub fn release(&mut self, command: impl Into<String>) {
+        self.ops.push(SynthOp::Release(command.into()));
+    }
+
+    /// Fire a one-shot `Bindings.xml` command (`"down"` followed by `"up"` in the same frame).
+    pub fn tap(&mut self, command: impl Into<String>) {
+        self.ops.push(SynthOp::Tap(command.into()));
+    }
+
+    /// Release every currently latched synthetic binding (e.g. on OS suspend or world exit).
+    pub fn release_all(&mut self) {
+        self.ops.push(SynthOp::ReleaseAll);
+    }
+}
+
 /// The physical input a latch waits on: a keyboard key by its code, not its name, so its release
 /// ends the latch whatever the layout names it by then.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -143,6 +182,8 @@ enum Held {
     Key(KeyCode),
     Mouse(MouseButton),
     Wheel,
+    /// Synthetic hold driven by [`SynthBindings`] (touch HUD / gamepad); released explicitly.
+    Synth,
 }
 
 impl BindingsState {
@@ -211,6 +252,7 @@ impl Plugin for BindingsPlugin {
         app.add_plugins(layout::plugin)
             .init_resource::<BindingDispatch>()
             .init_resource::<BindingsState>()
+            .init_resource::<SynthBindings>()
             .add_systems(
                 Update,
                 (
@@ -417,6 +459,7 @@ pub(crate) struct DispatchInputs<'w, 's> {
     over_ui: Res<'w, PointerOverUiPanel>,
     dispatch: ResMut<'w, BindingDispatch>,
     state: ResMut<'w, BindingsState>,
+    synth: Option<ResMut<'w, SynthBindings>>,
     focus_lost: MessageReader<'w, 's, bevy::input::keyboard::KeyboardFocusLost>,
     cover: Option<Res<'w, crate::loading_screen::LoadingScreen>>,
 }
@@ -507,10 +550,12 @@ pub(crate) fn latch_and_dispatch(
     // whose up-half runs the Stop.
     if p.cover.as_ref().is_some_and(|c| c.covering()) {
         p.state.held.clear();
+        release!(Held::Synth);
     } else if p.focus_lost.read().count() > 0 {
         p.state
             .held
             .retain(|&i| matches!(i, Input::TurnOrAction | Input::CameraOrSelectOrMove));
+        release!(Held::Synth);
     }
     if let Some(s) = script.as_mut() {
         // The word the verbs' change tests read as this pass's bodies move it (`0x5fa170`).
@@ -655,6 +700,50 @@ pub(crate) fn latch_and_dispatch(
         }
     }
 
+    // ── Synthetic bindings (touch HUD / gamepad) ── run through the same `execute_binding` seam
+    // as keyboard chords; releases always unwind even while typing so nothing gets stuck.
+    let synth_ops: Vec<SynthOp> = p
+        .synth
+        .as_mut()
+        .map(|s| std::mem::take(&mut s.ops))
+        .unwrap_or_default();
+    for op in synth_ops {
+        match op {
+            SynthOp::Press(command) => {
+                if typing
+                    || p.state
+                        .latched
+                        .iter()
+                        .any(|(k, c)| *k == Held::Synth && c == &command)
+                {
+                    continue;
+                }
+                press!(command, Held::Synth);
+            }
+            SynthOp::Release(command) => {
+                if let Some(idx) = p
+                    .state
+                    .latched
+                    .iter()
+                    .position(|(k, c)| *k == Held::Synth && c == &command)
+                {
+                    let (_, cmd) = p.state.latched.remove(idx);
+                    run!(&cmd, false);
+                }
+            }
+            SynthOp::Tap(command) => {
+                if typing {
+                    continue;
+                }
+                run!(&command, true);
+                run!(&command, false);
+            }
+            SynthOp::ReleaseAll => {
+                release!(Held::Synth);
+            }
+        }
+    }
+
     // ── The stuck-latch sweep ── a release the window never saw: a latch whose base key reads up
     // unlatches now and runs its up-half. The reference's two bulk clears land here too, since
     // bevy zeroes `ButtonInput` for both (see the clears above). UI keyboard focus never reaches
@@ -698,6 +787,8 @@ fn physically_down(
         Held::Mouse(b) => buttons.pressed(b),
         // A notch is a press and a release in one frame; it is never "held".
         Held::Wheel => false,
+        // Synthetic holds stay latched until explicitly released (or cleared on cover/focus loss).
+        Held::Synth => true,
     }
 }
 

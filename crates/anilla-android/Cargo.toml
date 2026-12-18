@@ -18,6 +18,7 @@ default = []
 dev = ["benilla-app/dev"]
 
 [dependencies]
+anilla-core = { path = "../anilla-core" }
 benilla-app = { path = "../benilla-app", default-features = false }
 benilla-assets = { path = "../benilla-assets", default-features = false }
 bevy.workspace = true

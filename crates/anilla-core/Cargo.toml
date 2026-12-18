@@ -1,0 +1,11 @@
+[package]
+name = "anilla-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure-Rust mobile touch HUD layout, multi-touch gesture router, and 4-layer gamepad mapper for aNilla-WotLK (3.3.5a)"
+
+[lints]
+workspace = true
+
+[dependencies]

@@ -1,0 +1,13 @@
+//! Pure-Rust mobile controls core for `aNilla-WotLK` (WoW 3.3.5a).
+//!
+//! Zero Bevy dependencies so layout math, multi-touch gesture arbitration, and 4-layer gamepad
+//! mapping stay fast to test and cleanly decoupled from the rendering/platform shell.
+
+pub mod bindings;
+pub mod gamepad;
+pub mod gesture;
+pub mod layout;
+
+pub use gamepad::{GamepadMapper, PadAction, PadButton, PadLayer, PadSnapshot};
+pub use gesture::{ClientSnapshot, MouseBtn, StickVisual, TouchAction, TouchEventPhase, TouchRouter};
+pub use layout::{ButtonSpec, ButtonTone, HudButtonId, HudMode, Point, SafeInsets};

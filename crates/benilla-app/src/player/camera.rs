@@ -1305,22 +1305,31 @@ fn disengage_look(rig: &mut CameraControl, window: &mut Window, cursor_opts: &mu
     let stash = rig.cursor_stash.take();
     if !std::mem::take(&mut rig.cursor_released) {
         release_cursor(cursor_opts);
+        #[cfg(not(target_os = "android"))]
         if let Some(pos) = stash {
             window.set_cursor_position(Some(pos));
         }
+        #[cfg(target_os = "android")]
+        let _ = (window, stash);
     }
 }
 
 /// Stash the cursor, then lock and hide it for the session.
 fn take_cursor(rig: &mut CameraControl, window: &Window, cursor_opts: &mut CursorOptions) {
     rig.cursor_stash = window.cursor_position();
-    cursor_opts.grab_mode = CursorGrabMode::Locked;
+    #[cfg(not(target_os = "android"))]
+    {
+        cursor_opts.grab_mode = CursorGrabMode::Locked;
+    }
     cursor_opts.visible = false;
 }
 
 /// Unlock and show the cursor; on macOS hiding is the cursor subsystem's job.
 fn release_cursor(cursor_opts: &mut CursorOptions) {
-    cursor_opts.grab_mode = CursorGrabMode::None;
+    #[cfg(not(target_os = "android"))]
+    {
+        cursor_opts.grab_mode = CursorGrabMode::None;
+    }
     cursor_opts.visible = true;
 }
 

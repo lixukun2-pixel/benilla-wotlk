@@ -91,8 +91,17 @@ const VERDICTS: &[(&str, Verdict)] = &[
              UI system reads TouchInput directly",
         ),
     ),
+    (
+        "Ime",
+        Open(
+            "translated into KeyboardInput before InputSystems by anilla-android::ime, after \
+             which the loading cover swallows all resulting KeyboardInput in CoverInput; no game \
+             or UI system reads Ime directly",
+        ),
+    ),
     // ── Not input at all ────────────────────────────────────────────────────────────────────
     ("ButtonState", Plumbing),
+    ("NativeKeyCode", Plumbing),
     ("TouchPhase", Plumbing),
     // Cursor outputs benilla writes; nothing arrives through them.
     ("CursorGrabMode", Plumbing),

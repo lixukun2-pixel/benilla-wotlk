@@ -745,7 +745,7 @@ fn report_output(w: mixer::OutputWindow, peak_load: f32) {
         );
     } else if w.lead_min_ms.is_some_and(|l| l < 0.0)
         || w.io_wall_max_ms > w.cycle_ms * 0.5
-        || w.gap_max_ms > w.cycle_ms * 1.5
+        || w.gap_max_ms > w.cycle_ms * if cfg!(target_os = "android") { 4.5 } else { 1.5 }
     {
         warn!("audio: IO cycle strain without an overload — {shape}");
     } else {
