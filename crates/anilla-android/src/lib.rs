@@ -1,16 +1,19 @@
 //! Android `GameActivity` entry point for `benilla-wotlk` (WoW 3.3.5a, build 12340).
 //!
-//! Responsibilities in M1:
+//! Responsibilities in M1/M2:
 //! - Expose `#[bevy_main]` so `GameActivity` boots Bevy into `libanilla_android.so`.
 //! - Resolve the writable external app directory (`/Android/data/<pkg>/files`) via
 //!   `bevy::android::ANDROID_APP`, set `BENILLA_HOME` and `WOW_INSTALL`, and create the expected
 //!   folders (`WoW/`, `benilla-config/`) on first launch.
-//! - Write on-device diagnostics and panic reports to `benilla-config/android-boot.log` so startup
-//!   issues can be diagnosed straight from the phone's file manager without ADB.
+//! - Write on-device diagnostics, GPU/BC/FPS/RSS telemetry, lifecycle transitions, and panic
+//!   reports to `benilla-config/android-boot.log` so issues can be diagnosed without ADB.
 //! - Load optional `benilla-config/android-env.txt` (`KEY=VALUE` lines) so server host, login
 //!   credentials, and `$WOW_*` tuning knobs can be edited on-device before a touch launcher exists.
-//! - Apply safe mobile graphics defaults (MSAA off, exterior shadows off, reduced clutter/farclip,
-//!   0.75 render scale) unless overridden in `android-env.txt`.
+//! - Provide a minimal M2 touch-to-mouse bridge (`touch`) for clicking login/character UI,
+//!   right-click interacting, dragging the camera, and pinch-zooming.
+
+mod telemetry;
+mod touch;
 
 use benilla_app::BuildId;
 use bevy::prelude::*;
@@ -37,11 +40,10 @@ pub fn main() {
             ..Default::default()
         },
         |app| {
-            app.add_plugins(AndroidM1Plugin);
+            app.add_plugins((telemetry::TelemetryPlugin, touch::TouchPlugin));
         },
     );
 
-    #[cfg(target_os = "android")]
     append_boot_log(&format!("rust: benilla_app::run_with returned {exit:?}"));
 
     if !matches!(exit, benilla_app::AppExit::Success) {
@@ -49,37 +51,26 @@ pub fn main() {
     }
 }
 
-/// Minimal M1 Bevy plugin: observes Android lifecycle transitions and logs diagnostics.
-struct AndroidM1Plugin;
-
-impl Plugin for AndroidM1Plugin {
-    fn build(&self, app: &mut App) {
-        app.add_systems(Update, log_android_lifecycle);
-    }
-}
-
-fn log_android_lifecycle(mut events: MessageReader<bevy::window::AppLifecycle>) {
-    for ev in events.read() {
-        info!("anilla-android: lifecycle -> {ev:?}");
-    }
-}
-
 #[cfg(target_os = "android")]
 static BOOT_LOG_PATH: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
 
-#[cfg(target_os = "android")]
-fn append_boot_log(line: &str) {
-    use std::io::Write;
-    let Some(path) = BOOT_LOG_PATH.get() else {
-        return;
-    };
-    if let Ok(mut f) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
+pub(crate) fn append_boot_log(line: &str) {
+    #[cfg(target_os = "android")]
     {
-        let _ = writeln!(f, "{line}");
+        use std::io::Write;
+        let Some(path) = BOOT_LOG_PATH.get() else {
+            return;
+        };
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+        {
+            let _ = writeln!(f, "{line}");
+        }
     }
+    #[cfg(not(target_os = "android"))]
+    let _ = line;
 }
 
 #[cfg(target_os = "android")]
@@ -149,12 +140,15 @@ fn prepare_android_environment() {
 
     apply_mobile_defaults();
     append_boot_log(&format!(
-        "rust: launching benilla_app (WOW_INSTALL={:?} WOW_HOST={:?} WOW_MSAA={:?} WOW_FARCLIP={:?} WOW_RENDER_SCALE={:?})",
+        "rust: launching benilla_app (WOW_INSTALL={:?} WOW_HOST={:?} WOW_MSAA={:?} WOW_FARCLIP={:?} WOW_RENDER_SCALE={:?} WOW_BASE_MIP={:?} WOW_TEX_MAX_DIM={:?} ANILLA_M2_TOUCH={:?})",
         std::env::var_os("WOW_INSTALL"),
         std::env::var_os("WOW_HOST"),
         std::env::var_os("WOW_MSAA"),
         std::env::var_os("WOW_FARCLIP"),
         std::env::var_os("WOW_RENDER_SCALE"),
+        std::env::var_os("WOW_BASE_MIP"),
+        std::env::var_os("WOW_TEX_MAX_DIM"),
+        std::env::var_os("ANILLA_M2_TOUCH"),
     ));
 
     fn detect_install_root(root: &Path, wow_dir: &Path) -> Option<PathBuf> {
@@ -170,8 +164,8 @@ fn prepare_android_environment() {
 
 #[cfg(target_os = "android")]
 fn apply_mobile_defaults() {
-    // Conservative M1 mobile defaults to prevent Adreno/Mali GPU panics (MSAA / shadow maps) and
-    // reduce RAM pressure while BLP textures software-decode to RGBA8.
+    // Conservative M1/M2 mobile defaults to prevent Adreno/Mali GPU panics (MSAA / shadow maps)
+    // and reduce RAM pressure on busy cities like Dalaran.
     set_env_default("WOW_MSAA", "1");
     set_env_default("WOW_EXT_SHADOW", "0");
     set_env_default("WOW_CLUTTER_DENSITY", "0");
@@ -193,7 +187,7 @@ fn ensure_sample_env_file(path: &std::path::Path) {
         return;
     }
     let sample = "\
-# aNilla-wotlk (Android M1) 启动参数配置
+# aNilla-wotlk (Android M2) 启动参数配置
 # 取消对应行首的 # 即可生效，修改后完全关闭并重新打开 App：
 #
 # WOW_HOST=192.168.1.100:3724
@@ -208,6 +202,11 @@ fn ensure_sample_env_file(path: &std::path::Path) {
 # WOW_FARCLIP=350
 # WOW_RENDER_SCALE=0.75
 # WOW_TEXTURE_FILTERING=0
+# WOW_BASE_MIP=0
+# WOW_TEX_MAX_DIM=512
+#
+# 基础触控桥接（1=开启单指点击/长按右键/滑动转视角/双指缩放，0=关闭仅用键鼠）：
+# ANILLA_M2_TOUCH=1
 ";
     let _ = std::fs::write(path, sample);
 }

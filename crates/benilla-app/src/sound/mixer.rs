@@ -238,6 +238,13 @@ impl Mixer {
         }
     }
 
+    /// Suspend or resume hardware audio output across OS background transitions (e.g. Android).
+    pub(crate) fn set_suspended(&mut self, suspended: bool) {
+        for event in self.manager.backend_mut().set_suspended(suspended) {
+            self.report(event);
+        }
+    }
+
     /// Whether the chosen device was lost for the system default since the last call.
     pub(crate) fn take_fell_back(&mut self) -> bool {
         std::mem::take(&mut self.fell_back)

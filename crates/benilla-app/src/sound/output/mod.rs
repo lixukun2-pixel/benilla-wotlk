@@ -296,6 +296,9 @@ pub(super) struct OutputBackend {
     overloads_seen: u64,
     /// Errors the report counts: stream lost / open failed, since launch.
     stream_errors: u64,
+    /// True while the host OS has suspended the app (e.g. Android backgrounding); the audio
+    /// stream stays closed and is not reopened until resumed.
+    suspended: bool,
 }
 
 impl Backend for OutputBackend {
@@ -328,6 +331,7 @@ impl Backend for OutputBackend {
                 pending,
                 overloads_seen: 0,
                 stream_errors: 0,
+                suspended: false,
             },
             sample_rate,
         ))
@@ -414,20 +418,22 @@ impl OutputBackend {
                 self.settings.device = None;
             }
         }
-        if let Stage::Idle { since, .. } = &self.stage {
-            if since.elapsed() >= REOPEN_EVERY {
-                match chosen(self.settings.device.as_deref()) {
-                    Ok(device) => {
-                        if let Some(event) = self.open(device) {
-                            events.push(event);
+        if !self.suspended {
+            if let Stage::Idle { since, .. } = &self.stage {
+                if since.elapsed() >= REOPEN_EVERY {
+                    match chosen(self.settings.device.as_deref()) {
+                        Ok(device) => {
+                            if let Some(event) = self.open(device) {
+                                events.push(event);
+                            }
                         }
-                    }
-                    Err(e) => {
-                        if let Stage::Idle { since, .. } = &mut self.stage {
-                            *since = Instant::now();
+                        Err(e) => {
+                            if let Stage::Idle { since, .. } = &mut self.stage {
+                                *since = Instant::now();
+                            }
+                            self.stream_errors += 1;
+                            events.push(Event::OpenFailed(format!("{e:#}")));
                         }
-                        self.stream_errors += 1;
-                        events.push(Event::OpenFailed(format!("{e:#}")));
                     }
                 }
             }
@@ -449,6 +455,28 @@ impl OutputBackend {
             }
         }
         if let Stage::Idle { since, .. } = &mut self.stage {
+            *since = Instant::now() - REOPEN_EVERY;
+        }
+        events
+    }
+
+    /// Suspend or resume hardware output (used on Android when backgrounded/foregrounded):
+    /// suspending closes the running stream to release audio focus and stop background playback;
+    /// resuming triggers an immediate reopen on the next [`Self::service`] call.
+    pub(super) fn set_suspended(&mut self, suspended: bool) -> Vec<Event> {
+        if self.suspended == suspended {
+            return Vec::new();
+        }
+        self.suspended = suspended;
+        let mut events = Vec::new();
+        if suspended {
+            if matches!(self.stage, Stage::Running { .. }) {
+                if let Err(e) = self.close() {
+                    self.stage = Stage::Dead;
+                    events.push(Event::Dead(format!("{e:#}")));
+                }
+            }
+        } else if let Stage::Idle { since, .. } = &mut self.stage {
             *since = Instant::now() - REOPEN_EVERY;
         }
         events

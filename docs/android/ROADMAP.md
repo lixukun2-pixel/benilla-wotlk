@@ -21,11 +21,12 @@
 - [x] 配置 `.github/workflows/android-apk.yml` 与 `scripts/android/build-apk.{sh,ps1}`
 - [x] **真机验收**：GitHub Actions 产出 APK，小米 14（SM8650 / Adreno 750 / Vulkan + 原生 BC 贴图 / Oboe 音频）安装并点亮 3.3.5a 简体中文登录界面；Android 端兼容跳过国服 `alternate.MPQ` 防止黑屏
 
-### M2：真机 Vulkan 渲染、音频与防 OOM 达标
-- [ ] 在骁龙（Adreno）与天玑（Mali）真机排查 20 个 WGSL 着色器的 `wgpu` 限制与驱动差异
-- [ ] 接入 `AppLifecycle::Suspended / Running` 暂停与恢复 Kira/Oboe 音频流及 Surface 重建
-- [ ] 在 `benilla-assets` 中增加移动端强制 `baseMip = 1` 环境变量或预设（将 RGBA8 解码贴图内存压降 75%）
-- [ ] 外接蓝牙键鼠登录 AzerothCore 3.3.5a，完成艾尔文森林与达拉然 15 分钟稳定性实测
+### M2：真机 Vulkan 渲染、音频与防 OOM 达标（开发中，已完成核心实现待真机验收）
+- [x] 接入 `AppLifecycle::Suspended / Running` 在切后台时彻底关闭 Oboe/cpal 硬件流释放音频焦点、回前台自动重开
+- [x] 在 `benilla-assets` 中增加 `$WOW_BASE_MIP`、`$WOW_TEX_MAX_DIM` 会话参数及 Android 无 BC 机型自动丢弃 mip 0（压降 75% 软件解码显存与 CPU）
+- [x] 在 `anilla-android` 中新增真机运行遥测（GPU/Vulkan 限制/BC 状态 + 每 15 秒 FPS、帧耗时与 `VmRSS` 写入 `android-boot.log`）
+- [x] 新增 M2 极简触控桥接（单指轻点左键、长按右键、滑动左键拖拽/转视角、双指捏合滚轮缩放，与蓝牙键鼠共存）
+- [ ] **真机验收**：连接 AzerothCore 3.3.5a 进入艾尔文森林与达拉然，验收 15 分钟稳定性、切后台音频挂起恢复与 `android-boot.log` 帧率/内存曲线；排查真机着色器或驱动差异
 
 ### M3：移植 `iNilla` 触控 HUD + 手柄支持（真·脱离键鼠可玩）
 - [ ] 移植 `anilla-core` 手势引擎与 4 层手柄映射，对接 Bevy `TouchInput` 与 Android 手柄（`GilrsPlugin` / `MotionEvent`）

@@ -76,8 +76,24 @@ const VERDICTS: &[(&str, Verdict)] = &[
              window would warp it back in. Draining it would blind the gate to its own signal.",
         ),
     ),
+    (
+        "AppLifecycle",
+        Open(
+            "OS lifecycle transitions (Android background suspend/resume), not player input: \
+             audio must suspend and touch gestures must unwind even while a load covers the frame",
+        ),
+    ),
+    (
+        "TouchInput",
+        Open(
+            "translated into mouse channels before InputSystems by anilla-android::touch, after \
+             which the loading cover swallows all resulting mouse input in CoverInput; no game or \
+             UI system reads TouchInput directly",
+        ),
+    ),
     // ── Not input at all ────────────────────────────────────────────────────────────────────
     ("ButtonState", Plumbing),
+    ("TouchPhase", Plumbing),
     // Cursor outputs benilla writes; nothing arrives through them.
     ("CursorGrabMode", Plumbing),
     ("CursorIcon", Plumbing),

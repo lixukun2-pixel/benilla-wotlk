@@ -48,8 +48,9 @@ pub struct TexFilterSetting {
 }
 
 impl Default for TexFilterSetting {
-    /// A fresh install: trilinear, every mip. `$WOW_TEXTURE_FILTERING` (0 to 5) overrides the mode
-    /// for the session only, like `$WOW_MSAA`, so an A/B never sticks in `config.toml`.
+    /// A fresh install: trilinear, every mip. `$WOW_TEXTURE_FILTERING` (0 to 5) and `$WOW_BASE_MIP`
+    /// (0 or 1) override for the session only, like `$WOW_MSAA`, so an A/B never sticks in
+    /// `config.toml`.
     fn default() -> Self {
         Self {
             mode: std::env::var("WOW_TEXTURE_FILTERING")
@@ -57,7 +58,10 @@ impl Default for TexFilterSetting {
                 .and_then(|v| v.parse::<u8>().ok())
                 .filter(|m| TEXTURE_FILTERING_RANGE.contains(m))
                 .unwrap_or(1),
-            base_mip: 0,
+            base_mip: std::env::var("WOW_BASE_MIP")
+                .ok()
+                .and_then(|v| v.parse::<u8>().ok())
+                .map_or(0, |m| m.min(1)),
         }
     }
 }
@@ -228,7 +232,9 @@ mod tests {
     /// skips the test.
     #[test]
     fn what_ships_is_trilinear_with_anisotropy_off() {
-        if std::env::var_os("WOW_TEXTURE_FILTERING").is_some() {
+        if std::env::var_os("WOW_TEXTURE_FILTERING").is_some()
+            || std::env::var_os("WOW_BASE_MIP").is_some()
+        {
             return;
         }
         let shipped = TexFilterSetting::default();

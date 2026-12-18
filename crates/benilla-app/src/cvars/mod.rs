@@ -740,6 +740,10 @@ fn session_values(world: &World) -> Vec<(&'static str, Option<String>)> {
         let v = world.get_resource::<benilla_assets::TexFilterSetting>();
         out.push(("textureFilteringMode", v.map(|t| t.mode.to_string())));
     }
+    if set("WOW_BASE_MIP") {
+        let v = world.get_resource::<benilla_assets::TexFilterSetting>();
+        out.push(("baseMip", v.map(|t| t.base_mip.to_string())));
+    }
     // `$WOW_WIN`, a capture scenario or an instrumented run owns the window geometry.
     if crate::video::windowed_env() {
         let v = world.get_resource::<crate::video::VideoConfig>();

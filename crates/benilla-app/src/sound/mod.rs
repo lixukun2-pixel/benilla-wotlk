@@ -225,9 +225,41 @@ fn apply_focus_gate(
     mut out: NonSendMut<SoundOutput>,
     config: Res<SoundConfig>,
     windows: Query<&Window, With<bevy::window::PrimaryWindow>>,
+    lifecycle: Option<Res<Messages<bevy::window::AppLifecycle>>>,
+    mut lifecycle_cursor: Local<bevy::ecs::message::MessageCursor<bevy::window::AppLifecycle>>,
+    mut suspended: Local<bool>,
     mut last: Local<Option<bool>>,
 ) {
-    let open = config.background_sound || windows.single().map_or(true, |w| w.focused);
+    let mut suspend_changed = false;
+    if let Some(messages) = lifecycle.as_deref() {
+        for ev in lifecycle_cursor.read(messages) {
+            match ev {
+                bevy::window::AppLifecycle::WillSuspend | bevy::window::AppLifecycle::Suspended => {
+                    if !*suspended {
+                        *suspended = true;
+                        suspend_changed = true;
+                    }
+                }
+                bevy::window::AppLifecycle::Running => {
+                    if *suspended {
+                        *suspended = false;
+                        suspend_changed = true;
+                    }
+                }
+                bevy::window::AppLifecycle::Idle | bevy::window::AppLifecycle::WillResume => {}
+            }
+        }
+    }
+    if suspend_changed {
+        if let Some(mixer) = out.mixer.as_mut() {
+            mixer.set_suspended(*suspended);
+        }
+        info!(
+            "audio: OS lifecycle -> {}",
+            if *suspended { "suspended" } else { "resumed" }
+        );
+    }
+    let open = !*suspended && (config.background_sound || windows.single().map_or(true, |w| w.focused));
     if *last == Some(open) {
         return;
     }

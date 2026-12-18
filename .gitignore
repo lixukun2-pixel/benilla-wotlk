@@ -48,6 +48,7 @@ __pycache__/
 /dist/
 
 # --- Android M1 build artifacts (aNilla-wotlk) ---
+/*.apk
 /android/.gradle/
 /android/build/
 /android/app/build/

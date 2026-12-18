@@ -12,6 +12,19 @@ use bevy::prelude::*;
 use bevy::render::render_resource::TextureFormat;
 
 static BC_SUPPORTED: OnceLock<bool> = OnceLock::new();
+static TEX_MAX_DIM: OnceLock<Option<u32>> = OnceLock::new();
+
+/// Optional `$WOW_TEX_MAX_DIM=<px>` cap (floored at 64): trims leading mip levels before GPU
+/// upload/decode to keep mobile VRAM under control on low-RAM devices.
+pub fn tex_max_dim() -> Option<u32> {
+    *TEX_MAX_DIM.get_or_init(|| {
+        std::env::var("WOW_TEX_MAX_DIM")
+            .ok()
+            .and_then(|v| v.parse::<u32>().ok())
+            .filter(|&d| d > 0)
+            .map(|d| d.max(64))
+    })
+}
 
 /// Publish whether this run's GPU accepts BC, once, from a plugin's `finish()`. A `OnceLock`, not
 /// a resource, because the async loader has no world access; every `finish()` runs before the
@@ -51,6 +64,11 @@ impl Plugin for BlpGpuSupportPlugin {
         } else {
             info!("blp: device reports no BC support — decoding textures to RGBA8");
         }
+        if let Some(cap) = tex_max_dim() {
+            info!("blp: WOW_TEX_MAX_DIM={cap} — trimming world textures to <= {cap}px");
+        } else if cfg!(target_os = "android") && !supported {
+            info!("blp: Android non-BC VRAM guard active — dropping mip 0 on >=256px compressed textures");
+        }
     }
 }
 
@@ -70,7 +88,10 @@ pub struct UploadChain {
 
 /// A BLP's authored mip chain in the best form this GPU takes, with its format: blocks if it can,
 /// pixels if not. Always non-sRGB, so the GPU never linearizes albedo on sample.
-pub fn for_upload(chain: BlpMipChain) -> UploadChain {
+pub fn for_upload(mut chain: BlpMipChain) -> UploadChain {
+    if let Some(cap) = tex_max_dim() {
+        chain.trim_to(cap);
+    }
     if uploadable_as_blocks(&chain) {
         let format = match chain.texels {
             BlpTexels::Bc1 => TextureFormat::Bc1RgbaUnorm,
@@ -80,6 +101,18 @@ pub fn for_upload(chain: BlpMipChain) -> UploadChain {
             BlpTexels::Rgba8Unorm => TextureFormat::Rgba8Unorm,
         };
         return UploadChain { chain, format };
+    }
+    // On Android GPUs without native BC support (e.g. Mali/mid-range), decoding BC1..BC3 to RGBA8
+    // inflates VRAM 4-6x; drop mip 0 on large compressed textures before software decode (~75%
+    // less VRAM and decode CPU) unless the user set an explicit `WOW_TEX_MAX_DIM`.
+    if cfg!(target_os = "android")
+        && tex_max_dim().is_none()
+        && chain.texels.is_block_compressed()
+        && chain.mips.len() > 1
+        && chain.width.max(chain.height) >= 256
+    {
+        let half = (chain.width.max(chain.height) / 2).max(1);
+        chain.trim_to(half);
     }
     // `into_rgba8` is a no-op on pixels and an infallible decode of blocks.
     UploadChain {

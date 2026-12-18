@@ -19,6 +19,7 @@ dev = ["benilla-app/dev"]
 
 [dependencies]
 benilla-app = { path = "../benilla-app", default-features = false }
+benilla-assets = { path = "../benilla-assets", default-features = false }
 bevy.workspace = true
 
 [build-dependencies]
