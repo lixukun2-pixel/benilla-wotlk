@@ -234,8 +234,9 @@ fn load_env_file(path: &std::path::Path) {
     let Ok(text) = std::fs::read_to_string(path) else {
         return;
     };
+    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
     for raw_line in text.lines() {
-        let line = raw_line.trim();
+        let line = raw_line.trim().trim_start_matches('\u{feff}');
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
