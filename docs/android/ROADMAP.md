@@ -21,18 +21,20 @@
 - [x] 配置 `.github/workflows/android-apk.yml` 与 `scripts/android/build-apk.{sh,ps1}`
 - [x] **真机验收**：GitHub Actions 产出 APK，小米 14（SM8650 / Adreno 750 / Vulkan + 原生 BC 贴图 / Oboe 音频）安装并点亮 3.3.5a 简体中文登录界面；Android 端兼容跳过国服 `alternate.MPQ` 防止黑屏
 
-### M2：真机 Vulkan 渲染、音频与防 OOM 达标（开发中，已完成核心实现待真机验收）
+### M2：真机 Vulkan 渲染、音频与防 OOM 达标（已完成并真机验收通过）
 - [x] 接入 `AppLifecycle::Suspended / Running` 在切后台时彻底关闭 Oboe/cpal 硬件流释放音频焦点、回前台自动重开
 - [x] 在 `benilla-assets` 中增加 `$WOW_BASE_MIP`、`$WOW_TEX_MAX_DIM` 会话参数及 Android 无 BC 机型自动丢弃 mip 0（压降 75% 软件解码显存与 CPU）
 - [x] 在 `anilla-android` 中新增真机运行遥测（GPU/Vulkan 限制/BC 状态 + 每 15 秒 FPS、帧耗时与 `VmRSS` 写入 `android-boot.log`）
 - [x] 新增 M2 极简触控桥接（单指轻点左键、长按右键、滑动左键拖拽/转视角、双指捏合滚轮缩放，与蓝牙键鼠共存）
-- [ ] **真机验收**：连接 AzerothCore 3.3.5a 进入艾尔文森林与达拉然，验收 15 分钟稳定性、切后台音频挂起恢复与 `android-boot.log` 帧率/内存曲线；排查真机着色器或驱动差异
+- [x] 固定开发调试签名（`android/debug-signing/`）实现无缝覆盖安装，并兼容跳过 `android-env.txt` 的 UTF-8 BOM 头
+- [x] **真机验收**：小米 14（Adreno 750 / Vulkan + 原生 BC 直传）连接本地 AzerothCore 3.3.5a 进世界稳态 42~53 FPS、VmRSS 收敛 ~2.29 GB、Oboe 0 underrun、切后台音频暂停与回前台不黑屏/保活均验收通过
 
 ### M3：移植 `iNilla` 触控 HUD + 手柄支持（真·脱离键鼠可玩）
 - [ ] 移植 `anilla-core` 手势引擎与 4 层手柄映射，对接 Bevy `TouchInput` 与 Android 手柄（`GilrsPlugin` / `MotionEvent`）
 - [ ] 在 `benilla-app/src/bindings.rs` 增加 `Held::Synth` 接缝，在 `benilla-ui` 增加 `eval_plain`
 - [ ] 补齐 3.3.5a 专属绑定与径向菜单入口（载具动作条与下车、焦点目标、LFG 地下城查找器、成就、坐骑宠物栏）
 - [ ] 接入 Android JNI：系统软键盘 IME（含顶部悬浮聊天条解决横屏遮挡、中文输入法组合提交）、挖孔屏 Safe Area 避让、剪切板与震动反馈
+- [ ] 切后台短期前台保活服务（防止 Android 15+/HyperOS 5 秒 `SOCK_DESTROY` 强杀后台 TCP 连接）与消除 Android 端 `bevy_winit` 光标/抓取日志刷屏
 - [ ] 移植 Wi-Fi 浏览器远程控制台（电脑浏览器实时看日志、跑 Lua、抓截图）
 
 ### M4：极致性能与傻瓜化分发
