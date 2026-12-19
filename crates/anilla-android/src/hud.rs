@@ -10,7 +10,7 @@ use anilla_core::{
     ButtonSpec, ButtonTone, ClientSnapshot, HudButtonId, HudGroup, HudMode, Point, Rect,
 };
 use benilla_app::{MobileClientState, MobileContextKind, MobileHudSnapshot};
-use benilla_assets::AssetSet;
+use benilla_assets::WorldAssets;
 use bevy::camera::visibility::RenderLayers;
 use bevy::camera::{CameraOutputMode, MsaaWriteback};
 use bevy::prelude::*;
@@ -97,7 +97,7 @@ impl HudArtBank {
         micro_crop: bool,
         tone: ButtonTone,
         blue_active: bool,
-        assets: Option<&mut AssetSet>,
+        assets: Option<&mut WorldAssets>,
         images: &mut Assets<Image>,
     ) -> Option<Handle<Image>> {
         let key_path = path.trim().replace('/', "\\").to_ascii_lowercase();
@@ -282,7 +282,7 @@ fn sync_hud_visuals(
     bridge: Option<Res<TouchBridge>>,
     mobile: Option<Res<MobileClientState>>,
     hud_snap: Option<Res<MobileHudSnapshot>>,
-    mut assets: Option<ResMut<AssetSet>>,
+    mut assets: Option<ResMut<WorldAssets>>,
     mut images: ResMut<Assets<Image>>,
     mut bank: ResMut<HudArtBank>,
     windows: Query<&Window, With<PrimaryWindow>>,
@@ -594,7 +594,7 @@ fn resolve_button_visual(
     voice_live: bool,
     hs: Option<&MobileHudSnapshot>,
     bank: &mut HudArtBank,
-    mut assets: Option<&mut AssetSet>,
+    mut assets: Option<&mut WorldAssets>,
     images: &mut Assets<Image>,
 ) -> (Handle<Image>, Color) {
     let mut tint = if is_pressed {
