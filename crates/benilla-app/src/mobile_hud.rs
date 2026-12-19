@@ -1843,25 +1843,35 @@ pub(crate) fn drive_mobile_hud_in_dispatch(world: &mut World) {
 
     for op in ops {
         match op {
-            MobileUiOp::UseAction(slot) if (1..=120).contains(&slot) => {
-                let code = format!("pcall(UseAction, {slot})");
-                let _ = crate::ui_script::safe_world::lend(world, |s| s.run(&code));
+            MobileUiOp::UseAction(slot) => {
+                if (1..=120).contains(&slot) {
+                    let code = format!("pcall(UseAction, {slot})");
+                    let _ = crate::ui_script::safe_world::lend(world, |s| s.run(&code));
+                }
             }
-            MobileUiOp::PlaceAction(slot) if (1..=120).contains(&slot) => {
-                let code = format!("pcall(PlaceAction, {slot})");
-                let _ = crate::ui_script::safe_world::lend(world, |s| s.run(&code));
+            MobileUiOp::PlaceAction(slot) => {
+                if (1..=120).contains(&slot) {
+                    let code = format!("pcall(PlaceAction, {slot})");
+                    let _ = crate::ui_script::safe_world::lend(world, |s| s.run(&code));
+                }
             }
-            MobileUiOp::PickupAction(slot) if (1..=120).contains(&slot) => {
-                let code = format!("pcall(PickupAction, {slot})");
-                let _ = crate::ui_script::safe_world::lend(world, |s| s.run(&code));
+            MobileUiOp::PickupAction(slot) => {
+                if (1..=120).contains(&slot) {
+                    let code = format!("pcall(PickupAction, {slot})");
+                    let _ = crate::ui_script::safe_world::lend(world, |s| s.run(&code));
+                }
             }
-            MobileUiOp::CastPet(slot) if (1..=10).contains(&slot) => {
-                let code = format!("pcall(CastPetAction, {slot})");
-                let _ = crate::ui_script::safe_world::lend(world, |s| s.run(&code));
+            MobileUiOp::CastPet(slot) => {
+                if (1..=10).contains(&slot) {
+                    let code = format!("pcall(CastPetAction, {slot})");
+                    let _ = crate::ui_script::safe_world::lend(world, |s| s.run(&code));
+                }
             }
-            MobileUiOp::TogglePetAutocast(slot) if (1..=10).contains(&slot) => {
-                let code = format!("pcall(TogglePetAutocast, {slot})");
-                let _ = crate::ui_script::safe_world::lend(world, |s| s.run(&code));
+            MobileUiOp::TogglePetAutocast(slot) => {
+                if (1..=10).contains(&slot) {
+                    let code = format!("pcall(TogglePetAutocast, {slot})");
+                    let _ = crate::ui_script::safe_world::lend(world, |s| s.run(&code));
+                }
             }
             MobileUiOp::SelectPet => {
                 let _ = crate::ui_script::safe_world::lend(world, |s| {
