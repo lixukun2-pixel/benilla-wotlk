@@ -180,7 +180,7 @@ fn spawn_hud(
     bank.target_friend = images.add(hud_art::make_target_friend_icon_image());
     bank.jump_icon = images.add(hud_art::make_jump_icon_image());
 
-    let static_specs: [(HudButtonId, &str, ButtonTone); 19] = [
+    let static_specs: [(HudButtonId, &str, ButtonTone); 20] = [
         (HudButtonId::PageHold2, "2", ButtonTone::Gold),
         (HudButtonId::PageHold3, "3", ButtonTone::Gold),
         (HudButtonId::PageHold4, "4", ButtonTone::Gold),
@@ -200,6 +200,7 @@ fn spawn_hud(
         (HudButtonId::EditSnapToggle, "GRID", ButtonTone::Steel),
         (HudButtonId::EditReset, "RST", ButtonTone::Slate),
         (HudButtonId::EditLockSave, "LOCK", ButtonTone::Emerald),
+        (HudButtonId::CinematicEsc, "ESC", ButtonTone::Crimson),
     ];
     for (id, lbl, tone) in static_specs {
         let h = images.add(hud_art::make_button_image(lbl, tone));
@@ -309,6 +310,7 @@ fn sync_hud_visuals(
         has_target: hs.is_some_and(|s| s.has_target),
         cursor_carrying: hs.is_some_and(|s| s.cursor_carrying),
         has_pet: hs.is_some_and(|s| s.has_pet),
+        in_cinematic: m.in_cinematic,
     };
 
     let mode = bridge.router.hud_mode(snap);

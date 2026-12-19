@@ -51,6 +51,7 @@ pub struct ClientSnapshot {
     pub has_target: bool,
     pub cursor_carrying: bool,
     pub has_pet: bool,
+    pub in_cinematic: bool,
 }
 
 /// 常驻左下角摇杆渲染视觉状态。
@@ -97,6 +98,8 @@ pub enum TouchAction {
     FocusChatInput,
     /// 点击底中聊天区小喇叭，直接启动 Android 语音识别并自动发送（绝不弹软键盘）。
     StartVoiceInput,
+    /// 片头过场动画右上角 ESC 跳过。
+    SkipCinematic,
     /// 同步原版框体位置与聊天区展开状态（PlayerFrame / TargetFrame / Minimap / ChatFrame1）。
     SyncStockFrames,
     /// 锁定并持久化保存用户自定义 HUD 布局。
@@ -195,7 +198,9 @@ impl Default for TouchRouter {
 impl TouchRouter {
     /// 当前解析出的 HUD 展示模式。
     pub fn hud_mode(&self, client: ClientSnapshot) -> HudMode {
-        if !client.in_world || client.loading {
+        if client.in_cinematic && !client.loading {
+            HudMode::Cinematic
+        } else if !client.in_world || client.loading {
             HudMode::Glue
         } else if self.edit_mode {
             HudMode::EditLayout
@@ -333,7 +338,7 @@ impl TouchRouter {
         self.last_screen = (screen_w, screen_h);
         self.last_client = client;
 
-        if self.last_in_world && (!client.in_world || client.loading) {
+        if (self.last_in_world && (!client.in_world || client.loading)) || client.in_cinematic {
             self.radial_open = false;
             self.edit_mode = false;
             self.edit_drag = None;
@@ -760,6 +765,9 @@ impl TouchRouter {
             }
             HudButtonId::ChatVoice => {
                 out.push(TouchAction::StartVoiceInput);
+            }
+            HudButtonId::CinematicEsc => {
+                out.push(TouchAction::SkipCinematic);
             }
             other => {
                 if other.is_radial() {

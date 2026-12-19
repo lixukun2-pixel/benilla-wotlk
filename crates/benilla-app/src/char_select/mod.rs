@@ -56,6 +56,7 @@ pub struct MobileClientState {
     pub over_ui: bool,
     pub autorun: bool,
     pub in_vehicle: bool,
+    pub in_cinematic: bool,
 }
 
 /// Mirror the session's screen onto the engine's one-bit "is there a world" fact, in one place so
@@ -70,6 +71,8 @@ pub(crate) fn publish_world_live(
     player: Option<Res<crate::player::Player>>,
     mover: Option<Res<crate::vehicle::MoverGlobal>>,
     self_guid: Option<Res<crate::net::SelfGuid>>,
+    cinematic: Option<Res<crate::cinematic::Cinematic>>,
+    movie: Option<Res<crate::ui_movie::MoviePlaying>>,
 ) {
     let in_world = *state.get() == ClientState::InWorld;
     let now = benilla_world::schedule::WorldLive(in_world);
@@ -86,6 +89,8 @@ pub(crate) fn publish_world_live(
             in_vehicle: mover.is_some_and(|m| {
                 m.0 != 0 && self_guid.as_deref().and_then(|s| s.0) != Some(m.0)
             }),
+            in_cinematic: cinematic.is_some_and(|c| c.in_progress())
+                || movie.is_some_and(|mv| mv.is_playing()),
         };
         if *mobile != next {
             *mobile = next;

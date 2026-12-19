@@ -103,6 +103,8 @@ pub enum HudMode {
     RadialOpen,
     /// 点击眼睛隐藏全部触控 HUD，仅保留贴边斜线眼睛键一键恢复。
     Minimized,
+    /// 新建角色片头过场动画或全屏电影播放中：禁用常规 HUD，仅在右上角显示一颗 ESC 跳过键。
+    Cinematic,
     /// ESC 菜单「编辑 HUD」触发的全屏网格自由拖动模式。
     EditLayout,
 }
@@ -291,6 +293,9 @@ pub enum HudButtonId {
     EditSnapToggle,
     EditReset,
     EditLockSave,
+
+    // ── 片头过场动画专用右上角 ESC 跳过键（仅片头动画内显示，进游戏后隐藏） ──
+    CinematicEsc,
 }
 
 impl HudButtonId {
@@ -335,6 +340,7 @@ impl HudButtonId {
         v.push(Self::EditSnapToggle);
         v.push(Self::EditReset);
         v.push(Self::EditLockSave);
+        v.push(Self::CinematicEsc);
         v
     }
 
@@ -587,6 +593,30 @@ pub fn compute_layout(
     let eye_center = Point::new(corner_x, menu_center.y + 56.0 * s);
 
     if screen_w <= 1.0 || screen_h <= 1.0 || mode == HudMode::Glue {
+        return HudLayout {
+            scale: s,
+            stick,
+            chat_rect,
+            xp_bar_rect,
+            minimap_hit_center,
+            minimap_hit_radius,
+            buttons,
+            edit_boxes,
+        };
+    }
+
+    // ── 片头过场动画态：隐藏全部游戏 HUD，仅在右上角显示一颗 ESC 跳过按钮 ──
+    if mode == HudMode::Cinematic {
+        let esc_r = 28.0 * s;
+        buttons.push(ButtonSpec {
+            id: HudButtonId::CinematicEsc,
+            center: Point::new(
+                screen_w - insets.right - esc_r - 18.0 * s,
+                insets.top + esc_r + 16.0 * s,
+            ),
+            radius: esc_r,
+            tone: ButtonTone::Crimson,
+        });
         return HudLayout {
             scale: s,
             stick,

@@ -190,6 +190,7 @@ fn drive_touch_bridge(
         has_target,
         cursor_carrying,
         has_pet,
+        in_cinematic: m.in_cinematic,
     };
 
     let mut actions = Vec::new();
@@ -317,6 +318,11 @@ fn drive_touch_bridge(
             }
             TouchAction::StartVoiceInput => {
                 voice::trigger_voice_input();
+            }
+            TouchAction::SkipCinematic => {
+                if let Some(q) = ui_queue.as_deref_mut() {
+                    q.skip_cinematic();
+                }
             }
             TouchAction::SyncStockFrames => {
                 need_sync_stock = true;

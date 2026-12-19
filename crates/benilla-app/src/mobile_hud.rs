@@ -134,6 +134,7 @@ enum MobileUiOp {
     TriggerContextMain,
     FocusChatInput,
     SendVoiceChat(String),
+    SkipCinematic,
     SyncStockFrames(StockFrameLayout),
     SetEditModeVisual(bool),
 }
@@ -182,6 +183,11 @@ impl MobileUiQueue {
         if !text.trim().is_empty() {
             self.ops.push(MobileUiOp::SendVoiceChat(text));
         }
+    }
+
+    /// 跳过正在播放的新建角色片头过场动画或全屏电影（调用原版 `StopCinematic` / `GameMovieFinished`）。
+    pub fn skip_cinematic(&mut self) {
+        self.ops.push(MobileUiOp::SkipCinematic);
     }
 
     pub fn sync_stock_frames(&mut self, layout: StockFrameLayout) {
@@ -1144,6 +1150,22 @@ pub(crate) fn drive_mobile_hud_in_dispatch(world: &mut World) {
                     r#"if ANILLA_SEND_VOICE_CHAT then ANILLA_SEND_VOICE_CHAT("{escaped}") end"#
                 );
                 let _ = crate::ui_script::safe_world::lend(world, |s| s.run(&code));
+            }
+            MobileUiOp::SkipCinematic => {
+                let _ = crate::ui_script::safe_world::lend(world, |s| {
+                    s.run(
+                        r#"pcall(function()
+                            if StopCinematic and ((InCinematic and InCinematic()) or (CinematicFrame and CinematicFrame:IsShown())) then
+                                StopCinematic()
+                            end
+                            if MovieFrame and MovieFrame:IsShown() then
+                                if MovieFrame.StopMovie then MovieFrame:StopMovie() end
+                                if GameMovieFinished then GameMovieFinished() end
+                                MovieFrame:Hide()
+                            end
+                        end)"#,
+                    )
+                });
             }
             MobileUiOp::SyncStockFrames(lay) => {
                 apply_stock_frames_lua(world, lay);
