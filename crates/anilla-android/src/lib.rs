@@ -107,6 +107,7 @@ fn prepare_android_environment() {
     let wow_dir = root.join("WoW");
     let _ = fs::create_dir_all(&config_dir);
     let _ = fs::create_dir_all(&wow_dir);
+    let _ = fs::create_dir_all(wow_dir.join("Interface").join("AddOns"));
 
     let _ = BOOT_LOG_PATH.set(config_dir.join("android-boot.log"));
     append_boot_log(&format!(

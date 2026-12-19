@@ -116,13 +116,24 @@ impl Addon {
     /// load record. Each error is logged as it happens and also returned, tagged
     /// `"<Addon>/<file>: <error>"`, for the tests to assert empty.
     fn load(&self, script: &UiScript, toc: &mut Status) -> Vec<String> {
-        // A folder addon runs tainted; the core's and the chain's secure files carry no owner.
-        if matches!(self.source, Source::Dir(_)) {
-            return script.with_addon_owner(&self.name, || {
-                self.load_files_into(script, &self.toc.files, toc)
-            });
+        // A folder addon runs tainted inside a 3.3.5a `(addonName, addonTable)` scope; a chain
+        // `Blizzard_*` addon runs untainted but still receives its own `(addonName, addonTable)`.
+        match self.source {
+            Source::Dir(_) => script.with_addon_env(&self.name, || {
+                script.with_addon_owner(&self.name, || {
+                    self.load_files_into(script, &self.toc.files, toc)
+                })
+            }),
+            Source::Chain
+                if self.name != super::reference_ui::NAME
+                    && self.name != super::reference_ui::GLUE_NAME =>
+            {
+                script.with_addon_env(&self.name, || {
+                    self.load_files_into(script, &self.toc.files, toc)
+                })
+            }
+            Source::Builtin | Source::Chain => self.load_files_into(script, &self.toc.files, toc),
         }
-        self.load_files_into(script, &self.toc.files, toc)
     }
 
     /// [`Addon::load_files_into`] with the load record dropped.

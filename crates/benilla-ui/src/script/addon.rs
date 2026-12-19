@@ -79,6 +79,94 @@ unsafe extern "C" {
 /// The tags `lobject.h`'s owner byte holds, 0 being nobody's.
 const GC_OWNERS: usize = 256;
 
+/// Lua registry key holding the active 3.3.5a addon load stack:
+/// `{ top = N, [1] = { addonName, addonTable }, ... }` so every `.lua` file loaded from a `.toc`,
+/// `<Script file=>`, or nested `LoadAddOn()` receives the addon's shared `(addonName, addonTable)`
+/// varargs (`...`) without storing persistent `mlua` handles in `Model`.
+const REG_ADDON_ENV_STACK: &str = "__benilla_addon_env_stack";
+
+/// Run `f` inside a 3.3.5a addon load scope for `name`, allocating a fresh private table shared
+/// across all `.lua` chunks and FrameXML `<Script>` blocks loaded within `f`. Supports nested
+/// `LoadAddOn` calls and always pops on exit via RAII guard.
+pub(crate) fn with_addon_env_in<R>(lua: &Lua, name: &str, f: impl FnOnce() -> R) -> R {
+    struct PopGuard<'a> {
+        lua: &'a Lua,
+        idx: usize,
+    }
+    impl Drop for PopGuard<'_> {
+        fn drop(&mut self) {
+            if self.idx == 0 {
+                return;
+            }
+            if let Ok(stack) = self
+                .lua
+                .named_registry_value::<mlua::Table>(REG_ADDON_ENV_STACK)
+            {
+                let _ = stack.raw_set(self.idx, Value::Nil);
+                let _ = stack.raw_set("top", self.idx.saturating_sub(1));
+            }
+        }
+    }
+
+    let pushed_idx = (|| -> mlua::Result<usize> {
+        let stack = match lua.named_registry_value::<mlua::Table>(REG_ADDON_ENV_STACK) {
+            Ok(t) => t,
+            Err(_) => {
+                let t = lua.create_table()?;
+                t.raw_set("top", 0usize)?;
+                lua.set_named_registry_value(REG_ADDON_ENV_STACK, t.clone())?;
+                t
+            }
+        };
+        let next = stack.raw_get::<usize>("top").unwrap_or(0) + 1;
+        let entry = lua.create_table()?;
+        let addon_table = lua.create_table()?;
+        entry.raw_set(1, name)?;
+        entry.raw_set(2, addon_table)?;
+        stack.raw_set(next, entry)?;
+        stack.raw_set("top", next)?;
+        Ok(next)
+    })()
+    .unwrap_or(0);
+
+    let _guard = PopGuard {
+        lua,
+        idx: pushed_idx,
+    };
+    f()
+}
+
+/// Compile and execute a Lua chunk, passing `(addonName, addonTable)` as varargs (`...`) whenever
+/// called inside an active [`with_addon_env_in`] scope (WoW 3.3.5a addon private table semantics).
+pub(crate) fn exec_chunk_with_addon_env(
+    lua: &Lua,
+    chunk: &[u8],
+    name: &str,
+) -> mlua::Result<()> {
+    let func = lua
+        .load(chunk)
+        .set_name(name)
+        .set_mode(mlua::ChunkMode::Text)
+        .into_function()?;
+    let env_args: Option<(String, mlua::Table)> = lua
+        .named_registry_value::<mlua::Table>(REG_ADDON_ENV_STACK)
+        .ok()
+        .and_then(|stack| {
+            let top = stack.raw_get::<usize>("top").ok()?;
+            if top == 0 {
+                return None;
+            }
+            let entry: mlua::Table = stack.raw_get(top).ok()?;
+            let addon_name: String = entry.raw_get(1).ok()?;
+            let addon_table: mlua::Table = entry.raw_get(2).ok()?;
+            Some((addon_name, addon_table))
+        });
+    match env_args {
+        Some((addon_name, addon_table)) => func.call((addon_name, addon_table)),
+        None => func.call(()),
+    }
+}
+
 /// Run `f` with new Lua objects tagged for insecure addon `i`; a secure one runs untagged, as a
 /// signed addon carries no taint.
 fn owned<R>(lua: &Lua, i: usize, f: impl FnOnce() -> R) -> R {
@@ -623,7 +711,9 @@ fn load_addon(lua: &Lua, i: usize) -> Result<(), String> {
     }
 
     let mut toc = crate::status::Status::default();
-    owned(lua, i, || run_files(lua, &name, &read, &files, &mut toc));
+    with_addon_env_in(lua, &name, || {
+        owned(lua, i, || run_files(lua, &name, &read, &files, &mut toc))
+    });
     // The toc's record under its banner, then the add-on's.
     let debug = framexml_debug(lua);
     let mut own = crate::status::Status::default();
@@ -810,10 +900,7 @@ use crate::source::read_under;
 /// Run a chunk read off disk, BOM stripped: [`crate::script::UiScript::run_chunk`] for the
 /// demand-load path, which has no `UiScript`.
 fn run_chunk(lua: &Lua, bytes: &[u8], name: &str) -> mlua::Result<()> {
-    lua.load(crate::source::chunk(bytes))
-        .set_name(name)
-        .set_mode(mlua::ChunkMode::Text)
-        .exec()
+    exec_chunk_with_addon_env(lua, crate::source::chunk(bytes), name)
 }
 
 /// Record a demand-load error as the startup walk does ([`super::UiScript::report_script_error`]):
@@ -984,6 +1071,12 @@ impl super::UiScript {
     /// Run `f`, a third-party addon's load at the startup walk, with its objects tagged for it.
     pub fn with_addon_owner<R>(&self, name: &str, f: impl FnOnce() -> R) -> R {
         with_owner(self.lua(), name, f)
+    }
+
+    /// Run `f` inside a 3.3.5a addon private-table scope so every loaded `.lua` chunk and XML
+    /// `<Script>` receives `(addonName, addonTable)` as `...`.
+    pub fn with_addon_env<R>(&self, name: &str, f: impl FnOnce() -> R) -> R {
+        with_addon_env_in(self.lua(), name, f)
     }
 
     /// Run one addon's saved-variables files at the startup walk's position, as `LoadAddOn` does.

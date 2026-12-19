@@ -273,7 +273,32 @@ pub(crate) fn interface_dir() -> Option<PathBuf> {
 
 /// `Interface\AddOns\`: where third-party addons are read from, with their art, fonts, `.pub` and
 /// `.url` files.
+///
+/// On Android, prefer `<WOW_INSTALL>/Interface/AddOns/` (matching the standard WoW client layout
+/// beside `Data/`), falling back to `<BENILLA_HOME>/Interface/AddOns/` if only the legacy location
+/// contains addons.
 pub(crate) fn addons_dir() -> Option<PathBuf> {
+    #[cfg(target_os = "android")]
+    {
+        if let Some(wow_install) = std::env::var_os("WOW_INSTALL").filter(|s| !s.is_empty()) {
+            let wow_addons = PathBuf::from(wow_install).join("Interface").join("AddOns");
+            let has_entries = |dir: &Path| {
+                std::fs::read_dir(dir)
+                    .ok()
+                    .and_then(|mut it| it.next())
+                    .is_some()
+            };
+            if has_entries(&wow_addons) {
+                return Some(wow_addons);
+            }
+            if let Some(legacy) = interface_dir().map(|d| d.join("AddOns")) {
+                if has_entries(&legacy) {
+                    return Some(legacy);
+                }
+            }
+            return Some(wow_addons);
+        }
+    }
     interface_dir().map(|d| d.join("AddOns"))
 }
 

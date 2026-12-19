@@ -1365,6 +1365,26 @@ if not ANILLA_MOBILE_BOOTED then
         refreshPerfUi()
       end)
 
+      local btnDui = nil
+      if _G.DragonUI and _G.DragonUI.ToggleOptionsUI then
+        btnDui = CreateFrame("Button", "GameMenuButtonDragonUi", GameMenuFrame, "GameMenuButtonTemplate")
+        btnDui:SetText("DragonUI 设置")
+        btnDui:SetScript("OnClick", function()
+          if HideUIPanel then
+            HideUIPanel(GameMenuFrame)
+          else
+            GameMenuFrame:Hide()
+          end
+          pcall(function()
+            if _G.DragonUI and _G.DragonUI.ToggleOptionsUI then
+              _G.DragonUI:ToggleOptionsUI()
+            end
+          end)
+        end)
+      end
+
+      local lastBtn = btnDui or btnPerf
+      local extraH = btnDui and 122 or 98
       local anchor = GameMenuButtonKeybindings or GameMenuButtonUIOptions or GameMenuButtonOptions
       if anchor then
         local pt, rel, relPt, ox, oy = anchor:GetPoint(1)
@@ -1373,23 +1393,32 @@ if not ANILLA_MOBILE_BOOTED then
           btnCam:SetPoint("TOP", btnEdit, "BOTTOM", 0, -2)
           btnGfx:SetPoint("TOP", btnCam, "BOTTOM", 0, -2)
           btnPerf:SetPoint("TOP", btnGfx, "BOTTOM", 0, -2)
+          if btnDui then
+            btnDui:SetPoint("TOP", btnPerf, "BOTTOM", 0, -2)
+          end
           anchor:ClearAllPoints()
-          anchor:SetPoint("TOP", btnPerf, "BOTTOM", 0, -2)
+          anchor:SetPoint("TOP", lastBtn, "BOTTOM", 0, -2)
           local h = GameMenuFrame:GetHeight()
           if h and h > 0 then
-            GameMenuFrame:SetHeight(h + 98)
+            GameMenuFrame:SetHeight(h + extraH)
           end
         else
           btnEdit:SetPoint("TOP", GameMenuFrame, "TOP", 0, -130)
           btnCam:SetPoint("TOP", btnEdit, "BOTTOM", 0, -2)
           btnGfx:SetPoint("TOP", btnCam, "BOTTOM", 0, -2)
           btnPerf:SetPoint("TOP", btnGfx, "BOTTOM", 0, -2)
+          if btnDui then
+            btnDui:SetPoint("TOP", btnPerf, "BOTTOM", 0, -2)
+          end
         end
       else
         btnEdit:SetPoint("TOP", GameMenuFrame, "TOP", 0, -130)
         btnCam:SetPoint("TOP", btnEdit, "BOTTOM", 0, -2)
         btnGfx:SetPoint("TOP", btnCam, "BOTTOM", 0, -2)
         btnPerf:SetPoint("TOP", btnGfx, "BOTTOM", 0, -2)
+        if btnDui then
+          btnDui:SetPoint("TOP", btnPerf, "BOTTOM", 0, -2)
+        end
       end
 
       if GameMenuFrame.HookScript and not GameMenuFrame.__anillaPerfHook then

@@ -1558,14 +1558,11 @@ impl UiScript {
         self.run_chunk_named(chunk, "(chunk)")
     }
 
-    /// Run a chunk under the name the 1.12 client gives it ([`addon_chunk_name`] for addon files).
+    /// Run a chunk under the name the client gives it ([`addon_chunk_name`] for addon files),
+    /// forwarding `(addonName, addonTable)` as `...` while inside an active `with_addon_env` scope.
     pub fn run_chunk_named(&self, chunk: &[u8], name: &str) -> mlua::Result<()> {
         world_loan::assert_not_held();
-        self.lua
-            .load(crate::source::chunk(chunk))
-            .set_name(name)
-            .set_mode(mlua::ChunkMode::Text)
-            .exec()
+        addon::exec_chunk_with_addon_env(&self.lua, crate::source::chunk(chunk), name)
     }
 
     /// The script executor a Warden check binds (`0x819210`), called with no name and no taint:

@@ -376,12 +376,9 @@ impl Loader<'_> {
     }
 
     /// Run a chunk under a complete chunk name, for a producer whose name is not a path.
+    /// Forwards `(addonName, addonTable)` as `...` when inside an active 3.3.5a addon load scope.
     fn run_named(&self, chunk: &[u8], name: &str) -> mlua::Result<()> {
-        self.lua
-            .load(chunk)
-            .set_name(name)
-            .set_mode(mlua::ChunkMode::Text)
-            .exec()
+        crate::script::addon::exec_chunk_with_addon_env(self.lua, chunk, name)
     }
 
     fn model(&self) -> crate::script::ModelGuard<'_> {

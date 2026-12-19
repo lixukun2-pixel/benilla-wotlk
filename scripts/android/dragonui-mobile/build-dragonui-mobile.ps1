@@ -1,0 +1,335 @@
+﻿<#
+.SYNOPSIS
+  自动拉取并裁剪 NeticSoul/DragonUI，生成专供 DRWOW 安卓手机端运行的精简版插件包。
+
+.DESCRIPTION
+  裁剪策略（与 DRWOW 手游触控 HUD 零冲突）：
+  - 彻底删除：动作条/经验条体系、微型菜单、聊天改造、ESC 菜单改造、大地图、桌面按键绑定与
+    LibKeyBound、桌面布局编辑器与 PositionPresets、强制 UIScale、开机显存预热 texture_warmup、
+    桌面镜头脚本、联网版本广播、个人资源条、近战挥砍条、插件管理器、旧背包换肤及非中文 7 国语言包。
+  - 原样无损保留：巨龙时代头像/目标/焦点/小队/宠物/Boss 框体、现代姓名板、施法条、小地图、
+    任务追踪、Buff/Debuff、一体化大背包 Bagster、角色/法术书/天赋/专业/收藏/商人/任务/邮箱/
+    飞行/暗黑模式/装等对比等核心高颜值界面，以及 7 张跨模块共享贴图。
+  - 自动注入 `DragonUI/core/mobile_shim.lua` 兼容垫片，并将 `DragonUI_Options` 窗口缩小至
+    740x520 适配手机屏幕。
+
+.EXAMPLE
+  .\scripts\android\dragonui-mobile\build-dragonui-mobile.ps1
+  .\scripts\android\dragonui-mobile\build-dragonui-mobile.ps1 -Update -PushAdb
+#>
+param(
+    [switch]$Update,
+    [switch]$PushAdb,
+    [string]$AdbPath = "",
+    [string]$DeviceSerial = ""
+)
+
+$ErrorActionPreference = "Stop"
+
+$RootDir     = (Resolve-Path (Join-Path $PSScriptRoot "..\..\..")).Path
+$UpstreamDir = Join-Path $RootDir "android\.cache\DragonUI-upstream"
+$OutDir      = Join-Path $RootDir "android\.cache\DRWOW-AddOns"
+$ShimSrc     = Join-Path $PSScriptRoot "mobile_shim.lua"
+
+function Resolve-Git {
+    $cmd = Get-Command git -ErrorAction SilentlyContinue
+    if ($cmd) { return $cmd.Source }
+    $ghDesktop = Get-ChildItem -Path (Join-Path $env:LOCALAPPDATA "GitHubDesktop") -Filter "git.exe" -Recurse -ErrorAction SilentlyContinue |
+        Select-Object -First 1
+    if ($ghDesktop) { return $ghDesktop.FullName }
+    throw "未找到 git.exe，请安装 Git 或 GitHub Desktop。"
+}
+
+function Resolve-Adb {
+    param([string]$Hint)
+    if ($Hint -and (Test-Path $Hint)) { return $Hint }
+    $cmd = Get-Command adb -ErrorAction SilentlyContinue
+    if ($cmd) { return $cmd.Source }
+    $fallback = Join-Path $env:USERPROFILE "adb-tmp\platform-tools\adb.exe"
+    if (Test-Path $fallback) { return $fallback }
+    throw "未找到 adb.exe，请传入 -AdbPath 参数或将 platform-tools 加入 PATH。"
+}
+
+function Remove-IfExists {
+    param([string]$Path)
+    if (Test-Path $Path) {
+        Remove-Item -Recurse -Force $Path
+    }
+}
+
+function Filter-ManifestLines {
+    param(
+        [string]$FilePath,
+        [string[]]$DropRegexes
+    )
+    if (-not (Test-Path $FilePath)) { return }
+    $lines = Get-Content -Path $FilePath -Encoding UTF8
+    $kept = New-Object System.Collections.Generic.List[string]
+    foreach ($line in $lines) {
+        $drop = $false
+        foreach ($rx in $DropRegexes) {
+            if ($line -match $rx) {
+                $drop = $true
+                break
+            }
+        }
+        if (-not $drop) { $kept.Add($line) }
+    }
+    [System.IO.File]::WriteAllText($FilePath, ($kept -join "`n") + "`n", (New-Object System.Text.UTF8Encoding($false)))
+}
+
+# 1. 拉取或更新上游 NeticSoul/DragonUI
+$gitExe = Resolve-Git
+New-Item -ItemType Directory -Force -Path (Split-Path $UpstreamDir -Parent) | Out-Null
+if (-not (Test-Path (Join-Path $UpstreamDir ".git"))) {
+    Write-Host "==> Cloning NeticSoul/DragonUI (shallow)..."
+    & $gitExe clone --depth 1 --single-branch https://github.com/NeticSoul/DragonUI.git $UpstreamDir
+    if ($LASTEXITCODE -ne 0) { throw "git clone 失败" }
+} elseif ($Update) {
+    Write-Host "==> Updating NeticSoul/DragonUI..."
+    & $gitExe -C $UpstreamDir pull --ff-only
+    if ($LASTEXITCODE -ne 0) { throw "git pull 失败" }
+} else {
+    Write-Host "==> Using cached upstream: $UpstreamDir"
+}
+
+$upSizeMB = [math]::Round(((Get-ChildItem -Recurse -File (Join-Path $UpstreamDir "DragonUI"), (Join-Path $UpstreamDir "DragonUI_Options") | Measure-Object Length -Sum).Sum / 1MB), 2)
+$upFiles  = (Get-ChildItem -Recurse -File (Join-Path $UpstreamDir "DragonUI"), (Join-Path $UpstreamDir "DragonUI_Options")).Count
+
+# 2. 复制到干净输出目录
+Write-Host "==> Staging clean copy into $OutDir ..."
+Remove-IfExists $OutDir
+New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
+Copy-Item -Recurse -Force (Join-Path $UpstreamDir "DragonUI") (Join-Path $OutDir "DragonUI")
+Copy-Item -Recurse -Force (Join-Path $UpstreamDir "DragonUI_Options") (Join-Path $OutDir "DragonUI_Options")
+
+$duiRoot = Join-Path $OutDir "DragonUI"
+$optRoot = Join-Path $OutDir "DragonUI_Options"
+
+# 3. 裁剪不需要的模块、库、桌面编辑器、非中文语言包与无用贴图
+Write-Host "==> Pruning desktop-only and HUD-conflicting modules..."
+$removePaths = @(
+    # 动作条与经验条体系
+    "DragonUI\modules\noop.lua",
+    "DragonUI\modules\buttons.lua",
+    "DragonUI\modules\rage_indicator.lua",
+    "DragonUI\modules\cooldowns.lua",
+    "DragonUI\modules\mainbars.lua",
+    "DragonUI\modules\gcd.lua",
+    "DragonUI\modules\actionbars",
+    # 微型菜单（保留 professions 与 collections 本体，只删挂在底部微菜单的按钮）
+    "DragonUI\modules\micromenu.lua",
+    "DragonUI\modules\professions\prof_microbutton.lua",
+    "DragonUI\modules\collections\microbutton.lua",
+    # 聊天 / ESC / 大地图
+    "DragonUI\modules\chatmods.lua",
+    "DragonUI\modules\gamemenu.lua",
+    "DragonUI\modules\gamemenu_dragons.lua",
+    "DragonUI\modules\worldmap",
+    # 桌面按键绑定与编辑器
+    "DragonUI\modules\keybinding.lua",
+    "DragonUI\modules\keypress.lua",
+    "DragonUI\modules\editor_mode.lua",
+    "DragonUI\core\editor_panel.lua",
+    "DragonUI\core\editor_settings.lua",
+    "DragonUI\core\position_presets.lua",
+    "DragonUI\libs\LibKeyBound-1.0",
+    # 手机副作用与冗余小模块
+    "DragonUI\core\uiscale.lua",
+    "DragonUI\core\texture_warmup.lua",
+    "DragonUI\modules\camera.lua",
+    "DragonUI\modules\versioncheck.lua",
+    "DragonUI\modules\versioncheck_signature.lua",
+    "DragonUI\modules\personalresource.lua",
+    "DragonUI\modules\swingtimer.lua",
+    "DragonUI\libs\LibSwingTimer-1.0",
+    "DragonUI\modules\addonmanager.lua",
+    "DragonUI\modules\addonmanager_icons.lua",
+    "DragonUI\modules\bags_skin.lua",
+    # 整目录安全删除的无用贴图
+    "DragonUI\Textures\Micromenu",
+    "DragonUI\Textures\XP",
+    "DragonUI\Textures\Editmode",
+    "DragonUI\Textures\PersonalResource",
+    "DragonUI\Textures\SwingTimer",
+    # Options 无用页签
+    "DragonUI_Options\panel\tab_actionbars.lua",
+    "DragonUI_Options\panel\tab_additionalbars.lua",
+    "DragonUI_Options\panel\tab_xprepbars.lua",
+    "DragonUI_Options\panel\tab_micromenu.lua",
+    "DragonUI_Options\panel\tab_chat.lua"
+)
+foreach ($rel in $removePaths) {
+    Remove-IfExists (Join-Path $OutDir $rel)
+}
+
+# 删除非中文语言包（保留 enUS 兜底 + zhCN + zhTW）
+foreach ($loc in @("esES", "esMX", "ptBR", "deDE", "frFR", "ruRU", "koKR")) {
+    Remove-IfExists (Join-Path $duiRoot "Locales\$loc.lua")
+    Remove-IfExists (Join-Path $optRoot "Locales\$loc.lua")
+}
+
+# 白名单清理 Textures/ActionBars（保留被 auraborders / characterpanel / collections / bagsort / levelupenhance / vehicleart 复用的 6 张图）
+$keepActionBarTex = @(
+    "uiactionbar2x_new.blp",
+    "uiactionbariconframe.tga",
+    "uiactionbariconframe_white.tga",
+    "uiactionbariconframe2x_white.blp",
+    "uiactionbariconframehighlight.tga",
+    "mechanical2.blp"
+)
+Get-ChildItem -File (Join-Path $duiRoot "Textures\ActionBars") | Where-Object { $keepActionBarTex -notcontains $_.Name } | Remove-Item -Force
+
+# 白名单清理 Textures/WorldMap（保留被 characterpanel 与 spellbook 复用的 questlog.blp）
+$keepWorldMapTex = @("questlog.blp")
+Get-ChildItem -File (Join-Path $duiRoot "Textures\WorldMap") | Where-Object { $keepWorldMapTex -notcontains $_.Name } | Remove-Item -Force
+
+# 4. 更新全部 .toc 与 .xml 清单，并注入 mobile_shim.lua
+Write-Host "==> Updating TOC / XML manifests and injecting mobile_shim.lua..."
+Copy-Item -Force $ShimSrc (Join-Path $duiRoot "core\mobile_shim.lua")
+
+# DragonUI.toc
+$tocPath = Join-Path $duiRoot "DragonUI.toc"
+Filter-ManifestLines -FilePath $tocPath -DropRegexes @(
+    'LibKeyBound-1\.0',
+    'LibSwingTimer-1\.0'
+)
+$tocText = [System.IO.File]::ReadAllText($tocPath) -replace '## Title:.*', '## Title: |cff1784d1DragonUI|r |cff88ddff(DRWOW Mobile)|r'
+[System.IO.File]::WriteAllText($tocPath, $tocText, (New-Object System.Text.UTF8Encoding($false)))
+
+# DragonUI/core/core.xml：删掉已裁核心，紧跟 api.lua 注入 mobile_shim.lua
+$coreXmlPath = Join-Path $duiRoot "core\core.xml"
+Filter-ManifestLines -FilePath $coreXmlPath -DropRegexes @(
+    'texture_warmup\.lua',
+    'editor_settings\.lua',
+    'editor_panel\.lua',
+    'position_presets\.lua',
+    'uiscale\.lua'
+)
+$coreXml = [System.IO.File]::ReadAllText($coreXmlPath)
+$coreXml = $coreXml -replace '(<Script\s+file="api\.lua"\s*/>)', "`$1`n    <Script file=`"mobile_shim.lua`"/>"
+[System.IO.File]::WriteAllText($coreXmlPath, $coreXml, (New-Object System.Text.UTF8Encoding($false)))
+
+# DragonUI/modules/modules.xml
+Filter-ManifestLines -FilePath (Join-Path $duiRoot "modules\modules.xml") -DropRegexes @(
+    'file="noop\.lua"',
+    'file="buttons\.lua"',
+    'file="rage_indicator\.lua"',
+    'file="cooldowns\.lua"',
+    'file="mainbars\.lua"',
+    'file="gcd\.lua"',
+    'file="actionbars\\actionbars\.xml"',
+    'file="professions\\prof_microbutton\.lua"',
+    'file="micromenu\.lua"',
+    'file="keybinding\.lua"',
+    'file="keypress\.lua"',
+    'file="gamemenu_dragons\.lua"',
+    'file="gamemenu\.lua"',
+    'file="editor_mode\.lua"',
+    'file="chatmods\.lua"',
+    'file="bags_skin\.lua"',
+    'file="worldmap\\worldmap\.xml"',
+    'file="versioncheck_signature\.lua"',
+    'file="versioncheck\.lua"',
+    'file="personalresource\.lua"',
+    'file="swingtimer\.lua"',
+    'file="camera\.lua"',
+    'file="addonmanager_icons\.lua"',
+    'file="addonmanager\.lua"'
+)
+
+# DragonUI/modules/collections/collections.xml
+Filter-ManifestLines -FilePath (Join-Path $duiRoot "modules\collections\collections.xml") -DropRegexes @(
+    'file="microbutton\.lua"'
+)
+
+# Locales/Load_Locales.xml（主插件 + 设置插件）
+$dropLocRegexes = @("esES", "esMX", "ptBR", "deDE", "frFR", "ruRU", "koKR") | ForEach-Object { "file=`"$_\.lua`"" }
+Filter-ManifestLines -FilePath (Join-Path $duiRoot "Locales\Load_Locales.xml") -DropRegexes $dropLocRegexes
+Filter-ManifestLines -FilePath (Join-Path $optRoot "Locales\Load_Locales.xml") -DropRegexes $dropLocRegexes
+
+# DragonUI_Options/DragonUI_Options.toc
+Filter-ManifestLines -FilePath (Join-Path $optRoot "DragonUI_Options.toc") -DropRegexes @(
+    'panel\\tab_actionbars\.lua',
+    'panel\\tab_additionalbars\.lua',
+    'panel\\tab_xprepbars\.lua',
+    'panel\\tab_micromenu\.lua',
+    'panel\\tab_chat\.lua'
+)
+
+# 5. 调整 DragonUI_Options 面板默认尺寸适配手机横屏（740x520，防止超出 768 逻辑高）
+$panelLuaPath = Join-Path $optRoot "panel\panel.lua"
+if (Test-Path $panelLuaPath) {
+    $panelText = [System.IO.File]::ReadAllText($panelLuaPath)
+    $panelText = $panelText -replace 'local WINDOW_WIDTH\s*=\s*920', 'local WINDOW_WIDTH      = 740'
+    $panelText = $panelText -replace 'local WINDOW_HEIGHT\s*=\s*700', 'local WINDOW_HEIGHT     = 520'
+    $panelText = $panelText -replace 'local WINDOW_MIN_WIDTH\s*=\s*760', 'local WINDOW_MIN_WIDTH  = 640'
+    $panelText = $panelText -replace 'local WINDOW_MIN_HEIGHT\s*=\s*520', 'local WINDOW_MIN_HEIGHT = 440'
+    [System.IO.File]::WriteAllText($panelLuaPath, $panelText, (New-Object System.Text.UTF8Encoding($false)))
+}
+
+# 6. 静态完整性校验：验证全部 .toc 与 .xml 引用的每一个文件都真实存在
+Write-Host "==> Verifying manifest integrity (zero missing .lua / .xml references)..."
+$missing = New-Object System.Collections.Generic.List[string]
+
+function Verify-XmlTree {
+    param([string]$XmlPath, [System.Collections.Generic.HashSet[string]]$Visited)
+    $full = (Resolve-Path $XmlPath).Path
+    if (-not $Visited.Add($full)) { return }
+    $dir = Split-Path $full -Parent
+    $doc = [xml](Get-Content -Raw -Encoding UTF8 $full)
+    foreach ($node in $doc.SelectNodes("//*[local-name()='Script' or local-name()='Include']")) {
+        $f = $node.GetAttribute("file")
+        if ([string]::IsNullOrWhiteSpace($f)) { continue }
+        $rel = $f -replace '/', '\'
+        $target = Join-Path $dir $rel
+        if (-not (Test-Path $target)) {
+            $missing.Add("$full -> $f")
+        } elseif ($target.ToLower().EndsWith(".xml")) {
+            Verify-XmlTree -XmlPath $target -Visited $Visited
+        }
+    }
+}
+
+$visitedXml = New-Object 'System.Collections.Generic.HashSet[string]'
+foreach ($addonName in @("DragonUI", "DragonUI_Options")) {
+    $addonDir = Join-Path $OutDir $addonName
+    $tocFile = Join-Path $addonDir "$addonName.toc"
+    foreach ($raw in (Get-Content -Path $tocFile -Encoding UTF8)) {
+        $line = $raw.Trim()
+        if ($line -eq "" -or $line.StartsWith("#")) { continue }
+        $target = Join-Path $addonDir ($line -replace '/', '\')
+        if (-not (Test-Path $target)) {
+            $missing.Add("$tocFile -> $line")
+        } elseif ($target.ToLower().EndsWith(".xml")) {
+            Verify-XmlTree -XmlPath $target -Visited $visitedXml
+        }
+    }
+}
+
+if ($missing.Count -gt 0) {
+    $missing | ForEach-Object { Write-Host "MISSING: $_" -ForegroundColor Red }
+    throw "发现 $($missing.Count) 个悬空清单引用，构建中止！"
+}
+
+$outSizeMB = [math]::Round(((Get-ChildItem -Recurse -File $OutDir | Measure-Object Length -Sum).Sum / 1MB), 2)
+$outFiles  = (Get-ChildItem -Recurse -File $OutDir).Count
+Write-Host ("==> Build OK! Upstream: {0} files ({1} MB)  -->  DRWOW Mobile: {2} files ({3} MB, saved {4:N2} MB)" -f $upFiles, $upSizeMB, $outFiles, $outSizeMB, ($upSizeMB - $outSizeMB))
+Write-Host "==> Output folder: $OutDir"
+
+# 7. 可选：直接通过 ADB 推送到手机 WoW/Interface/AddOns/
+if ($PushAdb) {
+    $adb = Resolve-Adb -Hint $AdbPath
+    $adbArgs = @()
+    if ($DeviceSerial) { $adbArgs += @("-s", $DeviceSerial) }
+    $remoteBase = "/sdcard/Android/data/com.anilla.wotlk/files/WoW/Interface/AddOns"
+    Write-Host "==> Pushing DragonUI & DragonUI_Options to device: $remoteBase ..."
+    & $adb @adbArgs shell "mkdir -p '$remoteBase' && rm -rf '$remoteBase/DragonUI' '$remoteBase/DragonUI_Options'"
+    if ($LASTEXITCODE -ne 0) { throw "adb mkdir/clean 失败" }
+    & $adb @adbArgs push (Join-Path $OutDir "DragonUI") "$remoteBase/"
+    if ($LASTEXITCODE -ne 0) { throw "adb push DragonUI 失败" }
+    & $adb @adbArgs push (Join-Path $OutDir "DragonUI_Options") "$remoteBase/"
+    if ($LASTEXITCODE -ne 0) { throw "adb push DragonUI_Options 失败" }
+    Write-Host "==> Push complete! Remote contents:"
+    & $adb @adbArgs shell "ls -la '$remoteBase'"
+}

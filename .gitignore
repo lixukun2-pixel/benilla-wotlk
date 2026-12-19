@@ -50,6 +50,7 @@ __pycache__/
 # --- Android M1 build artifacts (aNilla-wotlk) ---
 /*.apk
 /android/.gradle/
+/android/.cache/
 /android/build/
 /android/app/build/
 /android/app/src/main/jniLibs/

@@ -1,0 +1,184 @@
+-- DRWOW Android Mobile Compatibility Shim for DragonUI
+-- Loaded right after core/api.lua inside DragonUI/core/core.xml.
+-- Keeps all retained DragonUI modules error-free after stripping desktop-only
+-- action bars, micro menu, chat, ESC menu, world map, keybinds, editor, and warmup.
+
+local addon = select(2, ...)
+if not addon then return end
+
+local function noop() end
+
+-- Modules deliberately removed in the DRWOW mobile build (handled by DRWOW's native touch HUD).
+local STRIPPED_MODULES = {
+    noop = true,
+    buttons = true,
+    rage_indicator = true,
+    cooldowns = true,
+    mainbars = true,
+    actionbars = true,
+    vehicle = true,
+    stance = true,
+    petbar = true,
+    multicast = true,
+    extrabar1 = true,
+    gcd = true,
+    micromenu = true,
+    chatmods = true,
+    gamemenu = true,
+    worldmap = true,
+    keybinding = true,
+    keypress = true,
+    editor_mode = true,
+    camera = true,
+    versioncheck = true,
+    personalresource = true,
+    swingtimer = true,
+    addonmanager = true,
+    bags_skin = true,
+}
+
+addon.DRWOW_MOBILE = true
+addon.DRWOW_STRIPPED_MODULES = STRIPPED_MODULES
+
+-- Disable startup texture pre-warming to protect mobile GPU VRAM / RSS from OOM spikes.
+function addon:RegisterTextureWarmup() end
+addon.RunTextureWarmup = noop
+
+-- Wrap IsModuleEnabled so any stripped module cleanly reports disabled everywhere (including Options).
+if type(addon.IsModuleEnabled) == "function" then
+    local origIsModuleEnabled = addon.IsModuleEnabled
+    function addon:IsModuleEnabled(moduleName)
+        if moduleName and STRIPPED_MODULES[moduleName] then
+            return false
+        end
+        return origIsModuleEnabled(self, moduleName)
+    end
+end
+
+if type(addon.SetModuleEnabled) == "function" then
+    local origSetModuleEnabled = addon.SetModuleEnabled
+    function addon:SetModuleEnabled(moduleName, enable)
+        if moduleName and STRIPPED_MODULES[moduleName] then
+            return false
+        end
+        return origSetModuleEnabled(self, moduleName, enable)
+    end
+end
+
+-- Enforce stripped module defaults and hand unitframe/minimap positioning back to DRWOW Edit HUD.
+local function applyMobileDefaults(profile)
+    if type(profile) ~= "table" then return end
+    if type(profile.modules) == "table" then
+        for modName in pairs(STRIPPED_MODULES) do
+            if type(profile.modules[modName]) == "table" then
+                profile.modules[modName].enabled = false
+            end
+        end
+    end
+    if type(profile.castbar) == "table" and type(profile.castbar.gcd) == "table" then
+        profile.castbar.gcd.enabled = false
+    end
+    if type(profile.unitframe) == "table" then
+        if type(profile.unitframe.player) == "table" then
+            profile.unitframe.player.override = false
+        end
+        if type(profile.unitframe.target) == "table" then
+            profile.unitframe.target.override = false
+        end
+    end
+    if type(profile.map) == "table" then
+        profile.map.override = false
+    end
+end
+
+if addon.defaults and addon.defaults.profile then
+    applyMobileDefaults(addon.defaults.profile)
+end
+
+-- Safe stubs for stripped desktop subsystems (EditorMode / PositionPresets / UIScale / Refresh*).
+addon.EditorMode = addon.EditorMode or {
+    IsActive = function() return false end,
+    Toggle = function()
+        if addon.Print then
+            addon:Print("DRWOW 手机版请使用「ESC -> 编辑 HUD」拖动框体位置。")
+        end
+    end,
+    Enable = noop,
+    Disable = noop,
+    ShowGrid = noop,
+    HideGrid = noop,
+    ResetAllPositions = noop,
+}
+
+addon.PositionPresets = addon.PositionPresets or {
+    Refresh = noop,
+    IsAvailable = function() return false end,
+    Export = function() return nil end,
+    Import = function() return false end,
+}
+
+addon.UIScale = addon.UIScale or {
+    Apply = noop,
+    Sync = noop,
+    GetScale = function()
+        return (UIParent and UIParent.GetScale and UIParent:GetScale()) or 1.0
+    end,
+}
+
+local STUB_REFRESH_FNS = {
+    "RefreshMicromenu",
+    "RefreshMicromenuButtons",
+    "RefreshProfessionsMicroButton",
+    "RefreshCollectionsMicroButton",
+    "RefreshMainbars",
+    "RefreshButtons",
+    "RefreshActionBars",
+    "RefreshWorldMapSystem",
+    "RefreshChat",
+    "RefreshGCD",
+    "RefreshKeybinding",
+    "RefreshKeyBinding",
+    "RefreshPersonalResource",
+    "RefreshSwingTimer",
+    "RefreshBagsSkin",
+    "RefreshAddonManager",
+}
+for _, fnName in ipairs(STUB_REFRESH_FNS) do
+    if addon[fnName] == nil then
+        addon[fnName] = noop
+    end
+end
+
+-- Hook RefreshConfig once core.lua has finished loading (ADDON_LOADED), and re-enforce mobile
+-- invariants after AceDB loads SavedVariables (PLAYER_LOGIN).
+local refreshWrapped = false
+local function ensureRefreshWrapped()
+    if refreshWrapped then return end
+    if type(addon.RefreshConfig) == "function" then
+        refreshWrapped = true
+        local origRefreshConfig = addon.RefreshConfig
+        function addon:RefreshConfig(...)
+            if self.db and self.db.profile then
+                applyMobileDefaults(self.db.profile)
+            end
+            return origRefreshConfig(self, ...)
+        end
+    end
+end
+
+local mobileInitFrame = CreateFrame("Frame")
+mobileInitFrame:RegisterEvent("ADDON_LOADED")
+mobileInitFrame:RegisterEvent("PLAYER_LOGIN")
+mobileInitFrame:SetScript("OnEvent", function(_, event, arg1)
+    if event == "ADDON_LOADED" and arg1 == "DragonUI" then
+        ensureRefreshWrapped()
+        if addon.db and addon.db.profile then
+            applyMobileDefaults(addon.db.profile)
+        end
+    elseif event == "PLAYER_LOGIN" then
+        ensureRefreshWrapped()
+        if addon.db and addon.db.profile then
+            applyMobileDefaults(addon.db.profile)
+        end
+    end
+end)
