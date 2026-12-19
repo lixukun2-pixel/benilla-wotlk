@@ -254,8 +254,8 @@ pub use benilla_protocol::{messages::ObjectType, ObjectFields};
 pub use bindings::SynthBindings;
 pub use char_select::MobileClientState;
 pub use mobile_hud::{
-    MobileActionSlot, MobileContextKind, MobileHudSnapshot, MobilePetSlot, MobileUiQueue,
-    StockFrameLayout,
+    MobileActionSlot, MobileContextKind, MobileHudSnapshot, MobilePetSlot, MobileSettings,
+    MobileUiQueue, StockFrameLayout,
 };
 pub use net::Objects;
 pub use target::Interact;

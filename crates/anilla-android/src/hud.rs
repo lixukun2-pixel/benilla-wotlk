@@ -24,6 +24,7 @@ use crate::voice;
 
 const HUD_RENDER_LAYER: usize = 120;
 const HUD_CAMERA_ORDER: isize = 3;
+const CD_SWEEP_STEPS: usize = 32;
 
 pub(crate) struct TouchHudPlugin;
 
@@ -56,6 +57,12 @@ enum HudElement {
     EditGrid,
     EditBox(HudGroup),
     Button(HudButtonId),
+    /// 动作槽缺蓝/超距状态警示内光环（仅 18 个动作槽）。
+    ActionStateRing(HudButtonId),
+    /// 动作槽冷却顺时针扇形遮罩（仅 18 个动作槽）。
+    ActionCdSweep(HudButtonId),
+    /// 动作槽居中冷却倒计时粗体数字（仅 18 个动作槽）。
+    ActionCdText(HudButtonId),
 }
 
 /// 3.3.5a MPQ BLP 纹理圆切 UV 裁剪预设。
@@ -106,12 +113,32 @@ struct HudArtBank {
     target_enemy: Handle<Image>,
     target_friend: Handle<Image>,
     jump_icon: Handle<Image>,
+    ring_oor: Handle<Image>,
+    ring_oom: Handle<Image>,
+    cd_sweeps: Vec<Handle<Image>>,
+    cd_labels: HashMap<(String, bool), Handle<Image>>,
     static_buttons: HashMap<HudButtonId, Handle<Image>>,
     /// 缓存键：(归一化 BLP 路径, UV 裁剪模式, 边框色调, 激活蓝光) -> 圆切贴图句柄。
     wow_icons: HashMap<(String, WowIconCrop, ButtonTone, bool), Option<Handle<Image>>>,
 }
 
 impl HudArtBank {
+    /// 懒生成并永久缓存动作条居中冷却倒计时数字贴图。
+    fn resolve_cd_label(
+        &mut self,
+        label: &str,
+        urgent: bool,
+        images: &mut Assets<Image>,
+    ) -> Handle<Image> {
+        let key = (label.to_owned(), urgent);
+        if let Some(h) = self.cd_labels.get(&key) {
+            return h.clone();
+        }
+        let h = images.add(hud_art::make_cd_text_image(label, urgent));
+        self.cd_labels.insert(key, h.clone());
+        h
+    }
+
     /// 加载并缓存任意 3.3.5a MPQ BLP 图标为圆形古铜暗金/亮蓝圆章。
     fn resolve_wow_icon(
         &mut self,
@@ -197,6 +224,11 @@ fn spawn_hud(
     bank.target_enemy = images.add(hud_art::make_target_enemy_icon_image());
     bank.target_friend = images.add(hud_art::make_target_friend_icon_image());
     bank.jump_icon = images.add(hud_art::make_jump_icon_image());
+    bank.ring_oor = images.add(hud_art::make_status_ring_image(1.0, 0.22, 0.20));
+    bank.ring_oom = images.add(hud_art::make_status_ring_image(0.24, 0.56, 1.0));
+    bank.cd_sweeps = (1..=CD_SWEEP_STEPS)
+        .map(|s| images.add(hud_art::make_cd_sweep_image(s as u32, CD_SWEEP_STEPS as u32)))
+        .collect();
 
     let static_specs: [(HudButtonId, &str, ButtonTone); 20] = [
         (HudButtonId::PageHold2, "2", ButtonTone::Gold),
@@ -284,7 +316,48 @@ fn spawn_hud(
             10.0
         };
         spawn_el(HudElement::Button(id), init_img, z);
+        if matches!(id, HudButtonId::ActionArcSlot(_) | HudButtonId::Bar6Slot(_)) {
+            let sweep0 = bank
+                .cd_sweeps
+                .last()
+                .cloned()
+                .unwrap_or_else(|| bank.white_px.clone());
+            spawn_el(HudElement::ActionStateRing(id), bank.ring_oor.clone(), 10.2);
+            spawn_el(HudElement::ActionCdSweep(id), sweep0, 10.35);
+            spawn_el(HudElement::ActionCdText(id), bank.white_px.clone(), 10.6);
+        }
     }
+}
+
+/// 格式化动作条冷却剩余秒数为简洁倒计时标签（`<3s` 一位小数、`<60s` 整秒、分、时）。
+fn format_cd_label(rem_secs: f32) -> (String, bool) {
+    if rem_secs < 3.0 {
+        (format!("{:.1}", rem_secs.max(0.1)), true)
+    } else if rem_secs < 60.0 {
+        (format!("{}", rem_secs.ceil() as u32), false)
+    } else if rem_secs < 3600.0 {
+        (format!("{}M", (rem_secs / 60.0).ceil() as u32), false)
+    } else {
+        (format!("{}H", (rem_secs / 3600.0).ceil() as u32), false)
+    }
+}
+
+/// 根据最近一次 Lua 轮询快照与经过的真实时间，推算该槽位当前平滑剩余冷却时间。
+fn live_action_slot_cooldown(
+    id: HudButtonId,
+    active_page: u8,
+    hs: Option<&MobileHudSnapshot>,
+    elapsed_since_poll: f32,
+) -> Option<(&benilla_app::MobileActionSlot, f32)> {
+    let slot_1based = id.wow_action_slot(active_page)? as usize;
+    let sd = hs?.action_slots.get(slot_1based.checked_sub(1)?)?;
+    sd.texture.as_ref()?;
+    let rem = if sd.cd_duration > 0.05 && sd.cd_remaining > 0.0 {
+        (sd.cd_remaining - elapsed_since_poll).max(0.0)
+    } else {
+        0.0
+    };
+    Some((sd, rem))
 }
 
 fn screen_to_cam2d(p: Point, win_w: f32, win_h: f32, z: f32) -> Vec3 {
@@ -347,6 +420,10 @@ fn sync_hud_visuals(
     let is_edit = bridge.router.is_edit_mode();
     let editing_group = bridge.router.editing_group();
     let voice_live = voice::is_listening();
+    let elapsed_since_poll = hs
+        .and_then(|s| s.action_polled_at)
+        .map_or(0.0, |t| t.elapsed().as_secs_f32())
+        .clamp(0.0, 2.0);
     let show_world_chrome = matches!(
         mode,
         HudMode::InWorld | HudMode::RadialOpen | HudMode::EditLayout
@@ -567,6 +644,7 @@ fn sync_hud_visuals(
                     bridge.router.edit_snap,
                     mode,
                     voice_live,
+                    elapsed_since_poll,
                     hs,
                     &mut bank,
                     assets.as_deref_mut(),
@@ -589,6 +667,85 @@ fn sync_hud_visuals(
                 };
                 tf.translation = screen_to_cam2d(spec.center, w, h, z);
             }
+            HudElement::ActionStateRing(id) => {
+                let Some(spec) = spec_map.get(&id) else {
+                    *vis = Visibility::Hidden;
+                    continue;
+                };
+                let Some((sd, _)) =
+                    live_action_slot_cooldown(id, active_page, hs, elapsed_since_poll)
+                else {
+                    *vis = Visibility::Hidden;
+                    continue;
+                };
+                if sd.out_of_range || sd.no_mana {
+                    any_visible = true;
+                    *vis = Visibility::Visible;
+                    sprite.image = if sd.out_of_range {
+                        bank.ring_oor.clone()
+                    } else {
+                        bank.ring_oom.clone()
+                    };
+                    let scale = if pressed.contains(&id) { 0.90 } else { 1.0 };
+                    sprite.custom_size = Some(Vec2::splat(spec.radius * 2.0 * scale));
+                    sprite.color = Color::WHITE;
+                    tf.translation = screen_to_cam2d(spec.center, w, h, 10.2);
+                } else {
+                    *vis = Visibility::Hidden;
+                }
+            }
+            HudElement::ActionCdSweep(id) => {
+                let Some(spec) = spec_map.get(&id) else {
+                    *vis = Visibility::Hidden;
+                    continue;
+                };
+                let Some((sd, live_rem)) =
+                    live_action_slot_cooldown(id, active_page, hs, elapsed_since_poll)
+                else {
+                    *vis = Visibility::Hidden;
+                    continue;
+                };
+                if sd.cd_duration > 0.05 && live_rem > 0.03 && !bank.cd_sweeps.is_empty() {
+                    let frac = (live_rem / sd.cd_duration).clamp(0.0, 1.0);
+                    let idx = ((frac * (CD_SWEEP_STEPS as f32)).ceil() as usize)
+                        .clamp(1, bank.cd_sweeps.len())
+                        - 1;
+                    any_visible = true;
+                    *vis = Visibility::Visible;
+                    sprite.image = bank.cd_sweeps[idx].clone();
+                    let scale = if pressed.contains(&id) { 0.90 } else { 1.0 };
+                    sprite.custom_size = Some(Vec2::splat(spec.radius * 2.0 * scale));
+                    sprite.color = Color::WHITE;
+                    tf.translation = screen_to_cam2d(spec.center, w, h, 10.35);
+                } else {
+                    *vis = Visibility::Hidden;
+                }
+            }
+            HudElement::ActionCdText(id) => {
+                let Some(spec) = spec_map.get(&id) else {
+                    *vis = Visibility::Hidden;
+                    continue;
+                };
+                let Some((sd, live_rem)) =
+                    live_action_slot_cooldown(id, active_page, hs, elapsed_since_poll)
+                else {
+                    *vis = Visibility::Hidden;
+                    continue;
+                };
+                // 仅非公共冷却（时长 > 1.55s）显示居中倒计时数字；GCD 仅走扇形转盘不遮挡图标。
+                if sd.cd_duration > 1.55 && live_rem > 0.05 {
+                    let (label, urgent) = format_cd_label(live_rem);
+                    any_visible = true;
+                    *vis = Visibility::Visible;
+                    sprite.image = bank.resolve_cd_label(&label, urgent, &mut images);
+                    let scale = if pressed.contains(&id) { 0.90 } else { 1.0 };
+                    sprite.custom_size = Some(Vec2::splat(spec.radius * 1.62 * scale));
+                    sprite.color = Color::WHITE;
+                    tf.translation = screen_to_cam2d(spec.center, w, h, 10.6);
+                } else {
+                    *vis = Visibility::Hidden;
+                }
+            }
         }
     }
 
@@ -610,6 +767,7 @@ fn resolve_button_visual(
     edit_snap: bool,
     mode: HudMode,
     voice_live: bool,
+    elapsed_since_poll: f32,
     hs: Option<&MobileHudSnapshot>,
     bank: &mut HudArtBank,
     mut assets: Option<&mut WorldAssets>,
@@ -731,12 +889,26 @@ fn resolve_button_visual(
                             images,
                         )
                         .unwrap_or_else(|| bank.empty_slot.clone());
-                    if sd.on_cooldown {
-                        tint = Color::srgba(0.45, 0.45, 0.50, 0.88);
-                    } else if !sd.usable {
-                        tint = Color::srgba(0.55, 0.62, 0.82, 0.88);
-                    } else if carrying {
+                    let live_rem = if sd.cd_duration > 0.05 && sd.cd_remaining > 0.0 {
+                        (sd.cd_remaining - elapsed_since_poll).max(0.0)
+                    } else {
+                        0.0
+                    };
+                    let long_cd = sd.cd_duration > 1.55 && live_rem > 0.05;
+                    if carrying {
                         tint = Color::srgba(1.22, 1.15, 0.72, 1.0);
+                    } else if sd.out_of_range {
+                        // 超出技能射程：醒目红色告警（优先于缺蓝提示）。
+                        tint = Color::srgba(1.0, 0.28, 0.26, 0.96);
+                    } else if sd.no_mana {
+                        // 法力/能量/怒气不足：3.3.5a 原版经典魔力蓝染色。
+                        tint = Color::srgba(0.30, 0.48, 1.0, 0.96);
+                    } else if !sd.usable {
+                        // 姿态/条件不满足不可用：灰暗压低。
+                        tint = Color::srgba(0.45, 0.48, 0.54, 0.88);
+                    } else if long_cd || sd.on_cooldown {
+                        // 长冷却期略暗（具体进度由扇形黑影与居中倒计时数字呈现）。
+                        tint = Color::srgba(0.76, 0.76, 0.82, 0.94);
                     }
                     return (tex, tint);
                 }

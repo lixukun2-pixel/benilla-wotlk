@@ -197,8 +197,12 @@ fn drive_touch_bridge(
 
     let mut actions = Vec::new();
 
-    // 1. 消费 ESC 菜单「编辑 HUD」触发请求。
+    // 1. 消费 ESC 菜单「编辑 HUD」触发请求，并同步镜头灵敏度 / 滑动触发距离设置。
     if let Some(hs) = hud_snap.as_deref_mut() {
+        bridge.router.cam_sens_x = hs.settings.cam_sens_x;
+        bridge.router.cam_sens_y = hs.settings.cam_sens_y;
+        bridge.router.cam_slop_px = hs.settings.cam_slop_px;
+        bridge.router.cam_invert_y = hs.settings.cam_invert_y;
         if hs.edit_hud_requested {
             hs.edit_hud_requested = false;
             bridge.router.enter_edit_mode(&mut actions);

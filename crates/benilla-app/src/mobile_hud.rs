@@ -41,6 +41,100 @@ pub struct MobileActionSlot {
     pub on_cooldown: bool,
     pub active: bool,
     pub count: u32,
+    /// 轮询时刻剩余冷却秒数（含公共冷却；0 = 无冷却）。
+    pub cd_remaining: f32,
+    /// 本次冷却总时长（秒）。
+    pub cd_duration: f32,
+    /// 法力/怒气/能量不足（`IsUsableAction` 第二返回值）。
+    pub no_mana: bool,
+    /// 当前目标超出该技能射程（`IsActionInRange == 0`）。
+    pub out_of_range: bool,
+}
+
+/// 移动端可持久化设置（`benilla-config/mobile-settings.txt`，由 ESC 菜单修改）。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MobileSettings {
+    /// 右侧滑屏转视角水平灵敏度倍率（0.2~3.0）。
+    pub cam_sens_x: f32,
+    /// 右侧滑屏转视角垂直灵敏度倍率（0.2~3.0）。
+    pub cam_sens_y: f32,
+    /// 手指至少滑动多少像素才开始转视角（4~48）。
+    pub cam_slop_px: f32,
+    /// 上下滑动方向反转。
+    pub cam_invert_y: bool,
+    /// 屏幕顶部性能监控一行文字。
+    pub perf_overlay: bool,
+}
+
+impl Default for MobileSettings {
+    fn default() -> Self {
+        Self {
+            cam_sens_x: 1.0,
+            cam_sens_y: 1.0,
+            cam_slop_px: 16.0,
+            cam_invert_y: false,
+            perf_overlay: false,
+        }
+    }
+}
+
+impl MobileSettings {
+    fn clamped(mut self) -> Self {
+        let fix = |v: f32, lo: f32, hi: f32, d: f32| if v.is_finite() { v.clamp(lo, hi) } else { d };
+        self.cam_sens_x = fix(self.cam_sens_x, 0.2, 3.0, 1.0);
+        self.cam_sens_y = fix(self.cam_sens_y, 0.2, 3.0, 1.0);
+        self.cam_slop_px = fix(self.cam_slop_px, 4.0, 48.0, 16.0);
+        self
+    }
+
+    fn serialize(&self) -> String {
+        format!(
+            "cam_sens_x={:.2}\ncam_sens_y={:.2}\ncam_slop_px={:.0}\ncam_invert_y={}\nperf_overlay={}\n",
+            self.cam_sens_x,
+            self.cam_sens_y,
+            self.cam_slop_px,
+            u8::from(self.cam_invert_y),
+            u8::from(self.perf_overlay),
+        )
+    }
+
+    fn deserialize(text: &str) -> Self {
+        let mut s = Self::default();
+        for line in text.lines() {
+            let Some((k, v)) = line.split_once('=') else {
+                continue;
+            };
+            let v = v.trim();
+            match k.trim() {
+                "cam_sens_x" => s.cam_sens_x = v.parse().unwrap_or(s.cam_sens_x),
+                "cam_sens_y" => s.cam_sens_y = v.parse().unwrap_or(s.cam_sens_y),
+                "cam_slop_px" => s.cam_slop_px = v.parse().unwrap_or(s.cam_slop_px),
+                "cam_invert_y" => s.cam_invert_y = v == "1",
+                "perf_overlay" => s.perf_overlay = v == "1",
+                _ => {}
+            }
+        }
+        s.clamped()
+    }
+
+    fn file() -> Option<std::path::PathBuf> {
+        crate::config_dir().map(|d| d.join("mobile-settings.txt"))
+    }
+
+    fn load() -> Self {
+        Self::file()
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .map(|t| Self::deserialize(&t))
+            .unwrap_or_default()
+    }
+
+    fn save(&self) {
+        if let Some(p) = Self::file() {
+            if let Err(e) = std::fs::write(&p, self.serialize()) {
+                warn!("mobile_hud: failed to save {}: {e}", p.display());
+            }
+        }
+    }
 }
 
 /// 单个宠物动作条槽位只读状态（3.3.5a 固定 10 格）。
@@ -88,6 +182,16 @@ pub struct MobileHudSnapshot {
     pub action_slots: Vec<MobileActionSlot>,
     pub pet_slots: Vec<MobilePetSlot>,
     pub pet_portrait_icon: Option<String>,
+    /// 最近一次动作条轮询时刻（渲染层据此平滑插值冷却转圈与倒计时）。
+    pub action_polled_at: Option<Instant>,
+    /// 移动端持久化设置（进入世界时从文件载入，ESC 菜单修改后自动保存）。
+    pub settings: MobileSettings,
+    /// 性能监控前段（帧数）与后段（功耗/温度/GPU/CPU/内存）文字，由平台层填写。
+    pub perf_head: String,
+    pub perf_tail: String,
+    /// 平台层写入新性能文字后置位，引擎推送到屏幕顶部后清零。
+    pub perf_dirty: bool,
+    settings_loaded: bool,
     initialized_vm: u64,
     initialized_glue_vm: u64,
     last_glue_host: String,
@@ -113,6 +217,12 @@ impl Default for MobileHudSnapshot {
             action_slots: vec![MobileActionSlot::default(); 66],
             pet_slots: vec![MobilePetSlot::default(); 10],
             pet_portrait_icon: None,
+            action_polled_at: None,
+            settings: MobileSettings::default(),
+            perf_head: String::new(),
+            perf_tail: String::new(),
+            perf_dirty: false,
+            settings_loaded: false,
             initialized_vm: 0,
             initialized_glue_vm: 0,
             last_glue_host: String::new(),
@@ -216,6 +326,11 @@ if not ANILLA_MOBILE_BOOTED then
   ANILLA_MOBILE_BOOTED = true
   ANILLA_EDIT_HUD_REQUESTED = false
   ANILLA_EDIT_MODE = false
+  ANILLA_CAM_SENS_X = ANILLA_CAM_SENS_X or 1.0
+  ANILLA_CAM_SENS_Y = ANILLA_CAM_SENS_Y or 1.0
+  ANILLA_CAM_SLOP = ANILLA_CAM_SLOP or 16
+  ANILLA_CAM_INVERT = ANILLA_CAM_INVERT or false
+  ANILLA_PERF_ENABLED = ANILLA_PERF_ENABLED or false
 
   local function safeHide(f)
     if not f then return end
@@ -324,12 +439,339 @@ if not ANILLA_MOBILE_BOOTED then
     end)
   end
 
-  -- 3. 在 ESC 菜单 (GameMenuFrame) 中插入一行「编辑 HUD」
+  -- 3. 屏幕顶上方单行性能监控条（帧数 / 延迟 / 功耗 / 温度 / GPU / CPU / 内存，不拦截触控）
+  local function getHudFont()
+    if GameFontNormal and GameFontNormal.GetFont then
+      local f, sz, fl = GameFontNormal:GetFont()
+      if f and f ~= "" then return f, sz or 12, fl or "" end
+    end
+    if ChatFontNormal and ChatFontNormal.GetFont then
+      local f, sz, fl = ChatFontNormal:GetFont()
+      if f and f ~= "" then return f, sz or 12, fl or "" end
+    end
+    return "Fonts\\ARKai_T.ttf", 12, ""
+  end
+
+  local function ensurePerfBar()
+    if AnillaPerfBar then return AnillaPerfBar end
+    local bar = CreateFrame("Frame", "AnillaPerfBar", UIParent)
+    bar:SetFrameStrata("HIGH")
+    bar:SetFrameLevel(90)
+    bar:SetHeight(22)
+    bar:SetWidth(360)
+    bar:SetPoint("TOP", UIParent, "TOP", 0, -4)
+    if bar.EnableMouse then bar:EnableMouse(false) end
+    if bar.SetBackdrop then
+      pcall(function()
+        bar:SetBackdrop({
+          bgFile = "Interface\\Tooltips\\UI-Tooltip-Background",
+          edgeFile = "Interface\\Tooltips\\UI-Tooltip-Border",
+          tile = true, tileSize = 16, edgeSize = 10,
+          insets = { left = 2, right = 2, top = 2, bottom = 2 },
+        })
+        bar:SetBackdropColor(0.03, 0.04, 0.06, 0.72)
+        bar:SetBackdropBorderColor(0.75, 0.64, 0.39, 0.78)
+      end)
+    end
+    local fs = bar:CreateFontString("AnillaPerfBarText", "OVERLAY")
+    local fontPath, _, fontFlags = getHudFont()
+    pcall(function() fs:SetFont(fontPath, 11, fontFlags) end)
+    fs:SetPoint("CENTER", bar, "CENTER", 0, 0)
+    fs:SetTextColor(0.96, 0.94, 0.86, 1.0)
+    if fs.SetShadowOffset then fs:SetShadowOffset(1, -1) end
+    if fs.SetShadowColor then fs:SetShadowColor(0, 0, 0, 1) end
+    fs:SetText("FPS -- | 延迟 --ms | 正在采集性能数据...")
+    bar.text = fs
+    bar:Hide()
+    AnillaPerfBar = bar
+    return bar
+  end
+
+  local function refreshPerfUi()
+    pcall(function()
+      local bar = ensurePerfBar()
+      if ANILLA_PERF_ENABLED then
+        bar:Show()
+      else
+        bar:Hide()
+      end
+      if GameMenuButtonPerfMonitor then
+        if ANILLA_PERF_ENABLED then
+          GameMenuButtonPerfMonitor:SetText("性能监控：开")
+        else
+          GameMenuButtonPerfMonitor:SetText("性能监控：关")
+        end
+      end
+    end)
+  end
+
+  function ANILLA_SET_PERF_TEXT(head, tail)
+    pcall(function()
+      local bar = ensurePerfBar()
+      if not ANILLA_PERF_ENABLED then
+        bar:Hide()
+        return
+      end
+      local lat = 0
+      if GetNetStats then
+        local _, _, ms = GetNetStats()
+        lat = math.floor((tonumber(ms) or 0) + 0.5)
+      end
+      local parts = {}
+      if head and head ~= "" then
+        parts[#parts + 1] = head
+      end
+      parts[#parts + 1] = string.format("延迟 %dms", lat)
+      if tail and tail ~= "" then
+        parts[#parts + 1] = tail
+      end
+      local line = table.concat(parts, " | ")
+      bar.text:SetText(line)
+      local tw = bar.text.GetStringWidth and bar.text:GetStringWidth() or 320
+      local maxW = (UIParent and UIParent.GetWidth and UIParent:GetWidth() or 1024) * 0.90
+      bar:SetWidth(math.min(maxW, math.max(200, tw + 22)))
+      bar:Show()
+    end)
+  end
+
+  -- 3b. 视角灵敏度与滑动触发距离设置窗口（ESC 菜单 -> 视角设置）
+  local camWidgets = {}
+  local function clampNum(v, lo, hi)
+    if v < lo then return lo end
+    if v > hi then return hi end
+    return v
+  end
+
+  local function refreshCameraDialog()
+    if camWidgets.sensX then
+      camWidgets.sensX.refresh(ANILLA_CAM_SENS_X)
+    end
+    if camWidgets.sensY then
+      camWidgets.sensY.refresh(ANILLA_CAM_SENS_Y)
+    end
+    if camWidgets.slop then
+      camWidgets.slop.refresh(ANILLA_CAM_SLOP)
+    end
+    if camWidgets.invert then
+      camWidgets.invert:SetChecked(ANILLA_CAM_INVERT and 1 or nil)
+    end
+  end
+
+  local function ensureCameraSettingsDialog()
+    if AnillaCameraSettingsFrame then
+      refreshCameraDialog()
+      return AnillaCameraSettingsFrame
+    end
+    local fontPath, _, fontFlags = getHudFont()
+    local dlg = CreateFrame("Frame", "AnillaCameraSettingsFrame", UIParent)
+    dlg:SetFrameStrata("DIALOG")
+    dlg:SetFrameLevel(120)
+    dlg:SetWidth(372)
+    dlg:SetHeight(296)
+    dlg:SetPoint("CENTER", UIParent, "CENTER", 0, 12)
+    if dlg.EnableMouse then dlg:EnableMouse(true) end
+    if dlg.SetBackdrop then
+      pcall(function()
+        dlg:SetBackdrop({
+          bgFile = "Interface\\DialogFrame\\UI-DialogBox-Background-Dark",
+          edgeFile = "Interface\\DialogFrame\\UI-DialogBox-Border",
+          tile = true, tileSize = 32, edgeSize = 24,
+          insets = { left = 8, right = 8, top = 8, bottom = 8 },
+        })
+        dlg:SetBackdropColor(0.05, 0.05, 0.07, 0.95)
+      end)
+    end
+
+    local title = dlg:CreateFontString(nil, "OVERLAY")
+    pcall(function() title:SetFont(fontPath, 15, fontFlags) end)
+    title:SetTextColor(1.0, 0.84, 0.24, 1.0)
+    title:SetPoint("TOP", dlg, "TOP", 0, -18)
+    title:SetText("视角滑动灵敏度设置")
+
+    local sub = dlg:CreateFontString(nil, "OVERLAY")
+    pcall(function() sub:SetFont(fontPath, 11, fontFlags) end)
+    sub:SetTextColor(0.78, 0.78, 0.80, 0.92)
+    sub:SetPoint("TOP", title, "BOTTOM", 0, -4)
+    sub:SetText("调整右侧滑屏转动视角的速度与防误触滑动距离")
+
+    local function makeStepperRow(idPrefix, yOffset, label, minV, maxV, stepV, fmtFn, getFn, setFn)
+      local lbl = dlg:CreateFontString(nil, "OVERLAY")
+      pcall(function() lbl:SetFont(fontPath, 12, fontFlags) end)
+      lbl:SetTextColor(0.96, 0.92, 0.80, 1.0)
+      lbl:SetPoint("TOPLEFT", dlg, "TOPLEFT", 24, yOffset)
+      lbl:SetText(label)
+
+      local valFs = dlg:CreateFontString(nil, "OVERLAY")
+      pcall(function() valFs:SetFont(fontPath, 12, fontFlags) end)
+      valFs:SetTextColor(1.0, 0.86, 0.32, 1.0)
+      valFs:SetPoint("TOPRIGHT", dlg, "TOPRIGHT", -24, yOffset)
+
+      local minusBtn = CreateFrame("Button", idPrefix .. "MinusBtn", dlg, "UIPanelButtonTemplate")
+      minusBtn:SetWidth(36)
+      minusBtn:SetHeight(24)
+      minusBtn:SetPoint("TOPLEFT", dlg, "TOPLEFT", 24, yOffset - 20)
+      minusBtn:SetText("-")
+
+      local plusBtn = CreateFrame("Button", idPrefix .. "PlusBtn", dlg, "UIPanelButtonTemplate")
+      plusBtn:SetWidth(36)
+      plusBtn:SetHeight(24)
+      plusBtn:SetPoint("TOPRIGHT", dlg, "TOPRIGHT", -24, yOffset - 20)
+      plusBtn:SetText("+")
+
+      local track = CreateFrame("Button", idPrefix .. "TrackBtn", dlg)
+      track:SetHeight(16)
+      track:SetPoint("LEFT", minusBtn, "RIGHT", 10, 0)
+      track:SetPoint("RIGHT", plusBtn, "LEFT", -10, 0)
+      if track.SetBackdrop then
+        pcall(function()
+          track:SetBackdrop({
+            bgFile = "Interface\\Tooltips\\UI-Tooltip-Background",
+            edgeFile = "Interface\\Tooltips\\UI-Tooltip-Border",
+            tile = true, tileSize = 16, edgeSize = 8,
+            insets = { left = 2, right = 2, top = 2, bottom = 2 },
+          })
+          track:SetBackdropColor(0.05, 0.05, 0.07, 0.92)
+          track:SetBackdropBorderColor(0.75, 0.64, 0.39, 0.85)
+        end)
+      end
+
+      local fill = track:CreateTexture(nil, "ARTWORK")
+      fill:SetTexture("Interface\\TargetingFrame\\UI-StatusBar")
+      fill:SetVertexColor(0.84, 0.68, 0.28, 0.94)
+      fill:SetPoint("TOPLEFT", track, "TOPLEFT", 3, -3)
+      fill:SetPoint("BOTTOMLEFT", track, "BOTTOMLEFT", 3, 3)
+      fill:SetWidth(40)
+
+      local function refresh(v)
+        local c = clampNum(v, minV, maxV)
+        valFs:SetText(fmtFn(c))
+        local ratio = (c - minV) / math.max(0.0001, maxV - minV)
+        local tw = (track.GetWidth and track:GetWidth()) or 220
+        if tw < 40 then tw = 220 end
+        fill:SetWidth(math.max(4, (tw - 6) * ratio))
+      end
+
+      minusBtn:SetScript("OnClick", function()
+        local nv = clampNum(getFn() - stepV, minV, maxV)
+        setFn(nv)
+        refresh(nv)
+      end)
+      plusBtn:SetScript("OnClick", function()
+        local nv = clampNum(getFn() + stepV, minV, maxV)
+        setFn(nv)
+        refresh(nv)
+      end)
+      track:SetScript("OnClick", function(self)
+        pcall(function()
+          if not GetCursorPosition or not self.GetLeft or not self.GetWidth then return end
+          local cx = GetCursorPosition()
+          local sc = (self.GetEffectiveScale and self:GetEffectiveScale()) or 1
+          local left = self:GetLeft()
+          local width = self:GetWidth()
+          if left and width and width > 1 then
+            local ratio = clampNum(((cx / sc) - left) / width, 0, 1)
+            local raw = minV + ratio * (maxV - minV)
+            local snapped = minV + math.floor((raw - minV) / stepV + 0.5) * stepV
+            local nv = clampNum(snapped, minV, maxV)
+            setFn(nv)
+            refresh(nv)
+          end
+        end)
+      end)
+
+      refresh(getFn())
+      return { refresh = refresh }
+    end
+
+    camWidgets.sensX = makeStepperRow(
+      "AnillaCamSensX",
+      -58,
+      "水平灵敏度（左右转向）",
+      0.2, 3.0, 0.1,
+      function(v) return string.format("%.1fx", v) end,
+      function() return ANILLA_CAM_SENS_X end,
+      function(v) ANILLA_CAM_SENS_X = math.floor(v * 10 + 0.5) / 10 end
+    )
+    camWidgets.sensY = makeStepperRow(
+      "AnillaCamSensY",
+      -114,
+      "垂直灵敏度（上下俯仰）",
+      0.2, 3.0, 0.1,
+      function(v) return string.format("%.1fx", v) end,
+      function() return ANILLA_CAM_SENS_Y end,
+      function(v) ANILLA_CAM_SENS_Y = math.floor(v * 10 + 0.5) / 10 end
+    )
+    camWidgets.slop = makeStepperRow(
+      "AnillaCamSlop",
+      -170,
+      "滑动触发距离（越小越灵敏，越大防误触）",
+      4, 48, 2,
+      function(v) return string.format("%d px", math.floor(v + 0.5)) end,
+      function() return ANILLA_CAM_SLOP end,
+      function(v) ANILLA_CAM_SLOP = math.floor(v + 0.5) end
+    )
+
+    local invCheck = CreateFrame("CheckButton", "AnillaCamInvertCheck", dlg, "UICheckButtonTemplate")
+    invCheck:SetPoint("TOPLEFT", dlg, "TOPLEFT", 22, -222)
+    invCheck:SetChecked(ANILLA_CAM_INVERT and 1 or nil)
+    invCheck:SetScript("OnClick", function(self)
+      ANILLA_CAM_INVERT = self:GetChecked() and true or false
+    end)
+    local invText = _G["AnillaCamInvertCheckText"]
+    if invText then
+      invText:SetText("反转上下滑动视角方向")
+    else
+      local fs = dlg:CreateFontString(nil, "OVERLAY")
+      pcall(function() fs:SetFont(fontPath, 12, fontFlags) end)
+      fs:SetTextColor(0.96, 0.92, 0.80, 1.0)
+      fs:SetPoint("LEFT", invCheck, "RIGHT", 4, 0)
+      fs:SetText("反转上下滑动视角方向")
+    end
+    camWidgets.invert = invCheck
+
+    local resetBtn = CreateFrame("Button", "AnillaCamResetBtn", dlg, "UIPanelButtonTemplate")
+    resetBtn:SetWidth(116)
+    resetBtn:SetHeight(26)
+    resetBtn:SetPoint("BOTTOMRIGHT", dlg, "BOTTOM", -10, 18)
+    resetBtn:SetText("恢复默认")
+    resetBtn:SetScript("OnClick", function()
+      ANILLA_CAM_SENS_X = 1.0
+      ANILLA_CAM_SENS_Y = 1.0
+      ANILLA_CAM_SLOP = 16
+      ANILLA_CAM_INVERT = false
+      refreshCameraDialog()
+    end)
+
+    local doneBtn = CreateFrame("Button", "AnillaCamDoneBtn", dlg, "UIPanelButtonTemplate")
+    doneBtn:SetWidth(116)
+    doneBtn:SetHeight(26)
+    doneBtn:SetPoint("BOTTOMLEFT", dlg, "BOTTOM", 10, 18)
+    doneBtn:SetText("完成")
+    doneBtn:SetScript("OnClick", function()
+      dlg:Hide()
+    end)
+
+    dlg:Hide()
+    AnillaCameraSettingsFrame = dlg
+    return dlg
+  end
+
+  function ANILLA_SYNC_SETTINGS(sx, sy, slop, inv, perf)
+    ANILLA_CAM_SENS_X = tonumber(sx) or 1.0
+    ANILLA_CAM_SENS_Y = tonumber(sy) or 1.0
+    ANILLA_CAM_SLOP = tonumber(slop) or 16
+    ANILLA_CAM_INVERT = (inv == 1 or inv == true)
+    ANILLA_PERF_ENABLED = (perf == 1 or perf == true)
+    refreshPerfUi()
+    refreshCameraDialog()
+  end
+
+  -- 3c. 在 ESC 菜单 (GameMenuFrame) 中插入三项移动端功能：「编辑 HUD」「视角设置」「性能监控」
   pcall(function()
     if GameMenuFrame and not GameMenuButtonEditHud then
-      local btn = CreateFrame("Button", "GameMenuButtonEditHud", GameMenuFrame, "GameMenuButtonTemplate")
-      btn:SetText("编辑 HUD")
-      btn:SetScript("OnClick", function()
+      local btnEdit = CreateFrame("Button", "GameMenuButtonEditHud", GameMenuFrame, "GameMenuButtonTemplate")
+      btnEdit:SetText("编辑 HUD")
+      btnEdit:SetScript("OnClick", function()
         ANILLA_EDIT_HUD_REQUESTED = true
         if HideUIPanel then
           HideUIPanel(GameMenuFrame)
@@ -337,25 +779,64 @@ if not ANILLA_MOBILE_BOOTED then
           GameMenuFrame:Hide()
         end
       end)
+
+      local btnCam = CreateFrame("Button", "GameMenuButtonCameraSettings", GameMenuFrame, "GameMenuButtonTemplate")
+      btnCam:SetText("视角设置")
+      btnCam:SetScript("OnClick", function()
+        if HideUIPanel then
+          HideUIPanel(GameMenuFrame)
+        else
+          GameMenuFrame:Hide()
+        end
+        pcall(function()
+          local dlg = ensureCameraSettingsDialog()
+          if dlg then
+            refreshCameraDialog()
+            dlg:Show()
+          end
+        end)
+      end)
+
+      local btnPerf = CreateFrame("Button", "GameMenuButtonPerfMonitor", GameMenuFrame, "GameMenuButtonTemplate")
+      btnPerf:SetText(ANILLA_PERF_ENABLED and "性能监控：开" or "性能监控：关")
+      btnPerf:SetScript("OnClick", function()
+        ANILLA_PERF_ENABLED = not ANILLA_PERF_ENABLED
+        refreshPerfUi()
+      end)
+
       local anchor = GameMenuButtonKeybindings or GameMenuButtonUIOptions or GameMenuButtonOptions
       if anchor then
         local pt, rel, relPt, ox, oy = anchor:GetPoint(1)
         if pt then
-          btn:SetPoint(pt, rel, relPt, ox or 0, oy or 0)
+          btnEdit:SetPoint(pt, rel, relPt, ox or 0, oy or 0)
+          btnCam:SetPoint("TOP", btnEdit, "BOTTOM", 0, -2)
+          btnPerf:SetPoint("TOP", btnCam, "BOTTOM", 0, -2)
           anchor:ClearAllPoints()
-          anchor:SetPoint("TOP", btn, "BOTTOM", 0, -2)
+          anchor:SetPoint("TOP", btnPerf, "BOTTOM", 0, -2)
           local h = GameMenuFrame:GetHeight()
           if h and h > 0 then
-            GameMenuFrame:SetHeight(h + 26)
+            GameMenuFrame:SetHeight(h + 74)
           end
         else
-          btn:SetPoint("TOP", GameMenuFrame, "TOP", 0, -140)
+          btnEdit:SetPoint("TOP", GameMenuFrame, "TOP", 0, -130)
+          btnCam:SetPoint("TOP", btnEdit, "BOTTOM", 0, -2)
+          btnPerf:SetPoint("TOP", btnCam, "BOTTOM", 0, -2)
         end
       else
-        btn:SetPoint("TOP", GameMenuFrame, "TOP", 0, -140)
+        btnEdit:SetPoint("TOP", GameMenuFrame, "TOP", 0, -130)
+        btnCam:SetPoint("TOP", btnEdit, "BOTTOM", 0, -2)
+        btnPerf:SetPoint("TOP", btnCam, "BOTTOM", 0, -2)
+      end
+
+      if GameMenuFrame.HookScript and not GameMenuFrame.__anillaPerfHook then
+        GameMenuFrame.__anillaPerfHook = true
+        GameMenuFrame:HookScript("OnShow", function()
+          refreshPerfUi()
+        end)
       end
     end
   end)
+  refreshPerfUi()
 
   -- 4. 原版框体偏移、底中聊天区强锁定、右侧任务栏左移避让（挂钩防止 FrameXML 重置）
   local lastStockArgs = nil
@@ -700,21 +1181,52 @@ if not ANILLA_MOBILE_BOOTED then
 
     local now = GetTime and GetTime() or 0
     local idx = 2
+    local hasTarget = UnitExists and UnitExists("target") and true or false
     for slot = 1, 66 do
       local tex = GetActionTexture and GetActionTexture(slot) or nil
       if tex and tex ~= "" then
-        local usable = IsUsableAction and IsUsableAction(slot)
+        local usable, noMana = nil, nil
+        if IsUsableAction then
+          usable, noMana = IsUsableAction(slot)
+        end
         local start, dur, enable = 0, 0, 1
         if GetActionCooldown then
           start, dur, enable = GetActionCooldown(slot)
         end
-        local onCd = (enable == 1 and dur and dur > 1.5 and start and (start + dur - now) > 0.05) and 1 or 0
+        start = tonumber(start) or 0
+        dur = tonumber(dur) or 0
+        local remain = 0
+        if enable ~= 0 and enable ~= false and dur > 0 and start > 0 then
+          remain = start + dur - now
+          if remain < 0 then remain = 0 end
+          if remain > dur then remain = dur end
+        end
+        local onCd = (dur > 1.5 and remain > 0.05) and 1 or 0
+        local oor = 0
+        if hasTarget and IsActionInRange then
+          local hasRange = true
+          if ActionHasRange then hasRange = ActionHasRange(slot) and true or false end
+          if hasRange and IsActionInRange(slot) == 0 then oor = 1 end
+        end
         local act = ((IsCurrentAction and IsCurrentAction(slot)) or (IsAutoRepeatAction and IsAutoRepeatAction(slot))) and 1 or 0
         local cnt = GetActionCount and GetActionCount(slot) or 0
-        out[idx] = string.format("A|%d|%s|%d|%d|%d|%d", slot, tex, usable and 1 or 0, onCd, act, cnt)
+        out[idx] = string.format(
+          "A|%d|%s|%d|%d|%d|%d|%.2f|%.2f|%d|%d",
+          slot, tex, usable and 1 or 0, onCd, act, cnt, remain, dur, noMana and 1 or 0, oor
+        )
         idx = idx + 1
       end
     end
+
+    out[idx] = string.format(
+      "S|%.2f|%.2f|%d|%d|%d",
+      tonumber(ANILLA_CAM_SENS_X) or 1.0,
+      tonumber(ANILLA_CAM_SENS_Y) or 1.0,
+      tonumber(ANILLA_CAM_SLOP) or 16,
+      ANILLA_CAM_INVERT and 1 or 0,
+      ANILLA_PERF_ENABLED and 1 or 0
+    )
+    idx = idx + 1
 
     local hasPet = (HasPetUI and HasPetUI()) and true or false
     if hasPet then
@@ -1273,7 +1785,15 @@ pub(crate) fn drive_mobile_hud_in_dispatch(world: &mut World) {
         return;
     }
 
-    // 1. 若当前 Lua VM 是新会话（首次进世界或 `/reload`），幂等注入移动端 UI 脚本。
+    // 0. 首次加载持久化移动端设置（视角灵敏度、滑动距离、性能监控开关）。
+    if let Some(mut snap) = world.get_resource_mut::<MobileHudSnapshot>() {
+        if !snap.settings_loaded {
+            snap.settings = MobileSettings::load();
+            snap.settings_loaded = true;
+        }
+    }
+
+    // 1. 若当前 Lua VM 是新会话（首次进世界或 `/reload`），幂等注入移动端 UI 脚本并回填设置。
     let vm_session = world
         .get_non_send_resource::<benilla_ui::script::UiScript>()
         .map(|s| s.session())
@@ -1290,6 +1810,21 @@ pub(crate) fn drive_mobile_hud_in_dispatch(world: &mut World) {
             warn!("mobile_hud init lua failed: {e}");
         } else if let Some(mut snap) = world.get_resource_mut::<MobileHudSnapshot>() {
             snap.initialized_vm = vm_session;
+            snap.perf_dirty = snap.settings.perf_overlay;
+        }
+        if let Some(settings) = world
+            .get_resource::<MobileHudSnapshot>()
+            .map(|s| s.settings)
+        {
+            let sync_lua = format!(
+                "if ANILLA_SYNC_SETTINGS then ANILLA_SYNC_SETTINGS({:.2},{:.2},{:.0},{},{}) end",
+                settings.cam_sens_x,
+                settings.cam_sens_y,
+                settings.cam_slop_px,
+                u8::from(settings.cam_invert_y),
+                u8::from(settings.perf_overlay),
+            );
+            let _ = crate::ui_script::safe_world::lend(world, |s| s.run(&sync_lua));
         }
         // 新 VM 挂载完毕后立即重放上一次缓存的原版框体偏移。
         let cached_layout = world
@@ -1458,10 +1993,29 @@ pub(crate) fn drive_mobile_hud_in_dispatch(world: &mut World) {
         if let Some(Ok(payload)) = polled {
             if !payload.is_empty() {
                 if let Some(mut snap) = world.get_resource_mut::<MobileHudSnapshot>() {
+                    snap.action_polled_at = Some(now);
                     parse_poll_payload(&payload, &mut snap, ecs_carrying, ecs_has_pet);
                 }
             }
         }
+    }
+
+    // 6. 当性能监控开关开启且平台层产生了新一帧采集文字时，推送给屏幕顶上方单行监控条。
+    let perf_update = world
+        .get_resource_mut::<MobileHudSnapshot>()
+        .and_then(|mut snap| {
+            if snap.settings.perf_overlay && snap.perf_dirty {
+                snap.perf_dirty = false;
+                Some((snap.perf_head.clone(), snap.perf_tail.clone()))
+            } else {
+                None
+            }
+        });
+    if let Some((head, tail)) = perf_update {
+        let eh = escape_lua_string(&head);
+        let et = escape_lua_string(&tail);
+        let code = format!(r#"if ANILLA_SET_PERF_TEXT then ANILLA_SET_PERF_TEXT("{eh}","{et}") end"#);
+        let _ = crate::ui_script::safe_world::lend(world, |s| s.run(&code));
     }
 }
 
@@ -1557,13 +2111,55 @@ fn parse_poll_payload(
                     .next()
                     .and_then(|v| v.parse::<u32>().ok())
                     .unwrap_or(0);
+                let cd_remaining = parts
+                    .next()
+                    .and_then(|v| v.parse::<f32>().ok())
+                    .filter(|v| v.is_finite())
+                    .unwrap_or(0.0)
+                    .max(0.0);
+                let cd_duration = parts
+                    .next()
+                    .and_then(|v| v.parse::<f32>().ok())
+                    .filter(|v| v.is_finite())
+                    .unwrap_or(0.0)
+                    .max(0.0);
+                let no_mana = parts.next() == Some("1");
+                let out_of_range = parts.next() == Some("1");
                 snap.action_slots[slot_idx - 1] = MobileActionSlot {
                     texture: (!tex.is_empty()).then(|| tex.to_string()),
                     usable,
                     on_cooldown: on_cd,
                     active,
                     count,
+                    cd_remaining,
+                    cd_duration,
+                    no_mana,
+                    out_of_range,
                 };
+            }
+            "S" => {
+                let mut num = || parts.next().and_then(|v| v.parse::<f32>().ok());
+                let sx = num();
+                let sy = num();
+                let slop = num();
+                let inv = num();
+                let perf = num();
+                if let (Some(sx), Some(sy), Some(slop), Some(inv), Some(perf)) =
+                    (sx, sy, slop, inv, perf)
+                {
+                    let next = MobileSettings {
+                        cam_sens_x: sx,
+                        cam_sens_y: sy,
+                        cam_slop_px: slop,
+                        cam_invert_y: inv >= 0.5,
+                        perf_overlay: perf >= 0.5,
+                    }
+                    .clamped();
+                    if snap.settings_loaded && next != snap.settings {
+                        snap.settings = next;
+                        next.save();
+                    }
+                }
             }
             "P" => {
                 lua_has_pet = parts.next() == Some("1") || ecs_has_pet;

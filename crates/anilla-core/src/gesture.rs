@@ -152,6 +152,14 @@ pub struct TouchRouter {
     pub offsets: HudOffsets,
     pub edit_snap: bool,
     pub chat_expanded: bool,
+    /// 右侧滑屏转视角水平灵敏度倍率（0.2~3.0，默认 1.0）。
+    pub cam_sens_x: f32,
+    /// 右侧滑屏转视角垂直灵敏度倍率（0.2~3.0，默认 1.0）。
+    pub cam_sens_y: f32,
+    /// 右侧滑屏转视角触发滑动距离阈值（像素，4~48，默认 16）。
+    pub cam_slop_px: f32,
+    /// 上下滑动转视角方向反转。
+    pub cam_invert_y: bool,
     hud_minimized: bool,
     radial_open: bool,
     edit_mode: bool,
@@ -177,6 +185,10 @@ impl Default for TouchRouter {
             offsets: HudOffsets::default(),
             edit_snap: true,
             chat_expanded: false,
+            cam_sens_x: 1.0,
+            cam_sens_y: 1.0,
+            cam_slop_px: POINTER_DRAG_SLOP_PX,
+            cam_invert_y: false,
             hud_minimized: false,
             radial_open: false,
             edit_mode: false,
@@ -543,9 +555,14 @@ impl TouchRouter {
                         if p.id == id {
                             let delta = pos.sub(p.last_pos);
                             p.last_pos = pos;
+                            let drag_slop = if p.drag_button == MouseBtn::Right {
+                                self.cam_slop_px.clamp(4.0, 48.0)
+                            } else {
+                                POINTER_DRAG_SLOP_PX
+                            };
                             if !p.dragging
                                 && !p.long_pressed
-                                && pos.distance(p.start_pos) >= POINTER_DRAG_SLOP_PX
+                                && pos.distance(p.start_pos) >= drag_slop
                             {
                                 p.dragging = true;
                                 out.push(TouchAction::MouseMove(p.start_pos));
@@ -557,7 +574,15 @@ impl TouchRouter {
                                     out.push(TouchAction::MouseMove(pos));
                                 }
                                 if delta.x != 0.0 || delta.y != 0.0 {
-                                    out.push(TouchAction::MouseMotion(delta));
+                                    let motion = if p.drag_button == MouseBtn::Right {
+                                        let sx = self.cam_sens_x.clamp(0.2, 3.0);
+                                        let sy = self.cam_sens_y.clamp(0.2, 3.0)
+                                            * if self.cam_invert_y { -1.0 } else { 1.0 };
+                                        Point::new(delta.x * sx, delta.y * sy)
+                                    } else {
+                                        delta
+                                    };
+                                    out.push(TouchAction::MouseMotion(motion));
                                 }
                             }
                             self.primary_pointer = Some(p);

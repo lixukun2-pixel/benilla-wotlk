@@ -899,8 +899,134 @@ fn blend_pixel(
     pixels[idx + 3] = (out_a.clamp(0.0, 1.0) * 255.0) as u8;
 }
 
+/// 生成动作条冷却顺时针扇形半透明黑影遮罩（`step` = 1..=`total_steps`，从 12 点钟方向顺时针收窄）。
+pub(crate) fn make_cd_sweep_image(step: u32, total_steps: u32) -> Image {
+    let size = 96u32;
+    let mut pixels = vec![0u8; (size * size * 4) as usize];
+    let center = (size as f32) * 0.5;
+    // 精确落在原生古铜金属外环内侧，绝不遮盖金属边框。
+    let inner_r = center - 8.5;
+    let frac = (step as f32 / total_steps.max(1) as f32).clamp(0.0, 1.0);
+    if frac <= 0.001 {
+        return rgba_image(size, size, pixels);
+    }
+    // 已走过的角度范围：[0, elapsed_ang)，剩余阴影区：[elapsed_ang, 2*PI]。
+    let elapsed_ang = (1.0 - frac) * 2.0 * PI;
+
+    for y in 0..size {
+        for x in 0..size {
+            let dx = (x as f32 + 0.5) - center;
+            let dy = (y as f32 + 0.5) - center;
+            let dist = (dx * dx + dy * dy).sqrt();
+            if dist > inner_r + 0.8 {
+                continue;
+            }
+            let disc_cov = (inner_r + 0.5 - dist).clamp(0.0, 1.0);
+            // 从正上方 (0, -1) 顺时针起算角度，范围 [0, 2*PI)。
+            let mut cw_ang = dx.atan2(-dy);
+            if cw_ang < 0.0 {
+                cw_ang += 2.0 * PI;
+            }
+            if cw_ang >= elapsed_ang {
+                // 扫描指针边缘加一条柔和亮白细边增强转动辨识度。
+                let edge_dist = (cw_ang - elapsed_ang) * dist;
+                if frac < 0.985 && edge_dist < 1.8 && dist > 3.0 {
+                    blend_pixel(&mut pixels, size, x, y, 0.94, 0.96, 1.0, 0.65 * disc_cov);
+                } else {
+                    blend_pixel(&mut pixels, size, x, y, 0.02, 0.03, 0.05, 0.68 * disc_cov);
+                }
+            }
+        }
+    }
+
+    rgba_image(size, size, pixels)
+}
+
+/// 生成动作条居中冷却倒计时粗体数字贴图（带 8 向黑描边，支持秒/小数/分/时）。
+pub(crate) fn make_cd_text_image(label: &str, urgent: bool) -> Image {
+    let size = 96u32;
+    let mut pixels = vec![0u8; (size * size * 4) as usize];
+    let chars: Vec<char> = label.chars().collect();
+    if chars.is_empty() {
+        return rgba_image(size, size, pixels);
+    }
+
+    let scale: u32 = match chars.len() {
+        1 => 6,
+        2 => 5,
+        3 => 4,
+        _ => 3,
+    };
+    let gap = scale.max(2);
+    let char_w = |ch: char| -> u32 { if ch == '.' { 2 * scale } else { 5 * scale } };
+    let total_w: u32 = chars.iter().map(|&c| char_w(c)).sum::<u32>()
+        + (chars.len().saturating_sub(1) as u32) * gap;
+    let char_h = 7 * scale;
+    let start_x = size.saturating_sub(total_w) / 2;
+    let start_y = size.saturating_sub(char_h) / 2;
+
+    let (fr, fg, fb) = if urgent {
+        (1.0, 0.88, 0.22)
+    } else {
+        (0.99, 0.98, 0.94)
+    };
+
+    let mut gx = start_x;
+    for &ch in &chars {
+        let rows = glyph_5x7(ch);
+        let draw_x = if ch == '.' { gx.saturating_sub(scale) } else { gx };
+        // 厚实 8 向黑色描边，确保任何亮色技能图标上倒计时都清晰锐利。
+        let offsets: [(i32, i32); 8] = [
+            (-2, 0),
+            (2, 0),
+            (0, -2),
+            (0, 2),
+            (-2, -2),
+            (2, -2),
+            (-2, 2),
+            (2, 2),
+        ];
+        for (ox, oy) in offsets {
+            let px = (draw_x as i32 + ox).max(0) as u32;
+            let py = (start_y as i32 + oy).max(0) as u32;
+            draw_glyph(&mut pixels, size, px, py, scale, rows, 0.0, 0.0, 0.0, 0.92);
+        }
+        draw_glyph(&mut pixels, size, draw_x, start_y, scale, rows, fr, fg, fb, 1.0);
+        gx += char_w(ch) + gap;
+    }
+
+    rgba_image(size, size, pixels)
+}
+
+/// 生成动作条状态内光环贴图（用于清晰区分超距红圈与缺蓝蓝圈）。
+pub(crate) fn make_status_ring_image(r: f32, g: f32, b: f32) -> Image {
+    let size = 96u32;
+    let mut pixels = vec![0u8; (size * size * 4) as usize];
+    let center = (size as f32) * 0.5;
+    let outer_r = center - 7.5;
+    let inner_r = outer_r - 9.0;
+
+    for y in 0..size {
+        for x in 0..size {
+            let dx = (x as f32 + 0.5) - center;
+            let dy = (y as f32 + 0.5) - center;
+            let dist = (dx * dx + dy * dy).sqrt();
+            if dist > outer_r + 1.0 || dist < inner_r - 1.0 {
+                continue;
+            }
+            let outer_cov = (outer_r + 0.6 - dist).clamp(0.0, 1.0);
+            let t = ((dist - inner_r) / (outer_r - inner_r)).clamp(0.0, 1.0);
+            let a = t * t * 0.88 * outer_cov;
+            blend_pixel(&mut pixels, size, x, y, r, g, b, a);
+        }
+    }
+
+    rgba_image(size, size, pixels)
+}
+
 fn glyph_5x7(c: char) -> [u8; 7] {
     match c.to_ascii_uppercase() {
+        '.' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x0C, 0x0C],
         '0' => [0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E],
         '1' => [0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E],
         '2' => [0x0E, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1F],

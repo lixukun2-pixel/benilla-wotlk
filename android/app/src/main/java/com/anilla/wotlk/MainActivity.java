@@ -2,7 +2,9 @@ package com.anilla.wotlk;
 
 import android.Manifest;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.pm.PackageManager;
+import android.os.BatteryManager;
 import android.os.Build;
 import android.os.Bundle;
 import android.speech.RecognitionListener;
@@ -86,6 +88,52 @@ public class MainActivity extends GameActivity {
         destroySpeechRecognizer();
         stopKeepAliveService();
         super.onDestroy();
+    }
+
+    /**
+     * Called from Rust via JNI when the top performance monitor is enabled.
+     * Returns "powerMw|tempX10|levelPct" using standard Android BatteryManager APIs (no special permissions).
+     */
+    public String samplePowerStats() {
+        try {
+            long powerMw = -1L;
+            int tempX10 = -1;
+            int levelPct = -1;
+
+            Intent battery = registerReceiver(null, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
+            int voltageMv = 0;
+            if (battery != null) {
+                voltageMv = battery.getIntExtra(BatteryManager.EXTRA_VOLTAGE, 0);
+                tempX10 = battery.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, -1);
+                int level = battery.getIntExtra(BatteryManager.EXTRA_LEVEL, -1);
+                int scale = battery.getIntExtra(BatteryManager.EXTRA_SCALE, 100);
+                if (level >= 0 && scale > 0) {
+                    levelPct = (level * 100) / scale;
+                }
+            }
+
+            BatteryManager bm = (BatteryManager) getSystemService(BATTERY_SERVICE);
+            if (bm != null && voltageMv > 0) {
+                long rawCurr = bm.getLongProperty(BatteryManager.BATTERY_PROPERTY_CURRENT_NOW);
+                if (rawCurr == Long.MIN_VALUE || rawCurr == 0L) {
+                    rawCurr = bm.getLongProperty(BatteryManager.BATTERY_PROPERTY_CURRENT_AVERAGE);
+                }
+                if (rawCurr != Long.MIN_VALUE && rawCurr != 0L) {
+                    double absCurr = Math.abs((double) rawCurr);
+                    // Android 规范返回微安 (µA)，少数旧 ROM 返回毫安 (mA)，按量级自动归一为安培 (A)。
+                    double amps = absCurr > 10000.0 ? (absCurr / 1_000_000.0) : (absCurr / 1_000.0);
+                    double volts = (double) voltageMv / 1_000.0;
+                    double mw = amps * volts * 1_000.0;
+                    if (mw >= 50.0 && mw <= 60_000.0) {
+                        powerMw = Math.round(mw);
+                    }
+                }
+            }
+
+            return powerMw + "|" + tempX10 + "|" + levelPct;
+        } catch (Throwable t) {
+            return "-1|-1|-1";
+        }
     }
 
     /**
