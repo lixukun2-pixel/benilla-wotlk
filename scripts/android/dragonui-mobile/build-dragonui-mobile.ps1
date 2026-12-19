@@ -28,8 +28,9 @@ $ErrorActionPreference = "Stop"
 
 $RootDir     = (Resolve-Path (Join-Path $PSScriptRoot "..\..\..")).Path
 $UpstreamDir = Join-Path $RootDir "android\.cache\DragonUI-upstream"
-$OutDir      = Join-Path $RootDir "android\.cache\DRWOW-AddOns"
-$ShimSrc     = Join-Path $PSScriptRoot "mobile_shim.lua"
+$OutDir         = Join-Path $RootDir "android\.cache\DRWOW-AddOns"
+$ShimSrc        = Join-Path $PSScriptRoot "mobile_shim.lua"
+$SpellSecureSrc = Join-Path $PSScriptRoot "book_secure_mobile.lua"
 
 function Resolve-Git {
     $cmd = Get-Command git -ErrorAction SilentlyContinue
@@ -257,7 +258,8 @@ Filter-ManifestLines -FilePath (Join-Path $optRoot "DragonUI_Options.toc") -Drop
     'panel\\tab_chat\.lua'
 )
 
-# 5. 调整 DragonUI_Options 面板默认尺寸适配手机横屏（740x520，防止超出 768 逻辑高）
+# 5. 移动端行为补丁：
+# 5a. 调整 DragonUI_Options 面板默认尺寸适配手机横屏（740x520，防止超出 768 逻辑高）
 $panelLuaPath = Join-Path $optRoot "panel\panel.lua"
 if (Test-Path $panelLuaPath) {
     $panelText = [System.IO.File]::ReadAllText($panelLuaPath)
@@ -266,6 +268,37 @@ if (Test-Path $panelLuaPath) {
     $panelText = $panelText -replace 'local WINDOW_MIN_WIDTH\s*=\s*760', 'local WINDOW_MIN_WIDTH  = 640'
     $panelText = $panelText -replace 'local WINDOW_MIN_HEIGHT\s*=\s*520', 'local WINDOW_MIN_HEIGHT = 440'
     [System.IO.File]::WriteAllText($panelLuaPath, $panelText, (New-Object System.Text.UTF8Encoding($false)))
+}
+
+# 5b. 放行 DRWOW「编辑 HUD」拖动玩家框体（保留巨龙时代玩家头像皮肤，解除 player.lua 对 PlayerFrame:SetPoint 的左上角强锁）
+$playerLuaPath = Join-Path $duiRoot "modules\unitframes\player.lua"
+if (Test-Path $playerLuaPath) {
+    $pTxt = [System.IO.File]::ReadAllText($playerLuaPath)
+    $pTxt = $pTxt -replace 'local function SecureGuard_Install\(\)\r?\n', "local function SecureGuard_Install()`n    if addon.DRWOW_MOBILE then return end`n"
+    $pTxt = $pTxt -replace 'local function ApplyWidgetPosition\(\)\r?\n', "local function ApplyWidgetPosition()`n    if addon.DRWOW_MOBILE then return end`n"
+    $pTxt = $pTxt -replace 'hooksecurefunc\(PlayerFrame, "SetPoint", function\(self, point, relativeTo, relativePoint, x, y\)\r?\n', "hooksecurefunc(PlayerFrame, `"SetPoint`", function(self, point, relativeTo, relativePoint, x, y)`n    if addon.DRWOW_MOBILE then return end`n"
+    [System.IO.File]::WriteAllText($playerLuaPath, $pTxt, (New-Object System.Text.UTF8Encoding($false)))
+}
+
+# 5c. 替换法术书为手机直驱版（消除 RestrictedExecution / SecureHandler 报错，恢复双页技能、翻页、切标签、施法与拖拽）
+Copy-Item -Force $SpellSecureSrc (Join-Path $duiRoot "modules\spellbook\book_secure.lua")
+
+$bookFramePath = Join-Path $duiRoot "modules\spellbook\book_frame.lua"
+if (Test-Path $bookFramePath) {
+    $bfTxt = [System.IO.File]::ReadAllText($bookFramePath)
+    $bfTxt = $bfTxt -replace 'local root = CreateFrame\("Frame", "DragonUI_SpellbookFrame", UIParent,\r?\n\s*"SecureHandlerShowHideTemplate,SecureHandlerMouseWheelTemplate"\)', "local root = CreateFrame(`"Frame`", `"DragonUI_SpellbookFrame`", UIParent)`n    tinsert(UISpecialFrames, `"DragonUI_SpellbookFrame`")"
+    [System.IO.File]::WriteAllText($bookFramePath, $bfTxt, (New-Object System.Text.UTF8Encoding($false)))
+}
+
+$bookAccessPath = Join-Path $duiRoot "modules\spellbook\book_access.lua"
+if (Test-Path $bookAccessPath) {
+    $baTxt = [System.IO.File]::ReadAllText($bookAccessPath)
+    $baTxt = $baTxt -replace 'local function buildMicroCatcher\(\)', "local function buildMicroCatcher()`n    if addon.DRWOW_MOBILE then return end"
+    $baTxt = $baTxt -replace 'function Book\.ShowActionGrids\(\)', "function Book.ShowActionGrids()`n    if addon.DRWOW_MOBILE then return end"
+    $baTxt = $baTxt -replace 'function Book\.HideActionGrids\(\)', "function Book.HideActionGrids()`n    if addon.DRWOW_MOBILE then return end"
+    $baTxt = $baTxt -replace 'local keyButton = CreateFrame\("Button", "DragonUI_SpellbookToggle", UIParent, "SecureHandlerClickTemplate"\)\r?\n\s*keyButton:Hide\(\)\r?\n\s*keyButton:RegisterForClicks\("AnyUp"\)\r?\n\s*SecureHandlerSetFrameRef\(keyButton, "root", Book\.root\)\r?\n\s*keyButton:SetAttribute\("_onclick", Book\.SNIPPET\.keys\)\r?\n\s*keyButton\.SpellbookSync = Book\.SyncLoud', "local keyButton = CreateFrame(`"Button`", `"DragonUI_SpellbookToggle`", UIParent)`n    keyButton:Hide()`n    keyButton:RegisterForClicks(`"AnyUp`")`n    keyButton:SetScript(`"OnClick`", function(_, btn) Book.ToggleBook(btn == `"RightButton`") end)"
+    $baTxt = $baTxt -replace 'function Book\.ReclaimBlizzardBook\(\)\r?\n\s*if not enabled\(\) or Book\.Locked\(\) or not SpellBookFrame:IsShown\(\) then return end\r?\n\s*local pet = SpellBookFrame\.bookType == BOOKTYPE_PET\r?\n\s*HideUIPanel\(SpellBookFrame\)\r?\n\s*Book\.OpenBook\(pet\)', "function Book.ReclaimBlizzardBook()`n    if not enabled() or not SpellBookFrame:IsShown() then return end`n    local pet = SpellBookFrame.bookType == BOOKTYPE_PET`n    HideUIPanel(SpellBookFrame)`n    if Book.IsOpen() and ((pet and Book.root:GetAttribute(`"cat`") == Book.PET) or (not pet and Book.root:GetAttribute(`"cat`") ~= Book.PET)) then`n        Book.CloseBook()`n    else`n        Book.OpenBook(pet)`n    end"
+    [System.IO.File]::WriteAllText($bookAccessPath, $baTxt, (New-Object System.Text.UTF8Encoding($false)))
 }
 
 # 6. 静态完整性校验：验证全部 .toc 与 .xml 引用的每一个文件都真实存在
