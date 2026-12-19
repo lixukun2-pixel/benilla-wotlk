@@ -13,29 +13,55 @@ const BTN_TEX_SIZE: u32 = 128;
 const STICK_RING_SIZE: u32 = 224;
 const STICK_KNOB_SIZE: u32 = 96;
 
-/// 将 3.3.5a 原版 BLP 解码出的 RGBA 像素裁剪为圆形并镀上双层立体魔兽暗金/亮蓝圆框。
+/// 采样 3.3.5a 系统原生古铜暗金立体金属环颜色（与左上玩家头像、右上小地图外环一致）。
 ///
-/// `uv_crop = (u0, v0, u1, v1)` 允许精确裁去 `UI-MicroButton-*-Up.blp` 顶部的透明留白。
+/// `band_t` 为径向位置：`0.0` = 内沿，`1.0` = 外沿。
+fn sample_wow_metal_rim(
+    band_t: f32,
+    dx: f32,
+    dy: f32,
+    outer_r: f32,
+    blue_active_glow: bool,
+) -> (f32, f32, f32) {
+    // 内外极细深黑描边，还原原版 UI 金属环的浮雕压边层次。
+    if band_t < 0.14 || band_t > 0.88 {
+        return (0.06, 0.05, 0.03);
+    }
+    let u = ((band_t - 0.14) / 0.74).clamp(0.0, 1.0);
+    // 半圆金属管截面斜角：脊背高光偏向内侧 0.42 处。
+    let ridge = (1.0 - ((u - 0.42).abs() / 0.58).powf(1.45)).clamp(0.0, 1.0);
+    let bevel = 0.46 + 0.66 * ridge;
+    let dir_light = 0.76 + 0.36 * ((1.0 - (dx + dy) / (2.0 * outer_r)).clamp(0.0, 1.0));
+    let (base_r, base_g, base_b) = if blue_active_glow {
+        (0.36, 0.78, 0.99)
+    } else {
+        // 3.3.5a 原版头像/小地图同款沉稳古铜暗金（低饱和度温润金属色）。
+        (0.75, 0.64, 0.39)
+    };
+    (
+        (base_r * bevel * dir_light).min(1.0),
+        (base_g * bevel * dir_light).min(1.0),
+        (base_b * bevel * dir_light).min(1.0),
+    )
+}
+
+/// 将 3.3.5a 原版 BLP 解码出的 RGBA 像素裁剪为圆形并镀上原生古铜暗金立体圆框。
+///
+/// `uv_crop = (u0, v0, u1, v1)` 允许精确裁去 `UI-MicroButton-*-Up.blp` / `UI-PVP-*.blp` 的透明留白与方框外边。
 pub(crate) fn compose_wow_icon_medallion(
     src_rgba: &[u8],
     src_w: u32,
     src_h: u32,
     uv_crop: (f32, f32, f32, f32),
-    tone: ButtonTone,
+    _tone: ButtonTone,
     blue_active_glow: bool,
 ) -> Image {
     let size = BTN_TEX_SIZE;
     let mut pixels = vec![0u8; (size * size * 4) as usize];
     let center = (size as f32) * 0.5;
-    let outer_r = center - 2.5;
-    let inner_r = outer_r - 7.5;
+    let outer_r = center - 2.0;
+    let inner_r = outer_r - 9.0;
     let (u0, v0, u1, v1) = uv_crop;
-
-    let (rim_r, rim_g, rim_b) = if blue_active_glow {
-        (0.28, 0.78, 1.0)
-    } else {
-        tone_rim_rgb(tone)
-    };
 
     for y in 0..size {
         for x in 0..size {
@@ -47,19 +73,19 @@ pub(crate) fn compose_wow_icon_medallion(
             }
             let outer_cov = (outer_r + 0.75 - dist).clamp(0.0, 1.0);
 
-            if dist < inner_r + 0.8 && src_w > 0 && src_h > 0 {
+            if dist < inner_r + 1.0 && src_w > 0 && src_h > 0 {
                 // 在圆内区域双线性采样原版 BLP 图标。
                 let nx = ((dx / inner_r) * 0.5 + 0.5).clamp(0.0, 1.0);
                 let ny = ((dy / inner_r) * 0.5 + 0.5).clamp(0.0, 1.0);
                 let u = u0 + (u1 - u0) * nx;
                 let v = v0 + (v1 - v0) * ny;
                 let (sr, sg, sb, sa) = sample_bilinear(src_rgba, src_w, src_h, u, v);
-                // 暗底托起带透明通道的光标/徽章贴图，边缘做轻微立体暗角。
-                let vignette = 1.0 - (dist / inner_r).powi(3) * 0.18;
-                let base_r = 0.08 * (1.0 - sa) + sr * sa;
-                let base_g = 0.08 * (1.0 - sa) + sg * sa;
-                let base_b = 0.10 * (1.0 - sa) + sb * sa;
-                let inner_cov = (inner_r + 0.8 - dist).clamp(0.0, 1.0);
+                // 深石底盘托起带透明通道的微菜单/徽章/光标贴图，边缘加柔和内阴角。
+                let vignette = 1.0 - (dist / inner_r).powi(3) * 0.22;
+                let base_r = 0.07 * (1.0 - sa) + sr * sa;
+                let base_g = 0.07 * (1.0 - sa) + sg * sa;
+                let base_b = 0.08 * (1.0 - sa) + sb * sa;
+                let inner_cov = (inner_r + 1.0 - dist).clamp(0.0, 1.0);
                 blend_pixel(
                     &mut pixels,
                     size,
@@ -72,20 +98,12 @@ pub(crate) fn compose_wow_icon_medallion(
                 );
             }
 
-            // 立体双层暗金/亮蓝金属外框（带左上至右下金属高光渐变）。
-            if dist >= inner_r - 1.2 {
+            // 统一 3.3.5a 系统原生古铜暗金立体金属外框（激活态切为亮蓝光环）。
+            if dist >= inner_r - 1.0 {
                 let rim_cov = ((dist - (inner_r - 0.8)) / 1.4).clamp(0.0, 1.0) * outer_cov;
                 let band_t = ((dist - inner_r) / (outer_r - inner_r)).clamp(0.0, 1.0);
-                let edge_dark = if band_t < 0.16 || band_t > 0.86 {
-                    0.35
-                } else {
-                    1.0
-                };
-                let sheen = 0.78 + 0.34 * ((1.0 - (dx + dy) / (2.0 * outer_r)).clamp(0.0, 1.0));
-                let r = (rim_r * sheen * edge_dark).min(1.0);
-                let g = (rim_g * sheen * edge_dark).min(1.0);
-                let b = (rim_b * sheen * edge_dark).min(1.0);
-                blend_pixel(&mut pixels, size, x, y, r, g, b, rim_cov * 0.96);
+                let (r, g, b) = sample_wow_metal_rim(band_t, dx, dy, outer_r, blue_active_glow);
+                blend_pixel(&mut pixels, size, x, y, r, g, b, rim_cov * 0.98);
             }
         }
     }
@@ -93,13 +111,13 @@ pub(crate) fn compose_wow_icon_medallion(
     rgba_image(size, size, pixels)
 }
 
-/// 生成经典魔兽暗金立体圆形大外环（用于左下常驻摇杆）。
+/// 生成经典魔兽原生古铜暗金立体圆形大外环（用于左下常驻摇杆）。
 pub(crate) fn make_stick_ring_image() -> Image {
     let size = STICK_RING_SIZE;
     let mut pixels = vec![0u8; (size * size * 4) as usize];
     let center = (size as f32) * 0.5;
-    let outer_r = center - 4.0;
-    let rim_inner = outer_r - 11.5;
+    let outer_r = center - 3.5;
+    let rim_inner = outer_r - 13.0;
 
     for y in 0..size {
         for x in 0..size {
@@ -113,17 +131,12 @@ pub(crate) fn make_stick_ring_image() -> Image {
             if dist < rim_inner {
                 // 柔和半透明暗夜底盘（不遮挡后方地形）。
                 let radial = (dist / rim_inner).clamp(0.0, 1.0);
-                let a = (0.18 + 0.24 * radial * radial) * outer_cov;
-                blend_pixel(&mut pixels, size, x, y, 0.04, 0.06, 0.09, a);
+                let a = (0.16 + 0.24 * radial * radial) * outer_cov;
+                blend_pixel(&mut pixels, size, x, y, 0.04, 0.04, 0.06, a);
             } else {
-                // 立体暗金金属环（还原参考图双层黑金压边）。
                 let band_t = ((dist - rim_inner) / (outer_r - rim_inner)).clamp(0.0, 1.0);
-                let bevel = (1.0 - (band_t - 0.5).abs() * 1.45).clamp(0.28, 1.0);
-                let sheen = 0.76 + 0.34 * ((1.0 - (dx + dy) / (2.0 * outer_r)).clamp(0.0, 1.0));
-                let r = (0.86 * sheen * bevel).min(1.0);
-                let g = (0.71 * sheen * bevel).min(1.0);
-                let b = (0.34 * sheen * bevel).min(1.0);
-                blend_pixel(&mut pixels, size, x, y, r, g, b, 0.94 * outer_cov);
+                let (r, g, b) = sample_wow_metal_rim(band_t, dx, dy, outer_r, false);
+                blend_pixel(&mut pixels, size, x, y, r, g, b, 0.96 * outer_cov);
             }
         }
     }
@@ -131,13 +144,13 @@ pub(crate) fn make_stick_ring_image() -> Image {
     rgba_image(size, size, pixels)
 }
 
-/// 生成常驻摇杆居中立体暗金镶边拇指球。
+/// 生成常驻摇杆居中立体古铜暗金镶边拇指球。
 pub(crate) fn make_stick_knob_image() -> Image {
     let size = STICK_KNOB_SIZE;
     let mut pixels = vec![0u8; (size * size * 4) as usize];
     let center = (size as f32) * 0.5;
-    let outer_r = center - 3.0;
-    let inner_r = outer_r - 7.0;
+    let outer_r = center - 2.5;
+    let inner_r = outer_r - 8.5;
 
     for y in 0..size {
         for x in 0..size {
@@ -149,29 +162,21 @@ pub(crate) fn make_stick_knob_image() -> Image {
             }
             let outer_cov = (outer_r + 0.75 - dist).clamp(0.0, 1.0);
             if dist < inner_r {
-                let gloss = (1.0 - (dy + inner_r) / (2.0 * inner_r)).clamp(0.0, 1.0) * 0.14;
+                let gloss = (1.0 - (dy + inner_r) / (2.0 * inner_r)).clamp(0.0, 1.0) * 0.12;
                 blend_pixel(
                     &mut pixels,
                     size,
                     x,
                     y,
                     0.07 + gloss,
+                    0.07 + gloss,
                     0.09 + gloss,
-                    0.13 + gloss,
-                    0.62 * outer_cov,
+                    0.66 * outer_cov,
                 );
             } else {
-                let sheen = 0.78 + 0.32 * ((1.0 - (dx + dy) / (2.0 * outer_r)).clamp(0.0, 1.0));
-                blend_pixel(
-                    &mut pixels,
-                    size,
-                    x,
-                    y,
-                    (0.92 * sheen).min(1.0),
-                    (0.76 * sheen).min(1.0),
-                    (0.38 * sheen).min(1.0),
-                    0.96 * outer_cov,
-                );
+                let band_t = ((dist - inner_r) / (outer_r - inner_r)).clamp(0.0, 1.0);
+                let (r, g, b) = sample_wow_metal_rim(band_t, dx, dy, outer_r, false);
+                blend_pixel(&mut pixels, size, x, y, r, g, b, 0.97 * outer_cov);
             }
         }
     }
@@ -179,13 +184,13 @@ pub(crate) fn make_stick_knob_image() -> Image {
     rgba_image(size, size, pixels)
 }
 
-/// 生成动作条空槽（半透明暗金空圆圈，还原参考图外弧空槽视觉）。
+/// 生成动作条空槽（半透明原生古铜金属空圆圈；拖放物品时亮金提示）。
 pub(crate) fn make_empty_slot_image(drop_highlight: bool) -> Image {
     let size = BTN_TEX_SIZE;
     let mut pixels = vec![0u8; (size * size * 4) as usize];
     let center = (size as f32) * 0.5;
-    let outer_r = center - 3.0;
-    let inner_r = outer_r - if drop_highlight { 7.5 } else { 5.0 };
+    let outer_r = center - 2.5;
+    let inner_r = outer_r - if drop_highlight { 8.5 } else { 7.0 };
 
     for y in 0..size {
         for x in 0..size {
@@ -197,15 +202,25 @@ pub(crate) fn make_empty_slot_image(drop_highlight: bool) -> Image {
             }
             let cov = (outer_r + 0.75 - dist).clamp(0.0, 1.0);
             if dist < inner_r {
-                let a = if drop_highlight { 0.42 } else { 0.22 };
-                blend_pixel(&mut pixels, size, x, y, 0.05, 0.07, 0.11, a * cov);
+                let a = if drop_highlight { 0.44 } else { 0.28 };
+                blend_pixel(&mut pixels, size, x, y, 0.05, 0.05, 0.07, a * cov);
+            } else if drop_highlight {
+                let band_t = ((dist - inner_r) / (outer_r - inner_r)).clamp(0.0, 1.0);
+                let (mr, mg, mb) = sample_wow_metal_rim(band_t, dx, dy, outer_r, false);
+                blend_pixel(
+                    &mut pixels,
+                    size,
+                    x,
+                    y,
+                    (mr * 1.25).min(1.0),
+                    (mg * 1.22).min(1.0),
+                    (mb * 0.95).min(1.0),
+                    0.96 * cov,
+                );
             } else {
-                let (r, g, b, a) = if drop_highlight {
-                    (1.0, 0.88, 0.34, 0.96)
-                } else {
-                    (0.84, 0.68, 0.32, 0.54)
-                };
-                blend_pixel(&mut pixels, size, x, y, r, g, b, a * cov);
+                let band_t = ((dist - inner_r) / (outer_r - inner_r)).clamp(0.0, 1.0);
+                let (mr, mg, mb) = sample_wow_metal_rim(band_t, dx, dy, outer_r, false);
+                blend_pixel(&mut pixels, size, x, y, mr, mg, mb, 0.72 * cov);
             }
         }
     }
@@ -523,7 +538,7 @@ pub(crate) fn make_charge_ring_image() -> Image {
     rgba_image(size, size, pixels)
 }
 
-/// 圆形菜单半透明暗金衬底圆盘。
+/// 圆形菜单半透明原生古铜衬底圆盘。
 pub(crate) fn make_radial_backdrop_image() -> Image {
     let size = 256u32;
     let mut pixels = vec![0u8; (size * size * 4) as usize];
@@ -538,11 +553,14 @@ pub(crate) fn make_radial_backdrop_image() -> Image {
                 continue;
             }
             let t = (dist / r).clamp(0.0, 1.0);
-            let alpha = (1.0 - t * t) * 0.72;
-            blend_pixel(&mut pixels, size, x, y, 0.04, 0.06, 0.11, alpha);
-            // 中间细金色轨道环。
-            if (dist - r * 0.68).abs() < 1.8 {
-                blend_pixel(&mut pixels, size, x, y, 0.92, 0.76, 0.36, 0.45);
+            let alpha = (1.0 - t * t) * 0.68;
+            blend_pixel(&mut pixels, size, x, y, 0.04, 0.04, 0.06, alpha);
+            // 中间细古铜金属轨道环（与原生头像/小地图金属色一致）。
+            let orbit = (dist - r * 0.68).abs();
+            if orbit < 3.0 {
+                let band_t = ((dist - (r * 0.68 - 3.0)) / 6.0).clamp(0.0, 1.0);
+                let (mr, mg, mb) = sample_wow_metal_rim(band_t, dx, dy, r, false);
+                blend_pixel(&mut pixels, size, x, y, mr, mg, mb, 0.72);
             }
         }
     }
@@ -597,30 +615,85 @@ pub(crate) fn make_edit_box_image(active: bool) -> Image {
     rgba_image(size, size, pixels)
 }
 
-/// 底中聊天区暗金微边框透明底板。
+/// 底中聊天区 3.3.5a 原生古铜暗金立体金属边框底板（紧贴经验条上沿）。
 pub(crate) fn make_chat_panel_image() -> Image {
-    let w = 256u32;
-    let h = 128u32;
+    let w = 480u32;
+    let h = 160u32;
     let mut pixels = vec![0u8; (w * h * 4) as usize];
     for y in 0..h {
         for x in 0..w {
-            let border = x < 2 || x >= w - 2 || y < 2 || y >= h - 2;
-            if border {
-                blend_pixel(&mut pixels, w, x, y, 0.84, 0.68, 0.32, 0.52);
+            let dist_edge = x.min(w - 1 - x).min(y).min(h - 1 - y);
+            let top_left = x < 4 || y < 4;
+            let corner = (x < 6 || x >= w - 6) && (y < 6 || y >= h - 6);
+            if dist_edge == 0 || dist_edge == 4 {
+                // 最外与最内 1px 深黑浮雕压边。
+                blend_pixel(&mut pixels, w, x, y, 0.05, 0.04, 0.03, 0.94);
+            } else if dist_edge < 4 {
+                // 古铜暗金金属斜角（上左高光，下右沉稳暗铜，四角铆钉微亮）。
+                let ridge = if dist_edge == 2 { 1.08 } else { 0.74 };
+                let light = if top_left { 1.06 } else { 0.78 };
+                let rivet = if corner { 1.12 } else { 1.0 };
+                let f = ridge * light * rivet;
+                blend_pixel(
+                    &mut pixels,
+                    w,
+                    x,
+                    y,
+                    (0.75 * f).min(1.0),
+                    (0.64 * f).min(1.0),
+                    (0.39 * f).min(1.0),
+                    0.94,
+                );
             } else {
-                blend_pixel(&mut pixels, w, x, y, 0.03, 0.05, 0.08, 0.44);
+                blend_pixel(&mut pixels, w, x, y, 0.04, 0.04, 0.06, 0.56);
             }
         }
     }
     rgba_image(w, h, pixels)
 }
 
-fn draw_medallion_base(pixels: &mut [u8], size: u32, tone: ButtonTone) {
+/// 底边经验条 3.3.5a 原生古铜暗金立体金属边框底槽（带 10 段经典刻度分隔）。
+pub(crate) fn make_xp_bar_bg_image() -> Image {
+    let w = 512u32;
+    let h = 16u32;
+    let mut pixels = vec![0u8; (w * h * 4) as usize];
+    for y in 0..h {
+        for x in 0..w {
+            let dist_y = y.min(h - 1 - y);
+            let dist_x = x.min(w - 1 - x);
+            let dist_edge = dist_y.min(dist_x);
+            if dist_edge == 0 {
+                blend_pixel(&mut pixels, w, x, y, 0.05, 0.04, 0.03, 0.96);
+            } else if dist_edge == 1 || dist_edge == 2 {
+                let top = y < 3;
+                let f = if dist_edge == 1 {
+                    if top { 1.05 } else { 0.72 }
+                } else {
+                    0.82
+                };
+                blend_pixel(
+                    &mut pixels,
+                    w,
+                    x,
+                    y,
+                    (0.75 * f).min(1.0),
+                    (0.64 * f).min(1.0),
+                    (0.39 * f).min(1.0),
+                    0.95,
+                );
+            } else {
+                // 内部深黑底槽。
+                blend_pixel(&mut pixels, w, x, y, 0.04, 0.04, 0.06, 0.88);
+            }
+        }
+    }
+    rgba_image(w, h, pixels)
+}
+
+fn draw_medallion_base(pixels: &mut [u8], size: u32, _tone: ButtonTone) {
     let center = (size as f32) * 0.5;
-    let outer_r = center - 2.5;
-    let inner_r = outer_r - 6.5;
-    let (rim_r, rim_g, rim_b) = tone_rim_rgb(tone);
-    let (fill_r, fill_g, fill_b) = tone_fill_rgb(tone);
+    let outer_r = center - 2.0;
+    let inner_r = outer_r - 9.0;
 
     for y in 0..size {
         for x in 0..size {
@@ -631,21 +704,28 @@ fn draw_medallion_base(pixels: &mut [u8], size: u32, tone: ButtonTone) {
                 continue;
             }
             let outer_cov = (outer_r + 0.75 - dist).clamp(0.0, 1.0);
-            let rim_t = ((dist - inner_r) / 1.5).clamp(0.0, 1.0);
-            let top_gloss = (1.0 - (dy + outer_r) / (2.0 * outer_r)).clamp(0.0, 1.0);
-            let gloss = top_gloss * top_gloss * 0.14;
-            let sheen = 0.82 + 0.28 * ((1.0 - (dx + dy) / (2.0 * outer_r)).clamp(0.0, 1.0));
-
-            let bg_r = (fill_r + gloss).min(1.0);
-            let bg_g = (fill_g + gloss).min(1.0);
-            let bg_b = (fill_b + gloss).min(1.0);
-
-            let r = bg_r * (1.0 - rim_t) + (rim_r * sheen).min(1.0) * rim_t;
-            let g = bg_g * (1.0 - rim_t) + (rim_g * sheen).min(1.0) * rim_t;
-            let b = bg_b * (1.0 - rim_t) + (rim_b * sheen).min(1.0) * rim_t;
-            let a = (0.76 * (1.0 - rim_t) + 0.95 * rim_t) * outer_cov;
-
-            blend_pixel(pixels, size, x, y, r, g, b, a);
+            if dist < inner_r + 0.6 {
+                // 统一 3.3.5a 原生深炭黑石内底（带极轻顶部高光与底部阴角）。
+                let top_gloss = (1.0 - (dy + inner_r) / (2.0 * inner_r)).clamp(0.0, 1.0);
+                let gloss = top_gloss * top_gloss * 0.09;
+                let inner_cov = (inner_r + 0.6 - dist).clamp(0.0, 1.0);
+                blend_pixel(
+                    pixels,
+                    size,
+                    x,
+                    y,
+                    0.07 + gloss,
+                    0.07 + gloss,
+                    0.08 + gloss,
+                    0.84 * inner_cov * outer_cov,
+                );
+            }
+            if dist >= inner_r - 1.0 {
+                let rim_cov = ((dist - (inner_r - 0.8)) / 1.4).clamp(0.0, 1.0) * outer_cov;
+                let band_t = ((dist - inner_r) / (outer_r - inner_r)).clamp(0.0, 1.0);
+                let (r, g, b) = sample_wow_metal_rim(band_t, dx, dy, outer_r, false);
+                blend_pixel(pixels, size, x, y, r, g, b, rim_cov * 0.98);
+            }
         }
     }
 }
@@ -755,26 +835,6 @@ fn rgba_image(width: u32, height: u32, data: Vec<u8>) -> Image {
         TextureFormat::Rgba8UnormSrgb,
         RenderAssetUsages::RENDER_WORLD,
     )
-}
-
-fn tone_rim_rgb(tone: ButtonTone) -> (f32, f32, f32) {
-    match tone {
-        ButtonTone::Gold => (0.94, 0.78, 0.36),
-        ButtonTone::Steel => (0.46, 0.74, 0.96),
-        ButtonTone::Emerald => (0.38, 0.86, 0.56),
-        ButtonTone::Crimson => (0.94, 0.38, 0.34),
-        ButtonTone::Slate => (0.76, 0.80, 0.88),
-    }
-}
-
-fn tone_fill_rgb(tone: ButtonTone) -> (f32, f32, f32) {
-    match tone {
-        ButtonTone::Gold => (0.12, 0.09, 0.05),
-        ButtonTone::Steel => (0.06, 0.10, 0.16),
-        ButtonTone::Emerald => (0.05, 0.14, 0.09),
-        ButtonTone::Crimson => (0.18, 0.05, 0.06),
-        ButtonTone::Slate => (0.08, 0.10, 0.14),
-    }
 }
 
 #[allow(clippy::too_many_arguments)]

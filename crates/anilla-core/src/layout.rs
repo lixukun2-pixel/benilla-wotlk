@@ -562,13 +562,14 @@ pub fn compute_layout(
         screen_h - insets.bottom - 368.0 * s + pet_off.y,
     );
 
-    // ── 6. 方案 A 底中紧凑聊天区（夹在 3×2 与右下动作区之间、经验条正上方） ──
+    // ── 6. 方案 A 底中紧凑聊天区（夹在 3×2 与右下动作区之间，整体紧贴经验条上沿） ──
     let chat_off = offsets.get_scaled(HudGroup::ChatBar, s);
     let chat_w = (screen_w * 0.29).clamp(320.0 * s, 520.0 * s);
     let chat_h = if chat_expanded { 300.0 * s } else { 142.0 * s };
     let chat_left_default = (bar6_x0 - bar6_off.x + bar6_step * 2.0 + bar6_r + 24.0 * s)
         .min(screen_w * 0.42);
-    let chat_bottom = screen_h - insets.bottom - 26.0 * s;
+    // 紧贴底边经验条上沿（0px 缝隙）
+    let chat_bottom = xp_bar_rect.y;
     let chat_rect = Rect::new(
         chat_left_default + chat_off.x,
         chat_bottom - chat_h + chat_off.y,
@@ -576,21 +577,22 @@ pub fn compute_layout(
         chat_h,
     );
 
-    // ── 7. 小地图中心估算 + 右下角贴边竖排缩小版双小键（齿轮 Menu / 眼睛 HUD） ──
+    // ── 7. 小地图中心估算 + 右下角紧贴屏幕最右侧边缘竖排双小键（齿轮 Menu / 眼睛 HUD） ──
     let mini_off = offsets.get_scaled(HudGroup::MinimapCluster, s);
     let minimap_hit_radius = 74.0 * s;
     let minimap_hit_center = Point::new(
         screen_w - insets.right - 102.0 * s + mini_off.x,
         insets.top + 96.0 * s + mini_off.y,
     );
-    let corner_r = 22.0 * s;
-    let corner_x = (screen_w - insets.right - 22.0 * s + mini_off.x)
-        .clamp(corner_r + 8.0, screen_w - corner_r - 6.0);
+    let corner_r = 21.0 * s;
+    // 紧贴右侧屏幕边缘（与右侧任务栏错开，绝不重合）
+    let corner_x = (screen_w - corner_r - 6.0 * s + mini_off.x)
+        .clamp(corner_r + 6.0, screen_w - corner_r - 4.0);
     let menu_center = Point::new(
         corner_x,
-        (insets.top + 198.0 * s + mini_off.y).clamp(corner_r + 8.0, screen_h - corner_r * 3.5),
+        (insets.top + 206.0 * s + mini_off.y).clamp(corner_r + 8.0, screen_h - corner_r * 3.5),
     );
-    let eye_center = Point::new(corner_x, menu_center.y + 56.0 * s);
+    let eye_center = Point::new(corner_x, menu_center.y + 52.0 * s);
 
     if screen_w <= 1.0 || screen_h <= 1.0 || mode == HudMode::Glue {
         return HudLayout {

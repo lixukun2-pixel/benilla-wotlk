@@ -100,6 +100,8 @@ pub enum TouchAction {
     StartVoiceInput,
     /// 片头过场动画右上角 ESC 跳过。
     SkipCinematic,
+    /// 直接打开/切换圆形菜单 10 项原生系统面板（0..=9：角色/法术/天赋/成就/任务/全背包/社交/PvP/地下城/系统菜单）。
+    OpenRadialPanel(u8),
     /// 同步原版框体位置与聊天区展开状态（PlayerFrame / TargetFrame / Minimap / ChatFrame1）。
     SyncStockFrames,
     /// 锁定并持久化保存用户自定义 HUD 布局。
@@ -768,6 +770,46 @@ impl TouchRouter {
             }
             HudButtonId::CinematicEsc => {
                 out.push(TouchAction::SkipCinematic);
+            }
+            HudButtonId::RadialChar => {
+                self.radial_open = false;
+                out.push(TouchAction::OpenRadialPanel(0));
+            }
+            HudButtonId::RadialSpell => {
+                self.radial_open = false;
+                out.push(TouchAction::OpenRadialPanel(1));
+            }
+            HudButtonId::RadialTalent => {
+                self.radial_open = false;
+                out.push(TouchAction::OpenRadialPanel(2));
+            }
+            HudButtonId::RadialAchieve => {
+                self.radial_open = false;
+                out.push(TouchAction::OpenRadialPanel(3));
+            }
+            HudButtonId::RadialQuest => {
+                self.radial_open = false;
+                out.push(TouchAction::OpenRadialPanel(4));
+            }
+            HudButtonId::RadialAllBags => {
+                self.radial_open = false;
+                out.push(TouchAction::OpenRadialPanel(5));
+            }
+            HudButtonId::RadialSocial => {
+                self.radial_open = false;
+                out.push(TouchAction::OpenRadialPanel(6));
+            }
+            HudButtonId::RadialPvp => {
+                self.radial_open = false;
+                out.push(TouchAction::OpenRadialPanel(7));
+            }
+            HudButtonId::RadialLfg => {
+                self.radial_open = false;
+                out.push(TouchAction::OpenRadialPanel(8));
+            }
+            HudButtonId::RadialEsc => {
+                self.radial_open = false;
+                out.push(TouchAction::OpenRadialPanel(9));
             }
             other => {
                 if other.is_radial() {

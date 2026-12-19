@@ -58,11 +58,33 @@ enum HudElement {
     Button(HudButtonId),
 }
 
+/// 3.3.5a MPQ BLP 纹理圆切 UV 裁剪预设。
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+enum WowIconCrop {
+    /// 标准 64×64 图标（法术/物品/背包/头盔，略去 6% 方边）。
+    Full,
+    /// 3.3.5a `32×64` `UI-MicroButton-*-Up.blp`（精确裁掉顶部留白与四周方形外框，仅留核心图案）。
+    MicroButton,
+    /// 3.3.5a `64×64` `UI-PVP-Horde/Alliance.blp`（徽章仅占左上角 ~58% 区域，居中放大填满圆框）。
+    PvpEmblem,
+}
+
+impl WowIconCrop {
+    fn uv(self) -> (f32, f32, f32, f32) {
+        match self {
+            Self::Full => (0.06, 0.06, 0.94, 0.94),
+            Self::MicroButton => (0.15, 0.42, 0.85, 0.90),
+            Self::PvpEmblem => (0.01, 0.01, 0.58, 0.60),
+        }
+    }
+}
+
 /// 静态程序化纹理库 + 动态 MPQ 原版 BLP 圆切图标缓存。
 #[derive(Resource, Default)]
 struct HudArtBank {
     white_px: Handle<Image>,
     chat_panel: Handle<Image>,
+    xp_bar_bg: Handle<Image>,
     stick_ring: Handle<Image>,
     stick_knob: Handle<Image>,
     autorun_fallback: Handle<Image>,
@@ -85,16 +107,16 @@ struct HudArtBank {
     target_friend: Handle<Image>,
     jump_icon: Handle<Image>,
     static_buttons: HashMap<HudButtonId, Handle<Image>>,
-    /// 缓存键：(归一化 BLP 路径, 是否微菜单裁剪, 边框色调, 激活蓝光) -> 圆切贴图句柄。
-    wow_icons: HashMap<(String, bool, ButtonTone, bool), Option<Handle<Image>>>,
+    /// 缓存键：(归一化 BLP 路径, UV 裁剪模式, 边框色调, 激活蓝光) -> 圆切贴图句柄。
+    wow_icons: HashMap<(String, WowIconCrop, ButtonTone, bool), Option<Handle<Image>>>,
 }
 
 impl HudArtBank {
-    /// 加载并缓存任意 3.3.5a MPQ BLP 图标为圆形暗金/亮蓝圆章。
+    /// 加载并缓存任意 3.3.5a MPQ BLP 图标为圆形古铜暗金/亮蓝圆章。
     fn resolve_wow_icon(
         &mut self,
         path: &str,
-        micro_crop: bool,
+        crop: WowIconCrop,
         tone: ButtonTone,
         blue_active: bool,
         assets: Option<&mut WorldAssets>,
@@ -104,17 +126,12 @@ impl HudArtBank {
         if key_path.is_empty() {
             return None;
         }
-        let key = (key_path, micro_crop, tone, blue_active);
+        let key = (key_path, crop, tone, blue_active);
         if let Some(cached) = self.wow_icons.get(&key) {
             return cached.clone();
         }
         let assets = assets?;
-        let uv_crop = if micro_crop {
-            // 3.3.5a UI-MicroButton-*-Up.blp 尺寸 32x64，有效图标位于下半区域。
-            (0.08, 0.36, 0.92, 0.95)
-        } else {
-            (0.06, 0.06, 0.94, 0.94)
-        };
+        let uv_crop = crop.uv();
         let handle = assets.decode_rgba(path).map(|(w, h, rgba)| {
             images.add(hud_art::compose_wow_icon_medallion(
                 &rgba,
@@ -158,6 +175,7 @@ fn spawn_hud(
     // 生成并缓存全部基础与矢量纹理。
     bank.white_px = images.add(hud_art::make_white_pixel_image());
     bank.chat_panel = images.add(hud_art::make_chat_panel_image());
+    bank.xp_bar_bg = images.add(hud_art::make_xp_bar_bg_image());
     bank.stick_ring = images.add(hud_art::make_stick_ring_image());
     bank.stick_knob = images.add(hud_art::make_stick_knob_image());
     bank.autorun_fallback = images.add(hud_art::make_autorun_wing_icon_image());
@@ -224,7 +242,7 @@ fn spawn_hud(
 
     // 背景与辅助层。
     spawn_el(HudElement::ChatPanel, bank.chat_panel.clone(), 1.0);
-    spawn_el(HudElement::XpBarBg, bank.white_px.clone(), 2.0);
+    spawn_el(HudElement::XpBarBg, bank.xp_bar_bg.clone(), 2.0);
     spawn_el(HudElement::XpBarFill, bank.white_px.clone(), 2.5);
     spawn_el(HudElement::StickRing, bank.stick_ring.clone(), 5.0);
     spawn_el(HudElement::StickKnob, bank.stick_knob.clone(), 6.0);
@@ -338,8 +356,8 @@ fn sync_hud_visuals(
     let autorun_tex = bank
         .resolve_wow_icon(
             r"Interface\Icons\Ability_Rogue_Sprint",
-            false,
-            ButtonTone::Crimson,
+            WowIconCrop::Full,
+            ButtonTone::Gold,
             false,
             assets.as_deref_mut(),
             &mut images,
@@ -371,7 +389,7 @@ fn sync_hud_visuals(
                     any_visible = true;
                     *vis = Visibility::Visible;
                     sprite.custom_size = Some(Vec2::new(lay.xp_bar_rect.w, lay.xp_bar_rect.h));
-                    sprite.color = Color::srgba(0.05, 0.06, 0.09, 0.84);
+                    sprite.color = Color::WHITE;
                     tf.translation = rect_to_cam2d(lay.xp_bar_rect, w, h, 2.0);
                 } else {
                     *vis = Visibility::Hidden;
@@ -383,7 +401,7 @@ fn sync_hud_visuals(
                 if show_world_chrome && ratio > 0.002 {
                     any_visible = true;
                     *vis = Visibility::Visible;
-                    let pad = 2.0 * lay.scale;
+                    let pad = (2.5 * lay.scale).max(2.0);
                     let fw = ((lay.xp_bar_rect.w - pad * 2.0) * ratio).max(2.0);
                     let fh = (lay.xp_bar_rect.h - pad * 2.0).max(2.0);
                     let fill_rect = Rect::new(
@@ -686,7 +704,14 @@ fn resolve_button_visual(
                 MobileContextKind::Mail => r"Interface\Cursor\Mail",
             };
             let tex = bank
-                .resolve_wow_icon(path, false, ButtonTone::Gold, false, assets.as_deref_mut(), images)
+                .resolve_wow_icon(
+                    path,
+                    WowIconCrop::Full,
+                    ButtonTone::Gold,
+                    false,
+                    assets.as_deref_mut(),
+                    images,
+                )
                 .unwrap_or_else(|| bank.gear_gold.clone());
             (tex, tint)
         }
@@ -699,7 +724,7 @@ fn resolve_button_visual(
                     let tex = bank
                         .resolve_wow_icon(
                             tex_path,
-                            false,
+                            WowIconCrop::Full,
                             ButtonTone::Gold,
                             sd.active,
                             assets.as_deref_mut(),
@@ -730,8 +755,8 @@ fn resolve_button_visual(
             let tex = bank
                 .resolve_wow_icon(
                     icon_path,
-                    false,
-                    ButtonTone::Steel,
+                    WowIconCrop::Full,
+                    ButtonTone::Gold,
                     false,
                     assets.as_deref_mut(),
                     images,
@@ -751,7 +776,7 @@ fn resolve_button_visual(
                     let tex = bank
                         .resolve_wow_icon(
                             tex_path,
-                            false,
+                            WowIconCrop::Full,
                             tone,
                             p.active,
                             assets.as_deref_mut(),
@@ -769,8 +794,32 @@ fn resolve_button_visual(
             (bank.empty_slot.clone(), Color::srgba(1.0, 1.0, 1.0, 0.55))
         }
         // 缩小版 10 项原版图标圆形菜单（原版微型菜单去知识库 9 项 + 打开全部背包）。
-        HudButtonId::RadialChar
-        | HudButtonId::RadialSpell
+        HudButtonId::RadialChar => {
+            // UI-MicroButtonCharacter-Up 是空相框（原版运行时靠 2D 头像填充），改用经典头盔图标。
+            let mut resolved = bank.resolve_wow_icon(
+                r"Interface\Icons\INV_Helmet_03",
+                WowIconCrop::Full,
+                ButtonTone::Gold,
+                false,
+                assets.as_deref_mut(),
+                images,
+            );
+            if resolved.is_none() {
+                resolved = bank.resolve_wow_icon(
+                    r"Interface\PaperDoll\UI-PaperDoll-Slot-Head",
+                    WowIconCrop::Full,
+                    ButtonTone::Gold,
+                    false,
+                    assets.as_deref_mut(),
+                    images,
+                );
+            }
+            let tex = resolved
+                .or_else(|| bank.static_buttons.get(&id).cloned())
+                .unwrap_or_else(|| bank.empty_slot.clone());
+            (tex, tint)
+        }
+        HudButtonId::RadialSpell
         | HudButtonId::RadialTalent
         | HudButtonId::RadialAchieve
         | HudButtonId::RadialQuest
@@ -780,29 +829,43 @@ fn resolve_button_visual(
         | HudButtonId::RadialLfg
         | HudButtonId::RadialEsc => {
             let horde = hs.is_some_and(|s| s.faction_horde);
-            let (path, micro_crop) = match id {
-                HudButtonId::RadialChar => (r"Interface\Buttons\UI-MicroButtonCharacter-Up", true),
-                HudButtonId::RadialSpell => (r"Interface\Buttons\UI-MicroButton-Spellbook-Up", true),
-                HudButtonId::RadialTalent => (r"Interface\Buttons\UI-MicroButton-Talents-Up", true),
-                HudButtonId::RadialAchieve => {
-                    (r"Interface\Buttons\UI-MicroButton-Achievement-Up", true)
+            let (path, crop) = match id {
+                HudButtonId::RadialSpell => {
+                    (r"Interface\Buttons\UI-MicroButton-Spellbook-Up", WowIconCrop::MicroButton)
                 }
-                HudButtonId::RadialQuest => (r"Interface\Buttons\UI-MicroButton-Quest-Up", true),
-                HudButtonId::RadialAllBags => (r"Interface\Buttons\Button-Backpack-Up", false),
-                HudButtonId::RadialSocial => (r"Interface\Buttons\UI-MicroButton-Socials-Up", true),
+                HudButtonId::RadialTalent => {
+                    (r"Interface\Buttons\UI-MicroButton-Talents-Up", WowIconCrop::MicroButton)
+                }
+                HudButtonId::RadialAchieve => (
+                    r"Interface\Buttons\UI-MicroButton-Achievement-Up",
+                    WowIconCrop::MicroButton,
+                ),
+                HudButtonId::RadialQuest => {
+                    (r"Interface\Buttons\UI-MicroButton-Quest-Up", WowIconCrop::MicroButton)
+                }
+                HudButtonId::RadialAllBags => {
+                    (r"Interface\Buttons\Button-Backpack-Up", WowIconCrop::Full)
+                }
+                HudButtonId::RadialSocial => {
+                    (r"Interface\Buttons\UI-MicroButton-Socials-Up", WowIconCrop::MicroButton)
+                }
                 HudButtonId::RadialPvp => {
                     if horde {
-                        (r"Interface\TargetingFrame\UI-PVP-Horde", false)
+                        (r"Interface\TargetingFrame\UI-PVP-Horde", WowIconCrop::PvpEmblem)
                     } else {
-                        (r"Interface\TargetingFrame\UI-PVP-Alliance", false)
+                        (r"Interface\TargetingFrame\UI-PVP-Alliance", WowIconCrop::PvpEmblem)
                     }
                 }
-                HudButtonId::RadialLfg => (r"Interface\Buttons\UI-MicroButton-LFG-Up", true),
-                HudButtonId::RadialEsc => (r"Interface\Buttons\UI-MicroButton-MainMenu-Up", true),
-                _ => ("", false),
+                HudButtonId::RadialLfg => {
+                    (r"Interface\Buttons\UI-MicroButton-LFG-Up", WowIconCrop::MicroButton)
+                }
+                HudButtonId::RadialEsc => {
+                    (r"Interface\Buttons\UI-MicroButton-MainMenu-Up", WowIconCrop::MicroButton)
+                }
+                _ => ("", WowIconCrop::Full),
             };
             let tex = bank
-                .resolve_wow_icon(path, micro_crop, spec.tone, false, assets.as_deref_mut(), images)
+                .resolve_wow_icon(path, crop, ButtonTone::Gold, false, assets.as_deref_mut(), images)
                 .or_else(|| bank.static_buttons.get(&id).cloned())
                 .unwrap_or_else(|| bank.empty_slot.clone());
             (tex, tint)

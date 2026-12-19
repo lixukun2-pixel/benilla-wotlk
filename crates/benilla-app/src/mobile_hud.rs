@@ -135,6 +135,7 @@ enum MobileUiOp {
     FocusChatInput,
     SendVoiceChat(String),
     SkipCinematic,
+    OpenRadialPanel(u8),
     SyncStockFrames(StockFrameLayout),
     SetEditModeVisual(bool),
 }
@@ -188,6 +189,11 @@ impl MobileUiQueue {
     /// 跳过正在播放的新建角色片头过场动画或全屏电影（调用原版 `StopCinematic` / `GameMovieFinished`）。
     pub fn skip_cinematic(&mut self) {
         self.ops.push(MobileUiOp::SkipCinematic);
+    }
+
+    /// 直接打开或切换圆形菜单对应的 3.3.5a 原生系统面板（0..=9，不依赖玩家改键）。
+    pub fn open_radial_panel(&mut self, panel_idx: u8) {
+        self.ops.push(MobileUiOp::OpenRadialPanel(panel_idx));
     }
 
     pub fn sync_stock_frames(&mut self, layout: StockFrameLayout) {
@@ -255,57 +261,64 @@ if not ANILLA_MOBILE_BOOTED then
     safeHide(_G[name])
   end
 
-  -- 2. 大地图无黑屏叠加模式（隐藏 BlackoutWorld，居中缩小叠在现有 3D 游戏内容上）
-  local function styleWorldMapOverlay()
+  -- 2. 大地图官方窗口化叠加模式（使用 3.3.5a 原生 miniWorldMap=1 + WorldMap_ToggleSizeDown，
+  --    绝不隐藏 UIParent，绝不黑屏，完整叠加在现有游戏 3D 内容与界面之上）
+  local function ensureWindowedWorldMap(preserveHidden)
     pcall(function()
+      local wasShown = WorldMapFrame and WorldMapFrame:IsShown()
+      if SetCVar then
+        SetCVar("miniWorldMap", "1")
+      end
+      if WorldMap_ToggleSizeDown and WORLDMAP_SETTINGS and WORLDMAP_WINDOWED_SIZE then
+        if WORLDMAP_SETTINGS.size ~= WORLDMAP_WINDOWED_SIZE then
+          WorldMap_ToggleSizeDown()
+        end
+      end
       if BlackoutWorld then
         BlackoutWorld:Hide()
-        BlackoutWorld:SetAlpha(0)
-        if BlackoutWorld.EnableMouse then BlackoutWorld:EnableMouse(false) end
       end
-      if WorldMapFrame then
-        if WORLDMAP_SETTINGS then
-          WORLDMAP_SETTINGS.size = WORLDMAP_WINDOWED_SIZE or 2
-        end
-        if WorldMap_ToggleSizeDown and WORLDMAP_FULLMAP_SIZE and WORLDMAP_SETTINGS and WORLDMAP_SETTINGS.size == WORLDMAP_FULLMAP_SIZE then
-          pcall(WorldMap_ToggleSizeDown)
-        end
-        if UIParent then
-          WorldMapFrame:SetScale(0.72)
-          WorldMapFrame:ClearAllPoints()
-          WorldMapFrame:SetPoint("CENTER", UIParent, "CENTER", 0, 12)
-        end
+      if preserveHidden and not wasShown and WorldMapFrame and WorldMapFrame:IsShown() then
+        WorldMapFrame:Hide()
       end
     end)
   end
+  ensureWindowedWorldMap(true)
   if WorldMapFrame and WorldMapFrame.HookScript and not WorldMapFrame.__anillaMapHook then
     WorldMapFrame.__anillaMapHook = true
-    WorldMapFrame:HookScript("OnShow", styleWorldMapOverlay)
-  end
-  if BlackoutWorld and BlackoutWorld.HookScript and not BlackoutWorld.__anillaNoBlackout then
-    BlackoutWorld.__anillaNoBlackout = true
-    BlackoutWorld:HookScript("OnShow", function(self)
-      self:Hide()
-      self:SetAlpha(0)
+    WorldMapFrame:HookScript("OnShow", function()
+      ensureWindowedWorldMap(false)
+      pcall(function()
+        if UIParent and not UIParent:IsShown() then
+          UIParent:Show()
+        end
+        if BlackoutWorld then
+          BlackoutWorld:Hide()
+        end
+        if WORLDMAP_SETTINGS and WORLDMAP_WINDOWED_SIZE
+          and WORLDMAP_SETTINGS.size == WORLDMAP_WINDOWED_SIZE
+          and not WorldMapFrame:IsUserPlaced()
+        then
+          WorldMapFrame:ClearAllPoints()
+          WorldMapFrame:SetPoint("CENTER", UIParent, "CENTER", 0, 24)
+        end
+      end)
     end)
   end
 
-  -- 点击小地图圆面直接开关无黑屏大地图
+  -- 点击小地图圆面直接走 3.3.5a 官方 ToggleFrame(WorldMapFrame) 开关窗口化大地图
   if Minimap and Minimap.HookScript and not Minimap.__anillaMapClick then
     Minimap.__anillaMapClick = true
     Minimap:HookScript("OnMouseUp", function(_, btn)
       if ANILLA_EDIT_MODE then return end
       if btn and btn ~= "LeftButton" then return end
       pcall(function()
-        if WorldMapFrame then
-          if WorldMapFrame:IsShown() then
-            if HideUIPanel then HideUIPanel(WorldMapFrame) else WorldMapFrame:Hide() end
-          else
-            if ShowUIPanel then ShowUIPanel(WorldMapFrame) else WorldMapFrame:Show() end
-            styleWorldMapOverlay()
-          end
+        ensureWindowedWorldMap(true)
+        if ToggleFrame and WorldMapFrame then
+          ToggleFrame(WorldMapFrame)
         elseif ToggleWorldMap then
           ToggleWorldMap()
+        elseif WorldMapFrame then
+          if WorldMapFrame:IsShown() then WorldMapFrame:Hide() else WorldMapFrame:Show() end
         end
       end)
     end)
@@ -344,8 +357,84 @@ if not ANILLA_MOBILE_BOOTED then
     end
   end)
 
-  -- 4. 原版框体偏移与底中聊天区同步函数（供编辑 HUD 与聊天展开收起调用）
+  -- 4. 原版框体偏移、底中聊天区强锁定、右侧任务栏左移避让（挂钩防止 FrameXML 重置）
+  local lastStockArgs = nil
+  local applyingStock = false
+
+  local function positionWatchFrame()
+    pcall(function()
+      if WatchFrame and MinimapCluster then
+        WatchFrame:ClearAllPoints()
+        WatchFrame:SetPoint("TOPRIGHT", MinimapCluster, "BOTTOMRIGHT", -56, -8)
+      end
+    end)
+  end
+
+  local function positionChatFrameFromCache()
+    if not lastStockArgs then return end
+    local sw, sh, cx, cy, cw, ch =
+      lastStockArgs[1], lastStockArgs[2], lastStockArgs[9], lastStockArgs[10], lastStockArgs[11], lastStockArgs[12]
+    pcall(function()
+      if not UIParent or not sh or sh <= 1 then return end
+      local uiW = UIParent:GetWidth() or 1024
+      local uiH = UIParent:GetHeight() or 768
+      local sx = uiW / sw
+      local sy = uiH / sh
+
+      if ChatFrame1 then
+        ChatFrame1:SetUserPlaced(true)
+        if ChatFrame1.SetClampedToScreen then ChatFrame1:SetClampedToScreen(true) end
+        if FCF_SetLocked then pcall(FCF_SetLocked, ChatFrame1, 1) end
+        local leftUi = (cx + 10) * sx
+        local bottomUi = (sh - (cy + ch) + 5) * sy
+        local wUi = math.max(180, (cw - 20) * sx)
+        local hUi = math.max(54, (ch - 32) * sy)
+        ChatFrame1:ClearAllPoints()
+        ChatFrame1:SetPoint("BOTTOMLEFT", UIParent, "BOTTOMLEFT", leftUi, bottomUi)
+        ChatFrame1:SetWidth(wUi)
+        ChatFrame1:SetHeight(hUi)
+        if CHAT_FRAME_TEXTURES then
+          for _, suffix in ipairs(CHAT_FRAME_TEXTURES) do
+            local tex1 = _G["ChatFrame1" .. suffix]
+            if tex1 and tex1.SetAlpha then tex1:SetAlpha(0) end
+            local tex2 = _G["ChatFrame2" .. suffix]
+            if tex2 and tex2.SetAlpha then tex2:SetAlpha(0) end
+          end
+        end
+        if ChatFrame1Background then
+          ChatFrame1Background:SetAlpha(0)
+        end
+        safeHide(ChatFrame1ButtonFrame)
+        safeHide(ChatFrame2ButtonFrame)
+        safeHide(ChatFrame1ButtonFrameUpButton)
+        safeHide(ChatFrame1ButtonFrameDownButton)
+        safeHide(ChatFrame1ButtonFrameBottomButton)
+        safeHide(ChatFrame1ResizeButton)
+        safeHide(FriendsMicroButton)
+        safeHide(ChatFrameMenuButton)
+        safeHide(ChatFrame1UpButton)
+        safeHide(ChatFrame1DownButton)
+        safeHide(ChatFrame1BottomButton)
+        if GeneralDockManager then
+          GeneralDockManager:ClearAllPoints()
+          GeneralDockManager:SetPoint("BOTTOMLEFT", ChatFrame1, "TOPLEFT", 0, 1)
+          GeneralDockManager:SetWidth(math.max(110, wUi - 92 * sx))
+        end
+      end
+      local eb = ChatFrame1EditBox or ChatFrameEditBox
+      if eb then
+        eb:ClearAllPoints()
+        eb:SetPoint("CENTER", UIParent, "CENTER", 0, 96)
+        eb:SetWidth(math.min(540, uiW * 0.56))
+        if eb.SetAutoFocus then eb:SetAutoFocus(false) end
+      end
+    end)
+  end
+
   function ANILLA_APPLY_STOCK_OFFSETS(sw, sh, px, py, tx, ty, mx, my, cx, cy, cw, ch)
+    if applyingStock then return end
+    applyingStock = true
+    lastStockArgs = { sw, sh, px, py, tx, ty, mx, my, cx, cy, cw, ch }
     pcall(function()
       if not UIParent or not sh or sh <= 1 then return end
       local uiW = UIParent:GetWidth() or 1024
@@ -368,27 +457,131 @@ if not ANILLA_MOBILE_BOOTED then
         MinimapCluster:ClearAllPoints()
         MinimapCluster:SetPoint("TOPRIGHT", UIParent, "TOPRIGHT", mx * sx, -my * sy)
       end
-      if ChatFrame1 then
-        ChatFrame1:SetUserPlaced(true)
-        if ChatFrame1.SetClampedToScreen then ChatFrame1:SetClampedToScreen(true) end
-        local leftUi = cx * sx
-        local bottomUi = (sh - (cy + ch)) * sy
-        local wUi = math.max(180, cw * sx)
-        local hUi = math.max(62, (ch - 26) * sy)
-        ChatFrame1:ClearAllPoints()
-        ChatFrame1:SetPoint("BOTTOMLEFT", UIParent, "BOTTOMLEFT", leftUi, bottomUi)
-        ChatFrame1:SetWidth(wUi)
-        ChatFrame1:SetHeight(hUi)
-        if ChatFrameMenuButton then ChatFrameMenuButton:Hide() end
-        if ChatFrame1UpButton then ChatFrame1UpButton:Hide() end
-        if ChatFrame1DownButton then ChatFrame1DownButton:Hide() end
-        if ChatFrame1BottomButton then ChatFrame1BottomButton:Hide() end
-      end
-      local eb = ChatFrame1EditBox or ChatFrameEditBox
-      if eb then
-        eb:ClearAllPoints()
-        eb:SetPoint("CENTER", UIParent, "CENTER", 0, 96)
-        eb:SetWidth(math.min(540, uiW * 0.56))
+      positionWatchFrame()
+      positionChatFrameFromCache()
+    end)
+    applyingStock = false
+  end
+
+  -- 挂钩原版布局重算函数，防止聊天框被拉回左下角或任务栏滑回最右侧压住齿轮/眼睛
+  if hooksecurefunc then
+    local function reapplyManaged()
+      if applyingStock then return end
+      applyingStock = true
+      positionChatFrameFromCache()
+      positionWatchFrame()
+      applyingStock = false
+    end
+    pcall(hooksecurefunc, "FCF_DockUpdate", reapplyManaged)
+    pcall(hooksecurefunc, "FCF_UpdateDockPosition", reapplyManaged)
+    pcall(hooksecurefunc, "UIParent_ManageFramePositions", reapplyManaged)
+  end
+
+  -- 5. 圆形菜单 10 项原生系统面板直调入口（不依赖按键绑定，100% 稳定触发）
+  function ANILLA_OPEN_RADIAL_PANEL(idx)
+    pcall(function()
+      if idx == 0 then
+        if ToggleCharacter then
+          ToggleCharacter("PaperDollFrame")
+        elseif ToggleFrame and CharacterFrame then
+          ToggleFrame(CharacterFrame)
+        end
+      elseif idx == 1 then
+        if ToggleSpellBook then
+          ToggleSpellBook(BOOKTYPE_SPELL or "spell")
+        elseif ToggleFrame and SpellBookFrame then
+          ToggleFrame(SpellBookFrame)
+        end
+      elseif idx == 2 then
+        local lvl = UnitLevel and UnitLevel("player") or 80
+        local minLvl = SHOW_TALENT_LEVEL or 10
+        if lvl < minLvl then
+          if UIErrorsFrame and UIErrorsFrame.AddMessage then
+            UIErrorsFrame:AddMessage("需要达到 " .. minLvl .. " 级才能解锁天赋", 1.0, 0.82, 0.1)
+          end
+        elseif ToggleTalentFrame then
+          ToggleTalentFrame()
+        elseif TalentMicroButton and TalentMicroButton.GetScript then
+          local fn = TalentMicroButton:GetScript("OnClick")
+          if fn then fn(TalentMicroButton) end
+        end
+      elseif idx == 3 then
+        if ToggleAchievementFrame then
+          ToggleAchievementFrame()
+        elseif AchievementMicroButton and AchievementMicroButton.GetScript then
+          local fn = AchievementMicroButton:GetScript("OnClick")
+          if fn then fn(AchievementMicroButton) end
+        end
+      elseif idx == 4 then
+        if ToggleFrame and QuestLogFrame then
+          ToggleFrame(QuestLogFrame)
+        elseif ToggleQuestLog then
+          ToggleQuestLog()
+        elseif QuestLogMicroButton and QuestLogMicroButton.GetScript then
+          local fn = QuestLogMicroButton:GetScript("OnClick")
+          if fn then fn(QuestLogMicroButton) end
+        end
+      elseif idx == 5 then
+        local anyOpen = false
+        for i = 1, 13 do
+          local cf = _G["ContainerFrame" .. i]
+          if cf and cf:IsShown() then anyOpen = true; break end
+        end
+        if anyOpen then
+          if CloseAllBags then
+            CloseAllBags()
+          else
+            for b = 0, 4 do if CloseBag then CloseBag(b) end end
+          end
+        else
+          if OpenAllBags then
+            OpenAllBags(true)
+          elseif ToggleBackpack then
+            ToggleBackpack()
+          else
+            for b = 0, 4 do if OpenBag then OpenBag(b) end end
+          end
+        end
+      elseif idx == 6 then
+        if ToggleFriendsFrame then
+          ToggleFriendsFrame(1)
+        elseif ToggleFrame and FriendsFrame then
+          ToggleFrame(FriendsFrame)
+        end
+      elseif idx == 7 then
+        local lvl = UnitLevel and UnitLevel("player") or 80
+        local minLvl = SHOW_PVP_LEVEL or 10
+        if lvl < minLvl then
+          if UIErrorsFrame and UIErrorsFrame.AddMessage then
+            UIErrorsFrame:AddMessage("需要达到 " .. minLvl .. " 级才能解锁 PvP 面板", 1.0, 0.82, 0.1)
+          end
+        elseif TogglePVPFrame then
+          TogglePVPFrame()
+        elseif ToggleCharacter then
+          ToggleCharacter("PVPFrame")
+        end
+      elseif idx == 8 then
+        local lvl = UnitLevel and UnitLevel("player") or 80
+        local minLvl = SHOW_LFD_LEVEL or 15
+        if lvl < minLvl then
+          if UIErrorsFrame and UIErrorsFrame.AddMessage then
+            UIErrorsFrame:AddMessage("需要达到 " .. minLvl .. " 级才能解锁地下城查找器", 1.0, 0.82, 0.1)
+          end
+        elseif ToggleLFDParentFrame then
+          ToggleLFDParentFrame()
+        elseif ToggleFrame and LFDParentFrame then
+          ToggleFrame(LFDParentFrame)
+        elseif ToggleLFGParentFrame then
+          ToggleLFGParentFrame()
+        end
+      elseif idx == 9 then
+        if ToggleGameMenu then
+          ToggleGameMenu()
+        elseif ToggleFrame and GameMenuFrame then
+          ToggleFrame(GameMenuFrame)
+        elseif GameMenuFrame then
+          if GameMenuFrame:IsShown() then GameMenuFrame:Hide() else GameMenuFrame:Show() end
+        end
       end
     end)
   end
@@ -457,8 +650,18 @@ if not ANILLA_MOBILE_BOOTED then
     end)
   end
 
+  -- 定期巡检：若聊天框被私服插件或切换区域拉回左下角则自动归位到底中，并保持任务栏避让
+  local function keepChatAndWatchAligned()
+    if applyingStock or not lastStockArgs then return end
+    applyingStock = true
+    positionChatFrameFromCache()
+    positionWatchFrame()
+    applyingStock = false
+  end
+
   -- 单次轻量轮询函数：一次性打包动作条(1..66)、宠物条(1..10)、经验、自动攻击图标、阵营、光标与编辑标志
   function ANILLA_POLL_HUD()
+    keepChatAndWatchAligned()
     local out = {}
     local faction = select(1, UnitFactionGroup("player")) or ""
     local curKind = GetCursorInfo and GetCursorInfo() or nil
@@ -900,14 +1103,29 @@ if not ANILLA_GLUE_BOOTED then
     end)
   end
 
+  local function disableLoginAutoFocus()
+    pcall(function()
+      if AccountLoginAccountEdit then
+        if AccountLoginAccountEdit.SetAutoFocus then AccountLoginAccountEdit:SetAutoFocus(false) end
+        if AccountLoginAccountEdit.ClearFocus then AccountLoginAccountEdit:ClearFocus() end
+      end
+      if AccountLoginPasswordEdit then
+        if AccountLoginPasswordEdit.SetAutoFocus then AccountLoginPasswordEdit:SetAutoFocus(false) end
+        if AccountLoginPasswordEdit.ClearFocus then AccountLoginPasswordEdit:ClearFocus() end
+      end
+    end)
+  end
+
   applyLoginNotice()
   installServerConfigButton()
+  disableLoginAutoFocus()
 
   if AccountLogin and AccountLogin.HookScript and not AccountLogin.__anillaGlueHook then
     AccountLogin.__anillaGlueHook = true
     AccountLogin:HookScript("OnShow", function()
       applyLoginNotice()
       installServerConfigButton()
+      disableLoginAutoFocus()
       ANILLA_UPDATE_SERVER_LABEL(ANILLA_CURRENT_SERVER_HOST or "")
     end)
   end
@@ -1167,6 +1385,12 @@ pub(crate) fn drive_mobile_hud_in_dispatch(world: &mut World) {
                     )
                 });
             }
+            MobileUiOp::OpenRadialPanel(idx) => {
+                let code = format!(
+                    "if ANILLA_OPEN_RADIAL_PANEL then ANILLA_OPEN_RADIAL_PANEL({idx}) end"
+                );
+                let _ = crate::ui_script::safe_world::lend(world, |s| s.run(&code));
+            }
             MobileUiOp::SyncStockFrames(lay) => {
                 apply_stock_frames_lua(world, lay);
             }
@@ -1177,14 +1401,18 @@ pub(crate) fn drive_mobile_hud_in_dispatch(world: &mut World) {
                 );
                 let _ = crate::ui_script::safe_world::lend(world, |s| s.run(&code));
             }
-            _ => {}
         }
     }
 
-    // 3. 轻量同步 ECS 基础标志（每帧零成本）。
+    // 3. 轻量同步 ECS 基础标志：仅当选中存活目标时才置位 has_target（拾取死亡怪物尸体时不弹出动作条！）。
     let has_target = world
         .get_resource::<Selection>()
-        .is_some_and(|s| s.guid.is_some());
+        .and_then(|s| s.target)
+        .is_some_and(|ent| {
+            world
+                .get::<ObjectStore>(ent)
+                .is_none_or(|store| !store.0.unit_is_dead())
+        });
     let ecs_carrying = world
         .get_resource::<CursorPayloadHeld>()
         .is_some_and(|c| c.0);

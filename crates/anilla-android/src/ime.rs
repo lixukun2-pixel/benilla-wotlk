@@ -21,13 +21,33 @@ impl Plugin for ImePlugin {
 }
 
 /// 仅响应原版 `EditBox` 焦点的软键盘控制器。
+///
+/// - `user_interacted` 确保刚打开游戏进入登录界面时，即便原版 XML 存在默认自动聚焦，
+///   在玩家真正点击输入框前也绝不会自动弹出软键盘；
+/// - `reshow_delay_frames` / `reshow_window_frames` 解决用户手动收起软键盘后，
+///   WoW `EditBox` 仍维持焦点 (`typing == true`) 导致再次点击输入框呼不出键盘的 BUG。
 #[derive(Resource, Default)]
 pub(crate) struct SoftKeyboardController {
     visible: bool,
+    user_interacted: bool,
+    reshow_delay_frames: u8,
+    reshow_window_frames: u8,
     #[cfg(target_os = "android")]
     last_text: String,
     #[cfg(target_os = "android")]
     saw_winit_ime: bool,
+}
+
+impl SoftKeyboardController {
+    /// 玩家刚刚完成了一次可能聚焦输入框的点击（自由区点击或点击聊天打字气泡）。
+    ///
+    /// 延后 2 帧待 WoW 完成焦点切换判定，然后在接下来 6 帧内若仍处于 `typing == true`，
+    /// 即使 `visible` 原本就是 `true` 也强制重新调用 `show_android_keyboard()`。
+    pub(crate) fn schedule_reshow_after_click(&mut self) {
+        self.user_interacted = true;
+        self.reshow_delay_frames = 2;
+        self.reshow_window_frames = 6;
+    }
 }
 
 fn drive_soft_keyboard(
@@ -44,6 +64,8 @@ fn drive_soft_keyboard(
 
     for ev in lifecycle.read() {
         if matches!(ev, AppLifecycle::WillSuspend | AppLifecycle::Suspended) {
+            ctrl.reshow_delay_frames = 0;
+            ctrl.reshow_window_frames = 0;
             if ctrl.visible {
                 ctrl.visible = false;
                 window.ime_enabled = false;
@@ -52,8 +74,20 @@ fn drive_soft_keyboard(
         }
     }
 
-    let want_visible = mobile.is_some_and(|m| m.typing);
-    if want_visible != ctrl.visible {
+    let want_visible = mobile.is_some_and(|m| m.typing) && ctrl.user_interacted;
+    let mut should_force_show = false;
+    if ctrl.reshow_delay_frames > 0 {
+        ctrl.reshow_delay_frames -= 1;
+    } else if ctrl.reshow_window_frames > 0 {
+        if want_visible {
+            should_force_show = true;
+            ctrl.reshow_window_frames = 0;
+        } else {
+            ctrl.reshow_window_frames -= 1;
+        }
+    }
+
+    if want_visible != ctrl.visible || (want_visible && should_force_show) {
         ctrl.visible = want_visible;
         window.ime_enabled = want_visible;
         if want_visible {

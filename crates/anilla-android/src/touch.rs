@@ -21,6 +21,7 @@ use bevy::math::DVec2;
 use bevy::prelude::*;
 use bevy::window::{AppLifecycle, CursorMoved, PrimaryWindow};
 
+use crate::ime::SoftKeyboardController;
 use crate::voice;
 
 /// 判断本次启动是否启用移动端触控 HUD。
@@ -160,6 +161,7 @@ fn drive_touch_bridge(
     mut hud_snap: Option<ResMut<MobileHudSnapshot>>,
     mut ui_queue: Option<ResMut<MobileUiQueue>>,
     mut synth: Option<ResMut<SynthBindings>>,
+    mut ime: Option<ResMut<SoftKeyboardController>>,
     mut touches: MessageReader<TouchInput>,
     mut lifecycle: MessageReader<AppLifecycle>,
     mut windows: Query<(Entity, &mut Window), With<PrimaryWindow>>,
@@ -315,6 +317,9 @@ fn drive_touch_bridge(
                 if let Some(q) = ui_queue.as_deref_mut() {
                     q.focus_chat_input();
                 }
+                if let Some(ime_ctrl) = ime.as_deref_mut() {
+                    ime_ctrl.schedule_reshow_after_click();
+                }
             }
             TouchAction::StartVoiceInput => {
                 voice::trigger_voice_input();
@@ -322,6 +327,11 @@ fn drive_touch_bridge(
             TouchAction::SkipCinematic => {
                 if let Some(q) = ui_queue.as_deref_mut() {
                     q.skip_cinematic();
+                }
+            }
+            TouchAction::OpenRadialPanel(idx) => {
+                if let Some(q) = ui_queue.as_deref_mut() {
+                    q.open_radial_panel(idx);
                 }
             }
             TouchAction::SyncStockFrames => {
@@ -413,6 +423,11 @@ fn drive_touch_bridge(
                         },
                         window: window_entity,
                     });
+                    if !down && btn == MouseButton::Left {
+                        if let Some(ime_ctrl) = ime.as_deref_mut() {
+                            ime_ctrl.schedule_reshow_after_click();
+                        }
+                    }
                     clicked_this_frame = true;
                 }
             }
