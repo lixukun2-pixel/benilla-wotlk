@@ -431,6 +431,13 @@ fn is_top_overlay_button(id: HudButtonId) -> bool {
     id.is_radial() || id.is_edit_toolbar() || matches!(id, HudButtonId::CinematicEsc)
 }
 
+#[inline]
+fn set_vis(vis: &mut Visibility, want: Visibility) {
+    if *vis != want {
+        *vis = want;
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn sync_hud_visuals(
     bridge: Option<Res<TouchBridge>>,
@@ -471,13 +478,6 @@ fn sync_hud_visuals(
 
     let mode = bridge.router.hud_mode(snap);
     let lay = bridge.router.compute_layout(w, h, snap);
-    let spec_map: HashMap<HudButtonId, ButtonSpec> =
-        lay.buttons.iter().copied().map(|s| (s.id, s)).collect();
-    let edit_map: HashMap<HudGroup, Rect> = lay
-        .edit_boxes
-        .iter()
-        .map(|eb| (eb.group, eb.rect))
-        .collect();
     let pressed = bridge.router.pressed_buttons();
     let stick = bridge.router.stick_visual(w, h, snap);
     let active_page = bridge.router.active_bar_page();
@@ -512,7 +512,7 @@ fn sync_hud_visuals(
         match *kind {
             // ── 常规触控 HUD：绘制在 `ScreenLayer::MobileHudBase`（所有 3.3.5a 原版窗口之下） ──
             HudElement::ChatPanel => {
-                *vis = Visibility::Hidden;
+                set_vis(&mut vis, Visibility::Hidden);
                 if show_world_chrome {
                     push_underlay_rect(
                         &mut underlay.0,
@@ -529,7 +529,7 @@ fn sync_hud_visuals(
                 }
             }
             HudElement::XpBarBg => {
-                *vis = Visibility::Hidden;
+                set_vis(&mut vis, Visibility::Hidden);
                 if show_world_chrome {
                     push_underlay_rect(
                         &mut underlay.0,
@@ -541,7 +541,7 @@ fn sync_hud_visuals(
                 }
             }
             HudElement::XpBarFill => {
-                *vis = Visibility::Hidden;
+                set_vis(&mut vis, Visibility::Hidden);
                 let ratio = hs.map_or(0.0, |s| s.xp_ratio).clamp(0.0, 1.0);
                 let rested = hs.is_some_and(|s| s.xp_rested);
                 if show_world_chrome && ratio > 0.002 {
@@ -569,7 +569,7 @@ fn sync_hud_visuals(
                 }
             }
             HudElement::StickRing => {
-                *vis = Visibility::Hidden;
+                set_vis(&mut vis, Visibility::Hidden);
                 if stick.visible {
                     push_underlay_centered(
                         &mut underlay.0,
@@ -587,7 +587,7 @@ fn sync_hud_visuals(
                 }
             }
             HudElement::StickKnob => {
-                *vis = Visibility::Hidden;
+                set_vis(&mut vis, Visibility::Hidden);
                 if stick.visible && !stick.autorun_active {
                     push_underlay_centered(
                         &mut underlay.0,
@@ -600,7 +600,7 @@ fn sync_hud_visuals(
                 }
             }
             HudElement::StickTopChargeRing => {
-                *vis = Visibility::Hidden;
+                set_vis(&mut vis, Visibility::Hidden);
                 if stick.visible && stick.dragging && stick.autorun_charge > 0.05 {
                     let scale = 1.0 + (1.0 - stick.autorun_charge) * 0.25;
                     push_underlay_centered(
@@ -623,7 +623,7 @@ fn sync_hud_visuals(
                 }
             }
             HudElement::StickTopAutoRun => {
-                *vis = Visibility::Hidden;
+                set_vis(&mut vis, Visibility::Hidden);
                 if stick.visible && stick.dragging && stick.autorun_charge > 0.08 {
                     let a = if stick.autorun_armed {
                         1.0
@@ -641,7 +641,7 @@ fn sync_hud_visuals(
                 }
             }
             HudElement::StickCenterAutoRun => {
-                *vis = Visibility::Hidden;
+                set_vis(&mut vis, Visibility::Hidden);
                 if stick.visible && stick.autorun_active {
                     push_underlay_centered(
                         &mut underlay.0,
@@ -657,31 +657,32 @@ fn sync_hud_visuals(
             HudElement::RadialBackdrop => {
                 if mode == HudMode::RadialOpen {
                     any_visible = true;
-                    *vis = Visibility::Visible;
+                    set_vis(&mut vis, Visibility::Visible);
                     let diam = 376.0 * lay.scale;
                     sprite.custom_size = Some(Vec2::splat(diam));
                     sprite.color = Color::WHITE;
                     tf.translation = screen_to_cam2d(Point::new(w * 0.5, h * 0.48), w, h, 19.0);
                 } else {
-                    *vis = Visibility::Hidden;
+                    set_vis(&mut vis, Visibility::Hidden);
                 }
             }
             HudElement::EditGrid => {
                 if is_edit {
                     any_visible = true;
-                    *vis = Visibility::Visible;
+                    set_vis(&mut vis, Visibility::Visible);
                     sprite.custom_size = Some(Vec2::new(w, h));
                     sprite.color = Color::WHITE;
                     tf.translation = Vec3::new(0.0, 0.0, 28.0);
                 } else {
-                    *vis = Visibility::Hidden;
+                    set_vis(&mut vis, Visibility::Hidden);
                 }
             }
             HudElement::EditBox(group) => {
                 if is_edit {
-                    if let Some(&r) = edit_map.get(&group) {
+                    if let Some(eb) = lay.edit_boxes.iter().find(|eb| eb.group == group) {
+                        let r = eb.rect;
                         any_visible = true;
-                        *vis = Visibility::Visible;
+                        set_vis(&mut vis, Visibility::Visible);
                         let active = editing_group == Some(group);
                         sprite.image = if active {
                             bank.edit_box_active.clone()
@@ -692,15 +693,15 @@ fn sync_hud_visuals(
                         sprite.color = Color::WHITE;
                         tf.translation = rect_to_cam2d(r, w, h, 29.0);
                     } else {
-                        *vis = Visibility::Hidden;
+                        set_vis(&mut vis, Visibility::Hidden);
                     }
                 } else {
-                    *vis = Visibility::Hidden;
+                    set_vis(&mut vis, Visibility::Hidden);
                 }
             }
             HudElement::Button(id) => {
-                let Some(spec) = spec_map.get(&id) else {
-                    *vis = Visibility::Hidden;
+                let Some(spec) = lay.buttons.iter().find(|b| b.id == id) else {
+                    set_vis(&mut vis, Visibility::Hidden);
                     continue;
                 };
 
@@ -726,14 +727,14 @@ fn sync_hud_visuals(
 
                 if is_top_overlay_button(id) {
                     any_visible = true;
-                    *vis = Visibility::Visible;
+                    set_vis(&mut vis, Visibility::Visible);
                     sprite.image = tex;
                     sprite.color = tint;
                     sprite.custom_size = Some(btn_size);
                     let z = if id.is_edit_toolbar() { 34.0 } else { 21.0 };
                     tf.translation = screen_to_cam2d(spec.center, w, h, z);
                 } else {
-                    *vis = Visibility::Hidden;
+                    set_vis(&mut vis, Visibility::Hidden);
                     let z_key = if matches!(id, HudButtonId::PetSlot(0 | 1)) {
                         1300
                     } else if matches!(id, HudButtonId::ContextMain) {
@@ -745,8 +746,8 @@ fn sync_hud_visuals(
                 }
             }
             HudElement::ActionStateRing(id) => {
-                *vis = Visibility::Hidden;
-                let Some(spec) = spec_map.get(&id) else {
+                set_vis(&mut vis, Visibility::Hidden);
+                let Some(spec) = lay.buttons.iter().find(|b| b.id == id) else {
                     continue;
                 };
                 let Some((sd, _)) =
@@ -772,8 +773,8 @@ fn sync_hud_visuals(
                 }
             }
             HudElement::ActionCdSweep(id) => {
-                *vis = Visibility::Hidden;
-                let Some(spec) = spec_map.get(&id) else {
+                set_vis(&mut vis, Visibility::Hidden);
+                let Some(spec) = lay.buttons.iter().find(|b| b.id == id) else {
                     continue;
                 };
                 let Some((sd, live_rem)) =
@@ -798,8 +799,8 @@ fn sync_hud_visuals(
                 }
             }
             HudElement::ActionCdText(id) => {
-                *vis = Visibility::Hidden;
-                let Some(spec) = spec_map.get(&id) else {
+                set_vis(&mut vis, Visibility::Hidden);
+                let Some(spec) = lay.buttons.iter().find(|b| b.id == id) else {
                     continue;
                 };
                 let Some((sd, live_rem)) =
@@ -824,6 +825,9 @@ fn sync_hud_visuals(
             }
         }
     }
+
+    // 按 `(z_key, texture_id)` 稳定排序，使同层同纹理按钮（如多个空技能槽）在 `PlayerUiCamera` 中合批为单次 DrawCall。
+    underlay.0.sort_by_key(|q| (q.z_key, q.texture.id()));
 
     if let Ok(mut cam) = cam_q.single_mut() {
         if cam.is_active != any_visible {

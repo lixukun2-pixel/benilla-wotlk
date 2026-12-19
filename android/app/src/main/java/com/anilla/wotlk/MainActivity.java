@@ -7,13 +7,16 @@ import android.content.pm.PackageManager;
 import android.os.BatteryManager;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.SystemClock;
 import android.speech.RecognitionListener;
 import android.speech.RecognizerIntent;
 import android.speech.SpeechRecognizer;
+import android.text.InputType;
 import android.util.Log;
 import android.view.KeyEvent;
 import android.view.View;
 import android.view.WindowManager;
+import android.view.inputmethod.EditorInfo;
 
 import androidx.annotation.NonNull;
 import androidx.core.app.ActivityCompat;
@@ -39,6 +42,8 @@ public class MainActivity extends GameActivity {
 
     private SpeechRecognizer speechRecognizer;
     private boolean voiceListening = false;
+    private long lastSoftEnterUptimeMs = 0L;
+    private boolean softKeyboardWasVisible = false;
 
     static {
         // Explicitly load libc++_shared first so Bevy/Oboe/GameActivity symbols resolve on all ROMs.
@@ -52,16 +57,45 @@ public class MainActivity extends GameActivity {
 
     private static native void nativeOnSoftEnter();
 
+    private static native void nativeOnSoftKeyboardHidden();
+
+    private void triggerSoftEnterDedup() {
+        long now = SystemClock.uptimeMillis();
+        if (now - lastSoftEnterUptimeMs < 120L) {
+            return;
+        }
+        lastSoftEnterUptimeMs = now;
+        try {
+            nativeOnSoftEnter();
+        } catch (Throwable ignored) {
+        }
+    }
+
+    @Override
+    public void onEditorAction(int actionCode) {
+        super.onEditorAction(actionCode);
+        triggerSoftEnterDedup();
+    }
+
+    @Override
+    public void onSoftwareKeyboardVisibilityChanged(boolean visible) {
+        super.onSoftwareKeyboardVisibilityChanged(visible);
+        if (softKeyboardWasVisible && !visible) {
+            try {
+                nativeOnSoftKeyboardHidden();
+            } catch (Throwable ignored) {
+            }
+        }
+        softKeyboardWasVisible = visible;
+    }
+
     @Override
     public boolean dispatchKeyEvent(KeyEvent event) {
         if (event != null
                 && (event.getKeyCode() == KeyEvent.KEYCODE_ENTER
                 || event.getKeyCode() == KeyEvent.KEYCODE_NUMPAD_ENTER)) {
             if (event.getAction() == KeyEvent.ACTION_DOWN) {
-                try {
-                    nativeOnSoftEnter();
-                } catch (Throwable ignored) {
-                }
+                triggerSoftEnterDedup();
             }
             return true;
         }
@@ -84,6 +118,18 @@ public class MainActivity extends GameActivity {
         hideSystemUi();
 
         super.onCreate(savedInstanceState);
+
+        // 配置 GameTextInput 为单行发送模式，禁用横屏全屏白底输入框并让软键盘右下角明确回调 onEditorAction。
+        try {
+            setImeEditorInfoFields(
+                    InputType.TYPE_CLASS_TEXT,
+                    EditorInfo.IME_ACTION_SEND,
+                    EditorInfo.IME_FLAG_NO_FULLSCREEN
+                            | EditorInfo.IME_FLAG_NO_EXTRACT_UI
+                            | EditorInfo.IME_ACTION_SEND
+            );
+        } catch (Throwable ignored) {
+        }
     }
 
     @Override

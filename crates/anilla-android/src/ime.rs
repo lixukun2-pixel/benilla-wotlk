@@ -5,13 +5,14 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use benilla_app::MobileClientState;
+use benilla_app::{MobileClientState, MobileUiQueue};
 use bevy::input::keyboard::{Key, KeyboardInput, NativeKeyCode};
 use bevy::input::ButtonState;
 use bevy::prelude::*;
 use bevy::window::{AppLifecycle, Ime, PrimaryWindow};
 
 static SOFT_ENTER_PENDING: AtomicBool = AtomicBool::new(false);
+static SOFT_KB_HIDDEN_PENDING: AtomicBool = AtomicBool::new(false);
 
 #[cfg(target_os = "android")]
 #[no_mangle]
@@ -20,6 +21,15 @@ pub unsafe extern "system" fn Java_com_anilla_wotlk_MainActivity_nativeOnSoftEnt
     _class: jni::objects::JClass,
 ) {
     SOFT_ENTER_PENDING.store(true, Ordering::Release);
+}
+
+#[cfg(target_os = "android")]
+#[no_mangle]
+pub unsafe extern "system" fn Java_com_anilla_wotlk_MainActivity_nativeOnSoftKeyboardHidden(
+    _env: jni::JNIEnv,
+    _class: jni::objects::JClass,
+) {
+    SOFT_KB_HIDDEN_PENDING.store(true, Ordering::Release);
 }
 
 pub(crate) struct ImePlugin;
@@ -45,6 +55,8 @@ pub(crate) struct SoftKeyboardController {
     user_interacted: bool,
     reshow_delay_frames: u8,
     reshow_window_frames: u8,
+    /// 软键盘发送/回车延迟帧倒计时（让同帧/次帧来自 Android UI 线程的末词 `Ime::Commit` 先落入输入框）。
+    pending_enter_frames: u8,
     #[cfg(target_os = "android")]
     last_text: String,
     #[cfg(target_os = "android")]
@@ -66,6 +78,7 @@ impl SoftKeyboardController {
 fn drive_soft_keyboard(
     mut ctrl: ResMut<SoftKeyboardController>,
     mobile: Option<Res<MobileClientState>>,
+    mut ui_queue: Option<ResMut<MobileUiQueue>>,
     mut ime_events: MessageReader<Ime>,
     mut lifecycle: MessageReader<AppLifecycle>,
     mut windows: Query<(Entity, &mut Window), With<PrimaryWindow>>,
@@ -79,6 +92,9 @@ fn drive_soft_keyboard(
         if matches!(ev, AppLifecycle::WillSuspend | AppLifecycle::Suspended) {
             ctrl.reshow_delay_frames = 0;
             ctrl.reshow_window_frames = 0;
+            ctrl.pending_enter_frames = 0;
+            SOFT_ENTER_PENDING.store(false, Ordering::Relaxed);
+            SOFT_KB_HIDDEN_PENDING.store(false, Ordering::Relaxed);
             if ctrl.visible {
                 ctrl.visible = false;
                 window.ime_enabled = false;
@@ -104,43 +120,37 @@ fn drive_soft_keyboard(
         ctrl.visible = want_visible;
         window.ime_enabled = want_visible;
         if want_visible {
+            SOFT_KB_HIDDEN_PENDING.store(false, Ordering::Relaxed);
             #[cfg(target_os = "android")]
             {
                 ctrl.last_text = current_android_ime_text().unwrap_or_default();
             }
             show_android_keyboard();
         } else {
+            ctrl.pending_enter_frames = 0;
             SOFT_ENTER_PENDING.store(false, Ordering::Relaxed);
+            SOFT_KB_HIDDEN_PENDING.store(false, Ordering::Relaxed);
             hide_android_keyboard();
         }
     }
 
-    // 0. 消费 Android 软键盘/外接键盘通过 `dispatchKeyEvent` 捕获的回车/发送键（单次精确触发，不双击）。
-    let mut emitted_enter = false;
-    if SOFT_ENTER_PENDING.swap(false, Ordering::AcqRel) {
-        emit_special_key(window_entity, KeyCode::Enter, Key::Enter, &mut keys_out);
-        emitted_enter = true;
-        #[cfg(target_os = "android")]
-        {
-            ctrl.last_text = current_android_ime_text().unwrap_or_default();
-        }
-    }
-
-    // 1. 转发标准 Bevy `Ime::Commit` 事件。
+    // 1. 先转发标准 Bevy `Ime::Commit` 事件，确保按「发送」前的最后一个词已进入输入框。
     let mut got_winit_commit = false;
+    let mut emitted_enter = false;
     for ev in ime_events.read() {
         if let Ime::Commit { value, .. } = ev {
             if !value.is_empty() {
                 got_winit_commit = true;
                 if value.contains('\n') || value.contains('\r') {
                     emitted_enter = true;
+                    ctrl.pending_enter_frames = 0;
                 }
                 emit_committed_text(window_entity, value, &mut keys_out);
             }
         }
     }
 
-    // 2. Android `GameActivity` `TextInputState` 增量兜底（支持中文输入法提交、退格与回车）。
+    // 2. Android `GameActivity` `TextInputState` 增量兜底（仅未收到 winit IME 时启用，避免每帧 JNI 开销）。
     #[cfg(target_os = "android")]
     {
         if got_winit_commit {
@@ -148,36 +158,33 @@ fn drive_soft_keyboard(
             if let Some(t) = current_android_ime_text() {
                 ctrl.last_text = t;
             }
-        } else if ctrl.visible {
+        } else if ctrl.visible && !ctrl.saw_winit_ime {
             if let Some(app) = bevy::android::ANDROID_APP.get() {
                 let state = app.text_input_state();
                 if state.compose_region.is_none() && state.text != ctrl.last_text {
-                    if !ctrl.saw_winit_ime {
-                        let prev_chars: Vec<char> = ctrl.last_text.chars().collect();
-                        let next_chars: Vec<char> = state.text.chars().collect();
-                        let common = prev_chars
-                            .iter()
-                            .zip(next_chars.iter())
-                            .take_while(|(a, b)| a == b)
-                            .count();
-                        let deletes = prev_chars.len().saturating_sub(common);
-                        for _ in 0..deletes {
-                            emit_special_key(
-                                window_entity,
-                                KeyCode::Backspace,
-                                Key::Backspace,
-                                &mut keys_out,
-                            );
+                    let prev_chars: Vec<char> = ctrl.last_text.chars().collect();
+                    let next_chars: Vec<char> = state.text.chars().collect();
+                    let common = prev_chars
+                        .iter()
+                        .zip(next_chars.iter())
+                        .take_while(|(a, b)| a == b)
+                        .count();
+                    let deletes = prev_chars.len().saturating_sub(common);
+                    for _ in 0..deletes {
+                        emit_special_key(
+                            window_entity,
+                            KeyCode::Backspace,
+                            Key::Backspace,
+                            &mut keys_out,
+                        );
+                    }
+                    if common < next_chars.len() {
+                        let added: String = next_chars[common..].iter().collect();
+                        if added.contains('\n') || added.contains('\r') {
+                            emitted_enter = true;
+                            ctrl.pending_enter_frames = 0;
                         }
-                        if common < next_chars.len() {
-                            let added: String = next_chars[common..].iter().collect();
-                            emit_committed_text(window_entity, &added, &mut keys_out);
-                        }
-                    } else if !emitted_enter
-                        && (state.text.ends_with('\n') || state.text.ends_with('\r'))
-                    {
-                        // 即便此前收过 winit Ime::Commit，也绝不放过软键盘追加的换行/发送符。
-                        emit_special_key(window_entity, KeyCode::Enter, Key::Enter, &mut keys_out);
+                        emit_committed_text(window_entity, &added, &mut keys_out);
                     }
                     ctrl.last_text = state.text;
                 }
@@ -185,7 +192,39 @@ fn drive_soft_keyboard(
         }
     }
     #[cfg(not(target_os = "android"))]
-    let _ = (got_winit_commit, emitted_enter);
+    let _ = got_winit_commit;
+
+    // 3. 再消费 Android `onEditorAction` / `dispatchKeyEvent` 捕获的软键盘发送/回车键：
+    //    延后 1 帧发射 KeyCode::Enter，保证同拍提交的中文/英文候选词先落入 EditBox，再发送消息。
+    if SOFT_ENTER_PENDING.swap(false, Ordering::AcqRel) {
+        SOFT_KB_HIDDEN_PENDING.store(false, Ordering::Relaxed);
+        if ctrl.visible && !emitted_enter {
+            ctrl.pending_enter_frames = 2;
+        }
+    }
+    if ctrl.pending_enter_frames > 0 {
+        ctrl.pending_enter_frames -= 1;
+        if ctrl.pending_enter_frames == 0 && ctrl.visible {
+            emit_special_key(window_entity, KeyCode::Enter, Key::Enter, &mut keys_out);
+            emitted_enter = true;
+            SOFT_KB_HIDDEN_PENDING.store(false, Ordering::Relaxed);
+            #[cfg(target_os = "android")]
+            {
+                ctrl.last_text = current_android_ime_text().unwrap_or_default();
+            }
+        }
+    }
+
+    // 4. 用户主动点击软键盘收起键时（且当前没有待发回车），自动失焦并隐藏悬浮聊天输入条，避免残留。
+    if ctrl.pending_enter_frames == 0
+        && !emitted_enter
+        && SOFT_KB_HIDDEN_PENDING.swap(false, Ordering::AcqRel)
+        && ctrl.visible
+    {
+        if let Some(q) = ui_queue.as_deref_mut() {
+            q.blur_chat_input();
+        }
+    }
 }
 
 fn emit_committed_text(
