@@ -107,7 +107,7 @@ public class KeepAliveService extends Service {
 
         return new NotificationCompat.Builder(this, CHANNEL_ID)
                 .setSmallIcon(R.mipmap.ic_launcher)
-                .setContentTitle("aNilla-WotLK")
+                .setContentTitle("DRWOW")
                 .setContentText("后台保持服务器连接中，点击返回艾泽拉斯")
                 .setPriority(NotificationCompat.PRIORITY_LOW)
                 .setOngoing(true)

@@ -112,13 +112,15 @@ $GradleTask = if ($BuildType -eq "release") { "assembleRelease" } else { "assemb
 & $GradleCmd -p (Join-Path $RootDir "android") $GradleTask
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-$ApkPath = if ($BuildType -eq "release") {
+$RawApk = if ($BuildType -eq "release") {
     Join-Path $RootDir "android\app\build\outputs\apk\release\app-release.apk"
 } else {
     Join-Path $RootDir "android\app\build\outputs\apk\debug\app-debug.apk"
 }
+$ApkPath = Join-Path (Split-Path $RawApk -Parent) "DRWOW.apk"
+Copy-Item -Force $RawApk $ApkPath
 Write-Host "==> APK 构建成功：$ApkPath"
 Get-Item $ApkPath | Select-Object FullName, @{N='SizeMB';E={[math]::Round($_.Length/1MB,2)}} | Format-List
 $Hash = (Get-FileHash -Algorithm SHA256 $ApkPath).Hash.ToLower()
-"$Hash  $(Split-Path $ApkPath -Leaf)" | Set-Content -Encoding ASCII "$ApkPath.sha256"
+"$Hash  DRWOW.apk" | Set-Content -Encoding ASCII "$ApkPath.sha256"
 Write-Host "==> SHA-256: $Hash"

@@ -98,16 +98,19 @@ fi
 
 if [ "$BUILD_TYPE" = "release" ]; then
   GRADLE_TASK="assembleRelease"
-  APK_PATH="$ROOT_DIR/android/app/build/outputs/apk/release/app-release.apk"
+  RAW_APK="$ROOT_DIR/android/app/build/outputs/apk/release/app-release.apk"
+  APK_PATH="$ROOT_DIR/android/app/build/outputs/apk/release/DRWOW.apk"
 else
   GRADLE_TASK="assembleDebug"
-  APK_PATH="$ROOT_DIR/android/app/build/outputs/apk/debug/app-debug.apk"
+  RAW_APK="$ROOT_DIR/android/app/build/outputs/apk/debug/app-debug.apk"
+  APK_PATH="$ROOT_DIR/android/app/build/outputs/apk/debug/DRWOW.apk"
 fi
 
 "$GRADLE_BIN" -p "$ROOT_DIR/android" "$GRADLE_TASK"
+cp -f "$RAW_APK" "$APK_PATH"
 
 echo "==> Built APK: $APK_PATH"
 ls -lh "$APK_PATH"
 if command -v sha256sum >/dev/null 2>&1; then
-  sha256sum "$APK_PATH" | tee "${APK_PATH}.sha256"
+  (cd "$(dirname "$APK_PATH")" && sha256sum "$(basename "$APK_PATH")" | tee "$(basename "$APK_PATH").sha256")
 fi

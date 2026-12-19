@@ -79,14 +79,14 @@ jobs:
             BUILD_TYPE="release"
             VERSION_NAME="${GITHUB_REF_NAME#v}"
             VERSION_CODE="$((1000 + GITHUB_RUN_NUMBER))"
-            APK_FILENAME="anilla-wotlk-${GITHUB_REF_NAME}-arm64-v8a.apk"
-            ARTIFACT_NAME="anilla-wotlk-${GITHUB_REF_NAME}-arm64-v8a"
+            APK_FILENAME="DRWOW-${GITHUB_REF_NAME}.apk"
+            ARTIFACT_NAME="DRWOW-${GITHUB_REF_NAME}-arm64-v8a"
           else
             BUILD_TYPE="${{ inputs.build_type || 'debug' }}"
             VERSION_NAME="0.5.0-dev.${SHORT_SHA}"
             VERSION_CODE="$((100 + GITHUB_RUN_NUMBER))"
-            APK_FILENAME="anilla-wotlk-${VERSION_NAME}-${BUILD_TYPE}-arm64-v8a.apk"
-            ARTIFACT_NAME="anilla-wotlk-${BUILD_TYPE}-arm64-v8a"
+            APK_FILENAME="DRWOW.apk"
+            ARTIFACT_NAME="DRWOW-${BUILD_TYPE}-arm64-v8a"
           fi
 
           LTO_INPUT="${{ inputs.lto || 'auto' }}"
@@ -280,6 +280,6 @@ jobs:
             gh release upload "$TAG" dist/* --clobber
           else
             gh release create "$TAG" dist/* \
-              --title "aNilla-WotLK ${TAG}" \
+              --title "DRWOW ${TAG}" \
               --generate-notes
           fi
