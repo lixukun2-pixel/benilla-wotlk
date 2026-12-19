@@ -9,7 +9,10 @@ use std::collections::HashMap;
 use anilla_core::{
     ButtonSpec, ButtonTone, ClientSnapshot, HudButtonId, HudGroup, HudMode, Point, Rect,
 };
-use benilla_app::{MobileClientState, MobileContextKind, MobileHudSnapshot};
+use benilla_app::{
+    register_mobile_hud_underlay, MobileClientState, MobileContextKind, MobileHudSnapshot,
+    MobileHudUnderlay, MobileHudUnderlayQuad,
+};
 use benilla_assets::WorldAssets;
 use bevy::camera::visibility::RenderLayers;
 use bevy::camera::{CameraOutputMode, MsaaWriteback};
@@ -33,6 +36,7 @@ impl Plugin for TouchHudPlugin {
         if !touch_enabled() {
             return;
         }
+        register_mobile_hud_underlay(app);
         app.init_resource::<HudArtBank>()
             .add_systems(Startup, spawn_hud)
             .add_systems(Update, sync_hud_visuals);
@@ -74,6 +78,8 @@ enum WowIconCrop {
     MicroButton,
     /// 3.3.5a `64×64` `UI-PVP-Horde/Alliance.blp`（徽章仅占左上角 ~58% 区域，居中放大填满圆框）。
     PvpEmblem,
+    /// 3.3.5a `32×32` 暴雪交互光标/任务图标（在大圆内缩小至 58% 居中展示，清晰不模糊）。
+    CursorSmall,
 }
 
 impl WowIconCrop {
@@ -82,6 +88,14 @@ impl WowIconCrop {
             Self::Full => (0.06, 0.06, 0.94, 0.94),
             Self::MicroButton => (0.15, 0.42, 0.85, 0.90),
             Self::PvpEmblem => (0.01, 0.01, 0.58, 0.60),
+            Self::CursorSmall => (0.0, 0.0, 1.0, 1.0),
+        }
+    }
+
+    fn icon_scale(self) -> f32 {
+        match self {
+            Self::CursorSmall => 0.58,
+            Self::Full | Self::MicroButton | Self::PvpEmblem => 1.0,
         }
     }
 }
@@ -159,12 +173,14 @@ impl HudArtBank {
         }
         let assets = assets?;
         let uv_crop = crop.uv();
+        let icon_scale = crop.icon_scale();
         let handle = assets.decode_rgba(path).map(|(w, h, rgba)| {
             images.add(hud_art::compose_wow_icon_medallion(
                 &rgba,
                 w,
                 h,
                 uv_crop,
+                icon_scale,
                 tone,
                 blue_active,
             ))
@@ -368,11 +384,59 @@ fn rect_to_cam2d(r: Rect, win_w: f32, win_h: f32, z: f32) -> Vec3 {
     screen_to_cam2d(r.center(), win_w, win_h, z)
 }
 
+fn color_to_srgba(c: Color) -> [f32; 4] {
+    let s = c.to_srgba();
+    [
+        s.red.clamp(0.0, 1.0),
+        s.green.clamp(0.0, 1.0),
+        s.blue.clamp(0.0, 1.0),
+        s.alpha.clamp(0.0, 1.0),
+    ]
+}
+
+fn push_underlay_rect(
+    out: &mut Vec<MobileHudUnderlayQuad>,
+    r: Rect,
+    z_key: u64,
+    texture: Handle<Image>,
+    color: Color,
+) {
+    out.push(MobileHudUnderlayQuad {
+        rect: bevy::math::Rect::new(r.x, r.y, r.x + r.w, r.y + r.h),
+        z_key,
+        texture,
+        color: color_to_srgba(color),
+    });
+}
+
+fn push_underlay_centered(
+    out: &mut Vec<MobileHudUnderlayQuad>,
+    center: Point,
+    size: Vec2,
+    z_key: u64,
+    texture: Handle<Image>,
+    color: Color,
+) {
+    let hw = size.x * 0.5;
+    let hh = size.y * 0.5;
+    out.push(MobileHudUnderlayQuad {
+        rect: bevy::math::Rect::new(center.x - hw, center.y - hh, center.x + hw, center.y + hh),
+        z_key,
+        texture,
+        color: color_to_srgba(color),
+    });
+}
+
+fn is_top_overlay_button(id: HudButtonId) -> bool {
+    id.is_radial() || id.is_edit_toolbar() || matches!(id, HudButtonId::CinematicEsc)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn sync_hud_visuals(
     bridge: Option<Res<TouchBridge>>,
     mobile: Option<Res<MobileClientState>>,
     hud_snap: Option<Res<MobileHudSnapshot>>,
+    mut underlay: ResMut<MobileHudUnderlay>,
     mut assets: Option<ResMut<WorldAssets>>,
     mut images: ResMut<Assets<Image>>,
     mut bank: ResMut<HudArtBank>,
@@ -380,6 +444,7 @@ fn sync_hud_visuals(
     mut cam_q: Query<&mut Camera, With<HudOverlayCamera>>,
     mut elem_q: Query<(&HudElement, &mut Transform, &mut Sprite, &mut Visibility)>,
 ) {
+    underlay.0.clear();
     let (Some(bridge), Ok(win)) = (bridge, windows.single()) else {
         return;
     };
@@ -445,39 +510,41 @@ fn sync_hud_visuals(
 
     for (kind, mut tf, mut sprite, mut vis) in &mut elem_q {
         match *kind {
+            // ── 常规触控 HUD：绘制在 `ScreenLayer::MobileHudBase`（所有 3.3.5a 原版窗口之下） ──
             HudElement::ChatPanel => {
+                *vis = Visibility::Hidden;
                 if show_world_chrome {
-                    any_visible = true;
-                    *vis = Visibility::Visible;
-                    sprite.custom_size = Some(Vec2::new(lay.chat_rect.w, lay.chat_rect.h));
-                    sprite.color = Color::srgba(
-                        1.0,
-                        1.0,
-                        1.0,
-                        if bridge.router.chat_expanded { 0.92 } else { 0.72 },
+                    push_underlay_rect(
+                        &mut underlay.0,
+                        lay.chat_rect,
+                        100,
+                        bank.chat_panel.clone(),
+                        Color::srgba(
+                            1.0,
+                            1.0,
+                            1.0,
+                            if bridge.router.chat_expanded { 0.92 } else { 0.72 },
+                        ),
                     );
-                    tf.translation = rect_to_cam2d(lay.chat_rect, w, h, 1.0);
-                } else {
-                    *vis = Visibility::Hidden;
                 }
             }
             HudElement::XpBarBg => {
+                *vis = Visibility::Hidden;
                 if show_world_chrome {
-                    any_visible = true;
-                    *vis = Visibility::Visible;
-                    sprite.custom_size = Some(Vec2::new(lay.xp_bar_rect.w, lay.xp_bar_rect.h));
-                    sprite.color = Color::WHITE;
-                    tf.translation = rect_to_cam2d(lay.xp_bar_rect, w, h, 2.0);
-                } else {
-                    *vis = Visibility::Hidden;
+                    push_underlay_rect(
+                        &mut underlay.0,
+                        lay.xp_bar_rect,
+                        200,
+                        bank.xp_bar_bg.clone(),
+                        Color::WHITE,
+                    );
                 }
             }
             HudElement::XpBarFill => {
+                *vis = Visibility::Hidden;
                 let ratio = hs.map_or(0.0, |s| s.xp_ratio).clamp(0.0, 1.0);
                 let rested = hs.is_some_and(|s| s.xp_rested);
                 if show_world_chrome && ratio > 0.002 {
-                    any_visible = true;
-                    *vis = Visibility::Visible;
                     let pad = (2.5 * lay.scale).max(2.0);
                     let fw = ((lay.xp_bar_rect.w - pad * 2.0) * ratio).max(2.0);
                     let fh = (lay.xp_bar_rect.h - pad * 2.0).max(2.0);
@@ -487,100 +554,106 @@ fn sync_hud_visuals(
                         fw,
                         fh,
                     );
-                    sprite.custom_size = Some(Vec2::new(fw, fh));
-                    sprite.color = if rested {
+                    let color = if rested {
                         Color::srgba(0.24, 0.56, 0.96, 0.94)
                     } else {
                         Color::srgba(0.60, 0.24, 0.88, 0.94)
                     };
-                    tf.translation = rect_to_cam2d(fill_rect, w, h, 2.5);
-                } else {
-                    *vis = Visibility::Hidden;
+                    push_underlay_rect(
+                        &mut underlay.0,
+                        fill_rect,
+                        250,
+                        bank.white_px.clone(),
+                        color,
+                    );
                 }
             }
             HudElement::StickRing => {
+                *vis = Visibility::Hidden;
                 if stick.visible {
-                    any_visible = true;
-                    *vis = Visibility::Visible;
-                    sprite.custom_size = Some(Vec2::splat(stick.radius * 2.0));
-                    sprite.color = Color::srgba(
-                        1.0,
-                        1.0,
-                        1.0,
-                        if stick.dragging || stick.autorun_active { 0.96 } else { 0.72 },
+                    push_underlay_centered(
+                        &mut underlay.0,
+                        stick.origin,
+                        Vec2::splat(stick.radius * 2.0),
+                        500,
+                        bank.stick_ring.clone(),
+                        Color::srgba(
+                            1.0,
+                            1.0,
+                            1.0,
+                            if stick.dragging || stick.autorun_active { 0.96 } else { 0.72 },
+                        ),
                     );
-                    tf.translation = screen_to_cam2d(stick.origin, w, h, 5.0);
-                } else {
-                    *vis = Visibility::Hidden;
                 }
             }
             HudElement::StickKnob => {
+                *vis = Visibility::Hidden;
                 if stick.visible && !stick.autorun_active {
-                    any_visible = true;
-                    *vis = Visibility::Visible;
-                    sprite.custom_size = Some(Vec2::splat(stick.radius * 0.72));
-                    sprite.color = Color::srgba(
-                        1.0,
-                        1.0,
-                        1.0,
-                        if stick.dragging { 0.98 } else { 0.74 },
+                    push_underlay_centered(
+                        &mut underlay.0,
+                        stick.knob,
+                        Vec2::splat(stick.radius * 0.72),
+                        600,
+                        bank.stick_knob.clone(),
+                        Color::srgba(1.0, 1.0, 1.0, if stick.dragging { 0.98 } else { 0.74 }),
                     );
-                    tf.translation = screen_to_cam2d(stick.knob, w, h, 6.0);
-                } else {
-                    *vis = Visibility::Hidden;
                 }
             }
             HudElement::StickTopChargeRing => {
+                *vis = Visibility::Hidden;
                 if stick.visible && stick.dragging && stick.autorun_charge > 0.05 {
-                    any_visible = true;
-                    *vis = Visibility::Visible;
                     let scale = 1.0 + (1.0 - stick.autorun_charge) * 0.25;
-                    sprite.custom_size =
-                        Some(Vec2::splat(stick.autorun_badge_radius * 2.32 * scale));
-                    sprite.color = Color::srgba(
-                        1.0,
-                        0.92,
-                        0.45,
-                        if stick.autorun_armed {
-                            0.98
-                        } else {
-                            0.25 + 0.60 * stick.autorun_charge
-                        },
+                    push_underlay_centered(
+                        &mut underlay.0,
+                        stick.autorun_badge_center,
+                        Vec2::splat(stick.autorun_badge_radius * 2.32 * scale),
+                        680,
+                        bank.charge_ring.clone(),
+                        Color::srgba(
+                            1.0,
+                            0.92,
+                            0.45,
+                            if stick.autorun_armed {
+                                0.98
+                            } else {
+                                0.25 + 0.60 * stick.autorun_charge
+                            },
+                        ),
                     );
-                    tf.translation = screen_to_cam2d(stick.autorun_badge_center, w, h, 6.8);
-                } else {
-                    *vis = Visibility::Hidden;
                 }
             }
             HudElement::StickTopAutoRun => {
+                *vis = Visibility::Hidden;
                 if stick.visible && stick.dragging && stick.autorun_charge > 0.08 {
-                    any_visible = true;
-                    *vis = Visibility::Visible;
-                    sprite.image = autorun_tex.clone();
-                    sprite.custom_size = Some(Vec2::splat(stick.autorun_badge_radius * 2.0));
                     let a = if stick.autorun_armed {
                         1.0
                     } else {
                         0.28 + 0.62 * stick.autorun_charge
                     };
-                    sprite.color = Color::srgba(1.0, 1.0, 1.0, a);
-                    tf.translation = screen_to_cam2d(stick.autorun_badge_center, w, h, 7.0);
-                } else {
-                    *vis = Visibility::Hidden;
+                    push_underlay_centered(
+                        &mut underlay.0,
+                        stick.autorun_badge_center,
+                        Vec2::splat(stick.autorun_badge_radius * 2.0),
+                        700,
+                        autorun_tex.clone(),
+                        Color::srgba(1.0, 1.0, 1.0, a),
+                    );
                 }
             }
             HudElement::StickCenterAutoRun => {
+                *vis = Visibility::Hidden;
                 if stick.visible && stick.autorun_active {
-                    any_visible = true;
-                    *vis = Visibility::Visible;
-                    sprite.image = autorun_tex.clone();
-                    sprite.custom_size = Some(Vec2::splat(stick.radius * 0.78));
-                    sprite.color = Color::srgba(1.12, 1.08, 0.96, 0.98);
-                    tf.translation = screen_to_cam2d(stick.origin, w, h, 7.2);
-                } else {
-                    *vis = Visibility::Hidden;
+                    push_underlay_centered(
+                        &mut underlay.0,
+                        stick.origin,
+                        Vec2::splat(stick.radius * 0.78),
+                        720,
+                        autorun_tex.clone(),
+                        Color::srgba(1.0, 0.98, 0.92, 0.98),
+                    );
                 }
             }
+            // ── 顶层临时覆层（圆形菜单 / 编辑 HUD 网格与蓝框 / 片头 ESC）：留在 order 3 相机之上 ──
             HudElement::RadialBackdrop => {
                 if mode == HudMode::RadialOpen {
                     any_visible = true;
@@ -630,8 +703,6 @@ fn sync_hud_visuals(
                     *vis = Visibility::Hidden;
                     continue;
                 };
-                any_visible = true;
-                *vis = Visibility::Visible;
 
                 let is_pressed = pressed.contains(&id);
                 let (tex, tint) = resolve_button_visual(
@@ -650,59 +721,64 @@ fn sync_hud_visuals(
                     assets.as_deref_mut(),
                     &mut images,
                 );
-                sprite.image = tex;
-                sprite.color = tint;
                 let scale = if is_pressed { 0.90 } else { 1.0 };
-                sprite.custom_size = Some(Vec2::splat(spec.radius * 2.0 * scale));
-                let z = if id.is_edit_toolbar() {
-                    34.0
-                } else if id.is_radial() {
-                    21.0
-                } else if matches!(id, HudButtonId::PetSlot(0 | 1)) {
-                    13.0
-                } else if matches!(id, HudButtonId::ContextMain) {
-                    11.0
+                let btn_size = Vec2::splat(spec.radius * 2.0 * scale);
+
+                if is_top_overlay_button(id) {
+                    any_visible = true;
+                    *vis = Visibility::Visible;
+                    sprite.image = tex;
+                    sprite.color = tint;
+                    sprite.custom_size = Some(btn_size);
+                    let z = if id.is_edit_toolbar() { 34.0 } else { 21.0 };
+                    tf.translation = screen_to_cam2d(spec.center, w, h, z);
                 } else {
-                    10.0
-                };
-                tf.translation = screen_to_cam2d(spec.center, w, h, z);
+                    *vis = Visibility::Hidden;
+                    let z_key = if matches!(id, HudButtonId::PetSlot(0 | 1)) {
+                        1300
+                    } else if matches!(id, HudButtonId::ContextMain) {
+                        1100
+                    } else {
+                        1000
+                    };
+                    push_underlay_centered(&mut underlay.0, spec.center, btn_size, z_key, tex, tint);
+                }
             }
             HudElement::ActionStateRing(id) => {
+                *vis = Visibility::Hidden;
                 let Some(spec) = spec_map.get(&id) else {
-                    *vis = Visibility::Hidden;
                     continue;
                 };
                 let Some((sd, _)) =
                     live_action_slot_cooldown(id, active_page, hs, elapsed_since_poll)
                 else {
-                    *vis = Visibility::Hidden;
                     continue;
                 };
                 if sd.out_of_range || sd.no_mana {
-                    any_visible = true;
-                    *vis = Visibility::Visible;
-                    sprite.image = if sd.out_of_range {
+                    let img = if sd.out_of_range {
                         bank.ring_oor.clone()
                     } else {
                         bank.ring_oom.clone()
                     };
                     let scale = if pressed.contains(&id) { 0.90 } else { 1.0 };
-                    sprite.custom_size = Some(Vec2::splat(spec.radius * 2.0 * scale));
-                    sprite.color = Color::WHITE;
-                    tf.translation = screen_to_cam2d(spec.center, w, h, 10.2);
-                } else {
-                    *vis = Visibility::Hidden;
+                    push_underlay_centered(
+                        &mut underlay.0,
+                        spec.center,
+                        Vec2::splat(spec.radius * 2.0 * scale),
+                        1020,
+                        img,
+                        Color::WHITE,
+                    );
                 }
             }
             HudElement::ActionCdSweep(id) => {
+                *vis = Visibility::Hidden;
                 let Some(spec) = spec_map.get(&id) else {
-                    *vis = Visibility::Hidden;
                     continue;
                 };
                 let Some((sd, live_rem)) =
                     live_action_slot_cooldown(id, active_page, hs, elapsed_since_poll)
                 else {
-                    *vis = Visibility::Hidden;
                     continue;
                 };
                 if sd.cd_duration > 0.05 && live_rem > 0.03 && !bank.cd_sweeps.is_empty() {
@@ -710,40 +786,40 @@ fn sync_hud_visuals(
                     let idx = ((frac * (CD_SWEEP_STEPS as f32)).ceil() as usize)
                         .clamp(1, bank.cd_sweeps.len())
                         - 1;
-                    any_visible = true;
-                    *vis = Visibility::Visible;
-                    sprite.image = bank.cd_sweeps[idx].clone();
                     let scale = if pressed.contains(&id) { 0.90 } else { 1.0 };
-                    sprite.custom_size = Some(Vec2::splat(spec.radius * 2.0 * scale));
-                    sprite.color = Color::WHITE;
-                    tf.translation = screen_to_cam2d(spec.center, w, h, 10.35);
-                } else {
-                    *vis = Visibility::Hidden;
+                    push_underlay_centered(
+                        &mut underlay.0,
+                        spec.center,
+                        Vec2::splat(spec.radius * 2.0 * scale),
+                        1035,
+                        bank.cd_sweeps[idx].clone(),
+                        Color::WHITE,
+                    );
                 }
             }
             HudElement::ActionCdText(id) => {
+                *vis = Visibility::Hidden;
                 let Some(spec) = spec_map.get(&id) else {
-                    *vis = Visibility::Hidden;
                     continue;
                 };
                 let Some((sd, live_rem)) =
                     live_action_slot_cooldown(id, active_page, hs, elapsed_since_poll)
                 else {
-                    *vis = Visibility::Hidden;
                     continue;
                 };
                 // 仅非公共冷却（时长 > 1.55s）显示居中倒计时数字；GCD 仅走扇形转盘不遮挡图标。
                 if sd.cd_duration > 1.55 && live_rem > 0.05 {
                     let (label, urgent) = format_cd_label(live_rem);
-                    any_visible = true;
-                    *vis = Visibility::Visible;
-                    sprite.image = bank.resolve_cd_label(&label, urgent, &mut images);
+                    let img = bank.resolve_cd_label(&label, urgent, &mut images);
                     let scale = if pressed.contains(&id) { 0.90 } else { 1.0 };
-                    sprite.custom_size = Some(Vec2::splat(spec.radius * 1.62 * scale));
-                    sprite.color = Color::WHITE;
-                    tf.translation = screen_to_cam2d(spec.center, w, h, 10.6);
-                } else {
-                    *vis = Visibility::Hidden;
+                    push_underlay_centered(
+                        &mut underlay.0,
+                        spec.center,
+                        Vec2::splat(spec.radius * 1.62 * scale),
+                        1060,
+                        img,
+                        Color::WHITE,
+                    );
                 }
             }
         }
@@ -861,10 +937,15 @@ fn resolve_button_visual(
                 MobileContextKind::Innkeeper => r"Interface\Cursor\Innkeeper",
                 MobileContextKind::Mail => r"Interface\Cursor\Mail",
             };
+            // 除自动攻击与拾取（64×64 高清图标）外，其余 32×32 暴雪光标交互图标缩小居中展示避免发糊。
+            let crop = match kind {
+                MobileContextKind::Attack | MobileContextKind::Loot => WowIconCrop::Full,
+                _ => WowIconCrop::CursorSmall,
+            };
             let tex = bank
                 .resolve_wow_icon(
                     path,
-                    WowIconCrop::Full,
+                    crop,
                     ButtonTone::Gold,
                     false,
                     assets.as_deref_mut(),

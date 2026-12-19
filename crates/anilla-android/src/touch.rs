@@ -12,7 +12,8 @@ use anilla_core::{
     TouchEventPhase, TouchRouter,
 };
 use benilla_app::{
-    MobileClientState, MobileHudSnapshot, MobileUiQueue, StockFrameLayout, SynthBindings,
+    MobileClientState, MobileHudSnapshot, MobileUiQueue, StockFrameLayout, StockUiProbe,
+    SynthBindings,
 };
 use bevy::input::mouse::{MouseButtonInput, MouseMotion, MouseScrollUnit, MouseWheel};
 use bevy::input::touch::{TouchInput, TouchPhase};
@@ -72,6 +73,8 @@ enum MouseOp {
     MoveTo(Vec2),
     Down(MouseButton),
     Up(MouseButton),
+    /// 延后 1 帧释放鼠标按键（确保同帧 `PlaceAction` 先消费光标法术/物品，再松开左键）。
+    DelayFrame,
     Motion(Vec2),
     Wheel(f32),
 }
@@ -162,6 +165,7 @@ fn drive_touch_bridge(
     mut ui_queue: Option<ResMut<MobileUiQueue>>,
     mut synth: Option<ResMut<SynthBindings>>,
     mut ime: Option<ResMut<SoftKeyboardController>>,
+    ui_probe: StockUiProbe,
     mut touches: MessageReader<TouchInput>,
     mut lifecycle: MessageReader<AppLifecycle>,
     mut windows: Query<(Entity, &mut Window), With<PrimaryWindow>>,
@@ -246,8 +250,12 @@ fn drive_touch_bridge(
 
     let now = time.elapsed_secs_f64();
 
-    // 4. 喂入原始多点触控事件。
+    // 4. 喂入原始多点触控事件（TouchPhase::Started 实时零延迟检测落点是否命中原版打开面板）。
     for ev in touches.read() {
+        let mut ev_snap = snap;
+        if ev.phase == TouchPhase::Started {
+            ev_snap.over_ui = ui_probe.hits_panel(ev.position.x, ev.position.y, win_h);
+        }
         bridge.router.on_touch(
             to_core_phase(ev.phase),
             ev.id,
@@ -255,7 +263,7 @@ fn drive_touch_bridge(
             now,
             win_w,
             win_h,
-            snap,
+            ev_snap,
             &mut actions,
         );
     }
@@ -296,6 +304,8 @@ fn drive_touch_bridge(
                 if let Some(q) = ui_queue.as_deref_mut() {
                     q.place_action_slot(slot);
                 }
+                // 插 1 帧空档，确保同帧 `bindings` 先把光标技能放入动作条，再释放左键。
+                bridge.queue.push_back(MouseOp::DelayFrame);
             }
             TouchAction::PickupActionSlot(slot) => {
                 if let Some(q) = ui_queue.as_deref_mut() {
@@ -434,6 +444,10 @@ fn drive_touch_bridge(
                     }
                     clicked_this_frame = true;
                 }
+            }
+            MouseOp::DelayFrame => {
+                bridge.queue.pop_front();
+                break;
             }
             MouseOp::Motion(d) => {
                 if clicked_this_frame && !(bridge.left_held || bridge.right_held) {

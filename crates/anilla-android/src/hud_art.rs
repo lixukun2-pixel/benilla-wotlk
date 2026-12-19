@@ -47,12 +47,14 @@ fn sample_wow_metal_rim(
 
 /// 将 3.3.5a 原版 BLP 解码出的 RGBA 像素裁剪为圆形并镀上原生古铜暗金立体圆框。
 ///
-/// `uv_crop = (u0, v0, u1, v1)` 允许精确裁去 `UI-MicroButton-*-Up.blp` / `UI-PVP-*.blp` 的透明留白与方框外边。
+/// - `uv_crop = (u0, v0, u1, v1)` 允许精确裁去 `UI-MicroButton-*-Up.blp` / `UI-PVP-*.blp` 的透明留白与方框外边；
+/// - `icon_scale` 控制图标在圆内的占比（`1.0` 满圆铺开，`0.58` 用于将 `32×32` 暴雪指针交互图标居中清晰显示不模糊）。
 pub(crate) fn compose_wow_icon_medallion(
     src_rgba: &[u8],
     src_w: u32,
     src_h: u32,
     uv_crop: (f32, f32, f32, f32),
+    icon_scale: f32,
     _tone: ButtonTone,
     blue_active_glow: bool,
 ) -> Image {
@@ -62,6 +64,7 @@ pub(crate) fn compose_wow_icon_medallion(
     let outer_r = center - 2.0;
     let inner_r = outer_r - 9.0;
     let (u0, v0, u1, v1) = uv_crop;
+    let icon_r = inner_r * icon_scale.clamp(0.35, 1.0);
 
     for y in 0..size {
         for x in 0..size {
@@ -74,14 +77,18 @@ pub(crate) fn compose_wow_icon_medallion(
             let outer_cov = (outer_r + 0.75 - dist).clamp(0.0, 1.0);
 
             if dist < inner_r + 1.0 && src_w > 0 && src_h > 0 {
-                // 在圆内区域双线性采样原版 BLP 图标。
-                let nx = ((dx / inner_r) * 0.5 + 0.5).clamp(0.0, 1.0);
-                let ny = ((dy / inner_r) * 0.5 + 0.5).clamp(0.0, 1.0);
-                let u = u0 + (u1 - u0) * nx;
-                let v = v0 + (v1 - v0) * ny;
-                let (sr, sg, sb, sa) = sample_bilinear(src_rgba, src_w, src_h, u, v);
-                // 深石底盘托起带透明通道的微菜单/徽章/光标贴图，边缘加柔和内阴角。
                 let vignette = 1.0 - (dist / inner_r).powi(3) * 0.22;
+                let (sr, sg, sb, sa) = if dx.abs() <= icon_r && dy.abs() <= icon_r {
+                    // 在目标缩放盒内双线性采样原版 BLP 图标。
+                    let nx = ((dx / icon_r) * 0.5 + 0.5).clamp(0.0, 1.0);
+                    let ny = ((dy / icon_r) * 0.5 + 0.5).clamp(0.0, 1.0);
+                    let u = u0 + (u1 - u0) * nx;
+                    let v = v0 + (v1 - v0) * ny;
+                    sample_bilinear(src_rgba, src_w, src_h, u, v)
+                } else {
+                    (0.0, 0.0, 0.0, 0.0)
+                };
+                // 深石底盘托起带透明通道的微菜单/徽章/指针交互贴图。
                 let base_r = 0.07 * (1.0 - sa) + sr * sa;
                 let base_g = 0.07 * (1.0 - sa) + sg * sa;
                 let base_b = 0.08 * (1.0 - sa) + sb * sa;

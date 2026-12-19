@@ -9,11 +9,86 @@ use std::time::Instant;
 use bevy::prelude::*;
 
 use crate::net::{Guid, NetEntity, ObjectStore, SelfPlayer};
+use crate::screen_layer::ScreenLayer;
 use crate::target::cursor_mode::npc_flags;
 use crate::target::{Interact, Selection};
+use crate::ui_pass::{OverlayClear, UiQuad, UiQuadAppend, UiQuads, UvRect};
 use crate::ui_pet::PetBar;
 use crate::ui_quest::QuestStatuses;
 use crate::ui_script::CursorPayloadHeld;
+
+/// 移动端常规触控 HUD 底层四边形（通过 `PlayerUiCamera` 的 `ScreenLayer::MobileHudBase` 绘制，
+/// 位于 3D 世界之上、所有 3.3.5a 原版打开窗口之下）。
+#[derive(Clone, Debug, PartialEq)]
+pub struct MobileHudUnderlayQuad {
+    /// 逻辑窗口像素矩形（y-down，左上为原点）。
+    pub rect: bevy::math::Rect,
+    /// 层内排序键（越大越靠前）。
+    pub z_key: u64,
+    pub texture: Handle<Image>,
+    /// Straight-alpha sRGB 染色 `[r, g, b, a]`。
+    pub color: [f32; 4],
+}
+
+/// 移动端每帧提交的常规 HUD 底层绘制列表（桌面端未注册时零开销）。
+#[derive(Resource, Default)]
+pub struct MobileHudUnderlay(pub Vec<MobileHudUnderlayQuad>);
+
+/// 注册移动端 HUD 底层渲染钩子到 `PlayerUiCamera` 的 `UiQuadAppend` 集合中。
+///
+/// 由 `anilla-android` 在插件构建阶段调用；桌面端不调用，零影响。
+pub fn register_mobile_hud_underlay(app: &mut App) {
+    app.init_resource::<MobileHudUnderlay>().add_systems(
+        PostUpdate,
+        append_mobile_hud_underlay
+            .in_set(UiQuadAppend)
+            .after(OverlayClear),
+    );
+}
+
+fn append_mobile_hud_underlay(
+    underlay: Option<Res<MobileHudUnderlay>>,
+    mut quads: ResMut<UiQuads>,
+) {
+    let Some(underlay) = underlay else {
+        return;
+    };
+    for q in &underlay.0 {
+        quads.overlays.push(UiQuad {
+            rect: q.rect,
+            layer: ScreenLayer::MobileHudBase,
+            z_key: q.z_key,
+            texture: Some(q.texture.clone()),
+            uv: UvRect::FULL,
+            color: q.color,
+            ..default()
+        });
+    }
+}
+
+/// 零延迟原版 UI 面板命中探测器（供 `anilla-android` 在 `TouchPhase::Started` 同帧判定
+/// 触摸点是否落在角色/法术书/背包/大地图/ESC 等打开的原版窗口上，消除 1 帧滞后）。
+#[derive(bevy::ecs::system::SystemParam)]
+pub struct StockUiProbe<'w> {
+    script: Option<NonSend<'w, benilla_ui::script::UiScript>>,
+}
+
+impl StockUiProbe<'_> {
+    /// 查询窗口逻辑坐标 `(x, y)`（y-down）是否命中除 `WorldFrame` 外的任意原版可见 UI 框体。
+    pub fn hits_panel(&self, x: f32, y: f32, win_h: f32) -> bool {
+        let Some(script) = self.script.as_deref() else {
+            return false;
+        };
+        if win_h <= 1.0 {
+            return false;
+        }
+        let seam = crate::ui_script::seam_scale(win_h);
+        let (ux, uy) = (x / seam, (win_h - y) / seam);
+        script
+            .hit_test(ux, uy)
+            .is_some_and(|id| !script.is_world_frame(id))
+    }
+}
 
 /// 移动端整合大圆（右下主按钮）自动识别的情境交互类型。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -411,10 +486,15 @@ if not ANILLA_MOBILE_BOOTED then
         end
         if WORLDMAP_SETTINGS and WORLDMAP_WINDOWED_SIZE
           and WORLDMAP_SETTINGS.size == WORLDMAP_WINDOWED_SIZE
-          and not WorldMapFrame:IsUserPlaced()
         then
-          WorldMapFrame:ClearAllPoints()
-          WorldMapFrame:SetPoint("CENTER", UIParent, "CENTER", 0, 24)
+          -- 将 3.3.5a 官方窗口化大地图等比放大 30%（保持全部瓦片、任务点与点击坐标完全精准）
+          if WorldMapFrame.SetScale then
+            WorldMapFrame:SetScale(1.30)
+          end
+          if not WorldMapFrame:IsUserPlaced() then
+            WorldMapFrame:ClearAllPoints()
+            WorldMapFrame:SetPoint("CENTER", UIParent, "CENTER", 0, 14)
+          end
         end
       end)
     end)
@@ -457,8 +537,8 @@ if not ANILLA_MOBILE_BOOTED then
     local bar = CreateFrame("Frame", "AnillaPerfBar", UIParent)
     bar:SetFrameStrata("HIGH")
     bar:SetFrameLevel(90)
-    bar:SetHeight(22)
-    bar:SetWidth(360)
+    bar:SetHeight(28)
+    bar:SetWidth(520)
     bar:SetPoint("TOP", UIParent, "TOP", 0, -4)
     if bar.EnableMouse then bar:EnableMouse(false) end
     if bar.SetBackdrop then
@@ -467,20 +547,20 @@ if not ANILLA_MOBILE_BOOTED then
           bgFile = "Interface\\Tooltips\\UI-Tooltip-Background",
           edgeFile = "Interface\\Tooltips\\UI-Tooltip-Border",
           tile = true, tileSize = 16, edgeSize = 10,
-          insets = { left = 2, right = 2, top = 2, bottom = 2 },
+          insets = { left = 3, right = 3, top = 3, bottom = 3 },
         })
-        bar:SetBackdropColor(0.03, 0.04, 0.06, 0.72)
-        bar:SetBackdropBorderColor(0.75, 0.64, 0.39, 0.78)
+        bar:SetBackdropColor(0.03, 0.04, 0.06, 0.76)
+        bar:SetBackdropBorderColor(0.75, 0.64, 0.39, 0.84)
       end)
     end
     local fs = bar:CreateFontString("AnillaPerfBarText", "OVERLAY")
     local fontPath, _, fontFlags = getHudFont()
-    pcall(function() fs:SetFont(fontPath, 11, fontFlags) end)
+    pcall(function() fs:SetFont(fontPath, 14, fontFlags) end)
     fs:SetPoint("CENTER", bar, "CENTER", 0, 0)
-    fs:SetTextColor(0.96, 0.94, 0.86, 1.0)
+    fs:SetTextColor(0.98, 0.96, 0.88, 1.0)
     if fs.SetShadowOffset then fs:SetShadowOffset(1, -1) end
     if fs.SetShadowColor then fs:SetShadowColor(0, 0, 0, 1) end
-    fs:SetText("FPS -- | 延迟 --ms | 正在采集性能数据...")
+    fs:SetText("FPS --  |  延迟 --ms  |  正在采集性能数据...")
     bar.text = fs
     bar:Hide()
     AnillaPerfBar = bar
@@ -525,11 +605,11 @@ if not ANILLA_MOBILE_BOOTED then
       if tail and tail ~= "" then
         parts[#parts + 1] = tail
       end
-      local line = table.concat(parts, " | ")
+      local line = table.concat(parts, "  |  ")
       bar.text:SetText(line)
-      local tw = bar.text.GetStringWidth and bar.text:GetStringWidth() or 320
-      local maxW = (UIParent and UIParent.GetWidth and UIParent:GetWidth() or 1024) * 0.90
-      bar:SetWidth(math.min(maxW, math.max(200, tw + 22)))
+      local tw = bar.text.GetStringWidth and bar.text:GetStringWidth() or 480
+      local maxW = (UIParent and UIParent.GetWidth and UIParent:GetWidth() or 1024) * 0.92
+      bar:SetWidth(math.min(maxW, math.max(460, tw + 52)))
       bar:Show()
     end)
   end
@@ -851,6 +931,88 @@ if not ANILLA_MOBILE_BOOTED then
     end)
   end
 
+  local function positionUnitFramesFromCache()
+    if not lastStockArgs then return end
+    local sw, sh, px, py, tx, ty, mx, my =
+      lastStockArgs[1], lastStockArgs[2], lastStockArgs[3], lastStockArgs[4],
+      lastStockArgs[5], lastStockArgs[6], lastStockArgs[7], lastStockArgs[8]
+    pcall(function()
+      if not UIParent or not sh or sh <= 1 then return end
+      local uiW = UIParent:GetWidth() or 1024
+      local uiH = UIParent:GetHeight() or 768
+      local sx = uiW / sw
+      local sy = uiH / sh
+      local hudS = math.max(0.55, math.min(1.35, sh / 900.0))
+
+      if PlayerFrame then
+        PlayerFrame:SetUserPlaced(true)
+        PlayerFrame:ClearAllPoints()
+        -- 补偿 PlayerFrame 左侧约 16 单位透明边距，使其可见头像与编辑 HUD 大框精确重合
+        PlayerFrame:SetPoint("TOPLEFT", UIParent, "TOPLEFT", (14.0 * hudS + px) * sx - 16, -(8.0 * hudS + py) * sy + 8)
+      end
+      if TargetFrame then
+        TargetFrame:SetUserPlaced(true)
+        TargetFrame:ClearAllPoints()
+        TargetFrame:SetPoint("TOPLEFT", UIParent, "TOPLEFT", (266.0 * hudS + tx) * sx - 6, -(8.0 * hudS + ty) * sy + 8)
+      end
+      if MinimapCluster then
+        MinimapCluster:SetUserPlaced(true)
+        MinimapCluster:ClearAllPoints()
+        MinimapCluster:SetPoint("TOPRIGHT", UIParent, "TOPRIGHT", mx * sx, -my * sy)
+      end
+    end)
+  end
+
+  local function configureChatEditBox(eb, uiW)
+    if not eb then return end
+    eb:ClearAllPoints()
+    eb:SetPoint("CENTER", UIParent, "CENTER", -28, 84)
+    eb:SetWidth(math.min(480, uiW * 0.50))
+    if eb.SetAutoFocus then eb:SetAutoFocus(false) end
+    -- 在输入框右侧紧贴一颗「发送」按钮（随输入框显示/隐藏），配合软键盘回车双保险发消息
+    if not AnillaChatSendBtn then
+      local ok, sendBtn = pcall(CreateFrame, "Button", "AnillaChatSendBtn", eb, "UIPanelButtonTemplate")
+      if ok and sendBtn then
+        sendBtn:SetWidth(60)
+        sendBtn:SetHeight(26)
+        sendBtn:SetPoint("LEFT", eb, "RIGHT", 4, 0)
+        sendBtn:SetText("发送")
+        sendBtn:SetScript("OnClick", function()
+          pcall(function()
+            if ChatEdit_OnEnterPressed then
+              ChatEdit_OnEnterPressed(eb)
+            elseif eb.GetScript then
+              local fn = eb:GetScript("OnEnterPressed")
+              if fn then fn(eb) end
+            end
+            if eb.ClearFocus then eb:ClearFocus() end
+            eb:Hide()
+          end)
+        end)
+        AnillaChatSendBtn = sendBtn
+      end
+    end
+    if eb.HookScript and not eb.__anillaEditHideHook then
+      eb.__anillaEditHideHook = true
+      eb:HookScript("OnEditFocusLost", function(self)
+        self:Hide()
+      end)
+      eb:HookScript("OnEscapePressed", function(self)
+        if self.ClearFocus then self:ClearFocus() end
+        self:Hide()
+      end)
+      eb:HookScript("OnEnterPressed", function(self)
+        if self.HasFocus and not self:HasFocus() then
+          self:Hide()
+        end
+      end)
+    end
+    local focused = eb.HasFocus and eb:HasFocus()
+    if not focused then
+      eb:Hide()
+    end
+  end
+
   local function positionChatFrameFromCache()
     if not lastStockArgs then return end
     local sw, sh, cx, cy, cw, ch =
@@ -866,10 +1028,11 @@ if not ANILLA_MOBILE_BOOTED then
         ChatFrame1:SetUserPlaced(true)
         if ChatFrame1.SetClampedToScreen then ChatFrame1:SetClampedToScreen(true) end
         if FCF_SetLocked then pcall(FCF_SetLocked, ChatFrame1, 1) end
-        local leftUi = (cx + 10) * sx
-        local bottomUi = (sh - (cy + ch) + 5) * sy
-        local wUi = math.max(180, (cw - 20) * sx)
-        local hUi = math.max(54, (ch - 32) * sy)
+        -- 原生聊天框紧贴绘制古铜外框的左内边与下内边（彻底消除左侧空白缩进）
+        local leftUi = (cx + 4) * sx
+        local bottomUi = (sh - (cy + ch) + 4) * sy
+        local wUi = math.max(180, (cw - 8) * sx)
+        local hUi = math.max(50, (ch - 36) * sy)
         ChatFrame1:ClearAllPoints()
         ChatFrame1:SetPoint("BOTTOMLEFT", UIParent, "BOTTOMLEFT", leftUi, bottomUi)
         ChatFrame1:SetWidth(wUi)
@@ -898,17 +1061,11 @@ if not ANILLA_MOBILE_BOOTED then
         safeHide(ChatFrame1BottomButton)
         if GeneralDockManager then
           GeneralDockManager:ClearAllPoints()
-          GeneralDockManager:SetPoint("BOTTOMLEFT", ChatFrame1, "TOPLEFT", 0, 1)
-          GeneralDockManager:SetWidth(math.max(110, wUi - 92 * sx))
+          GeneralDockManager:SetPoint("BOTTOMLEFT", ChatFrame1, "TOPLEFT", -4, 2)
+          GeneralDockManager:SetWidth(math.max(110, wUi - 96 * sx))
         end
       end
-      local eb = ChatFrame1EditBox or ChatFrameEditBox
-      if eb then
-        eb:ClearAllPoints()
-        eb:SetPoint("CENTER", UIParent, "CENTER", 0, 96)
-        eb:SetWidth(math.min(540, uiW * 0.56))
-        if eb.SetAutoFocus then eb:SetAutoFocus(false) end
-      end
+      configureChatEditBox(ChatFrame1EditBox or ChatFrameEditBox, uiW)
     end)
   end
 
@@ -916,39 +1073,18 @@ if not ANILLA_MOBILE_BOOTED then
     if applyingStock then return end
     applyingStock = true
     lastStockArgs = { sw, sh, px, py, tx, ty, mx, my, cx, cy, cw, ch }
-    pcall(function()
-      if not UIParent or not sh or sh <= 1 then return end
-      local uiW = UIParent:GetWidth() or 1024
-      local uiH = UIParent:GetHeight() or 768
-      local sx = uiW / sw
-      local sy = uiH / sh
-
-      if PlayerFrame then
-        PlayerFrame:SetUserPlaced(true)
-        PlayerFrame:ClearAllPoints()
-        PlayerFrame:SetPoint("TOPLEFT", UIParent, "TOPLEFT", -19 + px * sx, -4 - py * sy)
-      end
-      if TargetFrame then
-        TargetFrame:SetUserPlaced(true)
-        TargetFrame:ClearAllPoints()
-        TargetFrame:SetPoint("TOPLEFT", UIParent, "TOPLEFT", 250 + tx * sx, -4 - ty * sy)
-      end
-      if MinimapCluster then
-        MinimapCluster:SetUserPlaced(true)
-        MinimapCluster:ClearAllPoints()
-        MinimapCluster:SetPoint("TOPRIGHT", UIParent, "TOPRIGHT", mx * sx, -my * sy)
-      end
-      positionWatchFrame()
-      positionChatFrameFromCache()
-    end)
+    positionUnitFramesFromCache()
+    positionWatchFrame()
+    positionChatFrameFromCache()
     applyingStock = false
   end
 
-  -- 挂钩原版布局重算函数，防止聊天框被拉回左下角或任务栏滑回最右侧压住齿轮/眼睛
+  -- 挂钩原版布局重算与 TargetFrame 显隐，确保目标框体与聊天框绝不被重置
   if hooksecurefunc then
     local function reapplyManaged()
       if applyingStock then return end
       applyingStock = true
+      positionUnitFramesFromCache()
       positionChatFrameFromCache()
       positionWatchFrame()
       applyingStock = false
@@ -956,6 +1092,21 @@ if not ANILLA_MOBILE_BOOTED then
     pcall(hooksecurefunc, "FCF_DockUpdate", reapplyManaged)
     pcall(hooksecurefunc, "FCF_UpdateDockPosition", reapplyManaged)
     pcall(hooksecurefunc, "UIParent_ManageFramePositions", reapplyManaged)
+  end
+  if TargetFrame and TargetFrame.HookScript and not TargetFrame.__anillaPosHook then
+    TargetFrame.__anillaPosHook = true
+    TargetFrame:HookScript("OnShow", function()
+      positionUnitFramesFromCache()
+    end)
+    TargetFrame:HookScript("OnHide", function(self)
+      if ANILLA_EDIT_MODE then
+        pcall(function()
+          self:Show()
+          self:SetAlpha(0.84)
+          positionUnitFramesFromCache()
+        end)
+      end
+    end)
   end
 
   -- 5. 圆形菜单 10 项原生系统面板直调入口（不依赖按键绑定，100% 稳定触发）
@@ -1076,8 +1227,9 @@ if not ANILLA_MOBILE_BOOTED then
         if not TargetFrame:IsShown() then
           TargetFrame.__anillaEditPreview = true
           TargetFrame:Show()
-          TargetFrame:SetAlpha(0.78)
+          TargetFrame:SetAlpha(0.84)
         end
+        positionUnitFramesFromCache()
       else
         if TargetFrame.__anillaEditPreview then
           TargetFrame.__anillaEditPreview = nil
@@ -1086,6 +1238,7 @@ if not ANILLA_MOBILE_BOOTED then
             TargetFrame:Hide()
           end
         end
+        positionUnitFramesFromCache()
       end
     end)
   end
@@ -1119,22 +1272,25 @@ if not ANILLA_MOBILE_BOOTED then
   -- 点击底中聊天区打字气泡时打开并聚焦输入框
   function ANILLA_FOCUS_CHAT()
     pcall(function()
+      local eb = ChatFrame1EditBox or ChatFrameEditBox
+      if eb then
+        eb:Show()
+      end
       if ChatFrame_OpenChat then
         ChatFrame_OpenChat("")
-      else
-        local eb = ChatFrame1EditBox or ChatFrameEditBox
-        if eb then
-          eb:Show()
-          eb:SetFocus()
-        end
+      end
+      if eb then
+        eb:Show()
+        eb:SetFocus()
       end
     end)
   end
 
-  -- 定期巡检：若聊天框被私服插件或切换区域拉回左下角则自动归位到底中，并保持任务栏避让
+  -- 定期巡检：保持玩家/目标框体、聊天框与任务栏对齐，并确保无焦点时旧输入框不漂浮在画面中央
   local function keepChatAndWatchAligned()
     if applyingStock or not lastStockArgs then return end
     applyingStock = true
+    positionUnitFramesFromCache()
     positionChatFrameFromCache()
     positionWatchFrame()
     applyingStock = false
@@ -1504,6 +1660,10 @@ if not ANILLA_GLUE_BOOTED then
 
     local function submitServerHost()
       local raw = edit:GetText() or ""
+      -- 兼容中文输入法全角冒号和句号
+      raw = string.gsub(raw, "：", ":")
+      raw = string.gsub(raw, "。", ".")
+      raw = string.gsub(raw, "．", ".")
       raw = string.gsub(raw, "^%s+", "")
       raw = string.gsub(raw, "%s+$", "")
       if raw == "" then
@@ -1512,6 +1672,7 @@ if not ANILLA_GLUE_BOOTED then
       end
       errFs:SetText("")
       ANILLA_PENDING_SERVER_HOST = raw
+      ANILLA_CURRENT_SERVER_HOST = raw
       edit:ClearFocus()
       overlay:Hide()
     end
@@ -1631,6 +1792,21 @@ if not ANILLA_GLUE_BOOTED then
   applyLoginNotice()
   installServerConfigButton()
   disableLoginAutoFocus()
+
+  -- 防止手机上尚未配置服务器时（默认指向本机 127.0.0.1 / localhost）点击登录直接报错「已从服务器断开」
+  if AccountLogin_Login and not ANILLA_ORIG_ACCOUNT_LOGIN then
+    ANILLA_ORIG_ACCOUNT_LOGIN = AccountLogin_Login
+    AccountLogin_Login = function(...)
+      local host = string.lower(tostring(ANILLA_CURRENT_SERVER_HOST or ""))
+      if host == "" or host == "localhost" or host == "127.0.0.1"
+        or string.find(host, "^localhost:") or string.find(host, "^127%.0%.0%.1:")
+      then
+        ANILLA_SERVER_ERROR("请先配置游戏服务器地址（例：192.168.1.25:3724）后再登录")
+        return
+      end
+      return ANILLA_ORIG_ACCOUNT_LOGIN(...)
+    end
+  end
 
   if AccountLogin and AccountLogin.HookScript and not AccountLogin.__anillaGlueHook then
     AccountLogin.__anillaGlueHook = true

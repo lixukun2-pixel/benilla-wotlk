@@ -18,6 +18,9 @@ use bevy::prelude::*;
 /// software cursor (`0x687a90`) over that and every presented frame.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Default)]
 pub(crate) enum ScreenLayer {
+    /// 移动端常规触控 HUD 底层：位于 3D 世界之上、所有 3.3.5a 原版 UI 面板之下，
+    /// 保证打开的任意框体（角色、法术书、背包、大地图、ESC 菜单等）自然覆盖在 HUD 之上。
+    MobileHudBase,
     /// The UI's layer (z 1.0, `0x495f97`): the world frame, the FrameXML and GlueXML frames, and
     /// the world-anchored overlays drawn in the world frame's stratum.
     #[default]
@@ -52,7 +55,7 @@ impl ScreenLayer {
             Self::Ui => Some(1.0),
             Self::LoadingScreen => Some(9.0),
             Self::Fade => Some(10.0),
-            Self::CreateTest | Self::Cursor => None,
+            Self::MobileHudBase | Self::CreateTest | Self::Cursor => None,
         }
     }
 }

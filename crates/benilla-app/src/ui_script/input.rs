@@ -272,6 +272,7 @@ pub(crate) fn feed_ui_input(
             KeyCode::Enter | KeyCode::NumpadEnter => Some("ENTER"),
             KeyCode::Escape => Some("ESCAPE"),
             KeyCode::Tab => Some("TAB"),
+            _ if matches!(ev.text.as_deref(), Some("\n" | "\r" | "\r\n")) => Some("ENTER"),
             _ => None,
         };
         // What the layout names the key: the clipboard chords' letters, and a keyboard frame's

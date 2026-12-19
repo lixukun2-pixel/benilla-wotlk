@@ -914,31 +914,41 @@ pub fn compute_layout(
 
         let p_off = offsets.get_scaled(HudGroup::PlayerFrame, s);
         let t_off = offsets.get_scaled(HudGroup::TargetFrame, s);
+        // 与 mobile_hud.rs 的 positionUnitFramesFromCache 使用同一套基准坐标，确保拖动框与真实头像精确对齐。
         edit_boxes.push(EditBoxSpec {
             group: HudGroup::PlayerFrame,
             rect: Rect::new(
-                insets.left + 12.0 * s + p_off.x,
-                insets.top + 10.0 * s + p_off.y,
+                14.0 * s + p_off.x,
+                8.0 * s + p_off.y,
                 232.0 * s,
-                94.0 * s,
+                92.0 * s,
             ),
         });
         edit_boxes.push(EditBoxSpec {
             group: HudGroup::TargetFrame,
             rect: Rect::new(
-                insets.left + 262.0 * s + t_off.x,
-                insets.top + 10.0 * s + t_off.y,
+                266.0 * s + t_off.x,
+                8.0 * s + t_off.y,
                 232.0 * s,
-                94.0 * s,
+                92.0 * s,
             ),
         });
+        // 右上大框架取「小地图圆面 + 右侧贴边齿轮与眼睛」三者的精确外接包围盒，彻底对齐不外溢。
+        let mini_left = (minimap_hit_center.x - minimap_hit_radius - 16.0 * s)
+            .min(menu_center.x - corner_r - 6.0 * s);
+        let mini_top = (minimap_hit_center.y - minimap_hit_radius - 22.0 * s)
+            .min(menu_center.y - corner_r - 6.0 * s);
+        let mini_right = (minimap_hit_center.x + minimap_hit_radius + 16.0 * s)
+            .max(menu_center.x + corner_r + 6.0 * s);
+        let mini_bottom = (minimap_hit_center.y + minimap_hit_radius + 18.0 * s)
+            .max(eye_center.y + corner_r + 8.0 * s);
         edit_boxes.push(EditBoxSpec {
             group: HudGroup::MinimapCluster,
             rect: Rect::new(
-                minimap_hit_center.x - minimap_hit_radius - 10.0 * s,
-                minimap_hit_center.y - minimap_hit_radius - 10.0 * s,
-                minimap_hit_radius * 2.0 + 42.0 * s,
-                minimap_hit_radius * 2.0 + 132.0 * s,
+                mini_left,
+                mini_top,
+                mini_right - mini_left,
+                mini_bottom - mini_top,
             ),
         });
         edit_boxes.push(EditBoxSpec {

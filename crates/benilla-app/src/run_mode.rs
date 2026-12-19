@@ -24,10 +24,12 @@ pub(crate) fn scenario_active() -> bool {
 /// typing" and nothing about who is present; [`unattended`] answers that. One credential alone is
 /// a typed login, and `$WOW_CHAR` alone is only the roster's fast path.
 pub(crate) fn env_login() -> bool {
-    ["WOW_USER", "WOW_PASS"]
-        .iter()
-        .all(|k| std::env::var_os(k).is_some())
-        || std::env::var_os("WOW_PROBE_AS").is_some()
+    let non_empty = |k: &str| {
+        std::env::var(k)
+            .ok()
+            .is_some_and(|v| !v.trim().is_empty())
+    };
+    (non_empty("WOW_USER") && non_empty("WOW_PASS")) || non_empty("WOW_PROBE_AS")
 }
 
 /// Is nobody at the keyboard? `false` unless the run declares itself with `$WOW_UNATTENDED`, or is

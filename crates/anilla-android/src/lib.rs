@@ -270,8 +270,9 @@ fn load_env_file(path: &std::path::Path) {
             continue;
         };
         let key = k.trim();
-        let val = v.trim().trim_matches('"');
-        if !key.is_empty() {
+        let val = v.trim().trim_matches('"').trim();
+        // 跳过空值（例如 `WOW_USER=`、`WOW_PASS=`、`WOW_HOST=`），避免触发空凭据自动登录导致立刻断开。
+        if !key.is_empty() && !val.is_empty() {
             std::env::set_var(key, val);
         }
     }

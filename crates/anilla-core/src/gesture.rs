@@ -16,6 +16,8 @@ use crate::layout::{
 
 const STICK_SLOP_PX: f32 = 10.0;
 const POINTER_DRAG_SLOP_PX: f32 = 16.0;
+/// 在原版 UI 面板（法术书、背包、角色面板等）上启动左键拖拽的灵敏阈值（原版 OnDragStart 为 4px）。
+const UI_PANEL_DRAG_SLOP_PX: f32 = 6.0;
 const LONG_PRESS_SECS: f64 = 0.45;
 const AUTORUN_HOLD_SECS: f64 = 2.0;
 const AUTORUN_MIN_RATIO: f32 = 0.75;
@@ -442,8 +444,29 @@ impl TouchRouter {
 
         match phase {
             TouchEventPhase::Started => {
+                let mode = self.hud_mode(client);
+                // 若当前触摸点落在打开的 3.3.5a 原版 UI 面板（如角色/法术书/背包/大地图/ESC）上：
+                // 视觉上原版面板盖在常规 HUD 之上，触控也应由原版面板优先接管（仅当光标正抓着技能/物品
+                // 准备放到动作条槽位，或右上齿轮/眼睛、或圆形菜单/编辑模式处于顶层时例外）。
+                let blocked_by_stock_ui = client.over_ui
+                    && matches!(mode, HudMode::InWorld | HudMode::Minimized);
+
                 // 1. HUD 按钮按逆序优先命中（确保圆形菜单最顶层优先）。
-                if let Some(spec) = lay.buttons.iter().rev().find(|b| b.contains(pos)) {
+                if let Some(spec) = lay.buttons.iter().rev().find(|b| {
+                    if !b.contains(pos) {
+                        return false;
+                    }
+                    if !blocked_by_stock_ui {
+                        return true;
+                    }
+                    // 原版面板覆盖在常规 HUD 上时，仅允许放槽（抓起物品时）或右上齿轮/眼睛。
+                    matches!(b.id, HudButtonId::Menu | HudButtonId::HudToggle)
+                        || (client.cursor_carrying
+                            && matches!(
+                                b.id,
+                                HudButtonId::ActionArcSlot(_) | HudButtonId::Bar6Slot(_)
+                            ))
+                }) {
                     self.start_button(id, *spec, now_secs, client, out);
                     return;
                 }
@@ -453,9 +476,9 @@ impl TouchRouter {
                     self.radial_open = false;
                 }
 
-                // 2. 常驻左下摇杆：仅当落点在外环 1.15× 范围内才接管！外环以外 100% 透传！
-                let mode = self.hud_mode(client);
-                if matches!(mode, HudMode::InWorld | HudMode::RadialOpen)
+                // 2. 常驻左下摇杆：仅当未被原版面板盖住、且落点在外环 1.15× 范围内才接管！
+                if !blocked_by_stock_ui
+                    && matches!(mode, HudMode::InWorld | HudMode::RadialOpen)
                     && self.stick.is_none()
                     && lay.stick.contains_hit(pos)
                 {
@@ -558,7 +581,7 @@ impl TouchRouter {
                             let drag_slop = if p.drag_button == MouseBtn::Right {
                                 self.cam_slop_px.clamp(4.0, 48.0)
                             } else {
-                                POINTER_DRAG_SLOP_PX
+                                UI_PANEL_DRAG_SLOP_PX
                             };
                             if !p.dragging
                                 && !p.long_pressed
@@ -572,17 +595,14 @@ impl TouchRouter {
                             if p.dragging {
                                 if p.drag_button == MouseBtn::Left {
                                     out.push(TouchAction::MouseMove(pos));
-                                }
-                                if delta.x != 0.0 || delta.y != 0.0 {
-                                    let motion = if p.drag_button == MouseBtn::Right {
-                                        let sx = self.cam_sens_x.clamp(0.2, 3.0);
-                                        let sy = self.cam_sens_y.clamp(0.2, 3.0)
-                                            * if self.cam_invert_y { -1.0 } else { 1.0 };
-                                        Point::new(delta.x * sx, delta.y * sy)
-                                    } else {
-                                        delta
-                                    };
-                                    out.push(TouchAction::MouseMotion(motion));
+                                } else if delta.x != 0.0 || delta.y != 0.0 {
+                                    let sx = self.cam_sens_x.clamp(0.2, 3.0);
+                                    let sy = self.cam_sens_y.clamp(0.2, 3.0)
+                                        * if self.cam_invert_y { -1.0 } else { 1.0 };
+                                    out.push(TouchAction::MouseMotion(Point::new(
+                                        delta.x * sx,
+                                        delta.y * sy,
+                                    )));
                                 }
                             }
                             self.primary_pointer = Some(p);
@@ -610,16 +630,24 @@ impl TouchRouter {
                     if let Some(p) = self.primary_pointer {
                         if p.id == id {
                             if p.dragging {
-                                if p.drag_button == MouseBtn::Left {
-                                    out.push(TouchAction::MouseMove(pos));
-                                }
-                                if let Some(btn) = self.held_mouse.take() {
-                                    out.push(TouchAction::MouseUp(btn));
-                                }
-                                // 一指直拖落槽：从法术书/坐骑/背包/装备拖到任意动作条槽位松手 → PlaceAction！
-                                if client.cursor_carrying {
-                                    if let Some(slot) = self.hit_action_slot(pos, &lay) {
-                                        out.push(TouchAction::PlaceActionSlot(slot));
+                                // 一指直拖落槽：从法术书/坐骑/背包/装备拖到任意动作条槽位松手 → 先放槽再延后释放左键，
+                                // 避免 `MouseUp(Left)` 先落到 3D 地形导致原版 UI 清空光标！
+                                let placed_slot = if client.cursor_carrying {
+                                    self.hit_action_slot(pos, &lay)
+                                } else {
+                                    None
+                                };
+                                if let Some(slot) = placed_slot {
+                                    out.push(TouchAction::PlaceActionSlot(slot));
+                                    if let Some(btn) = self.held_mouse.take() {
+                                        out.push(TouchAction::MouseUp(btn));
+                                    }
+                                } else {
+                                    if p.drag_button == MouseBtn::Left {
+                                        out.push(TouchAction::MouseMove(pos));
+                                    }
+                                    if let Some(btn) = self.held_mouse.take() {
+                                        out.push(TouchAction::MouseUp(btn));
                                     }
                                 }
                             } else if !p.long_pressed {

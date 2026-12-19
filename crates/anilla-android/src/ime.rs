@@ -3,11 +3,24 @@
 //! - 点击登录框、角色名框或底中聊天区打字气泡时，系统自动弹出软键盘；
 //! - 点击底中聊天区小喇叭语音按钮时不会聚焦 `EditBox`，因此全程绝不弹出软键盘。
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use benilla_app::MobileClientState;
 use bevy::input::keyboard::{Key, KeyboardInput, NativeKeyCode};
 use bevy::input::ButtonState;
 use bevy::prelude::*;
 use bevy::window::{AppLifecycle, Ime, PrimaryWindow};
+
+static SOFT_ENTER_PENDING: AtomicBool = AtomicBool::new(false);
+
+#[cfg(target_os = "android")]
+#[no_mangle]
+pub unsafe extern "system" fn Java_com_anilla_wotlk_MainActivity_nativeOnSoftEnter(
+    _env: jni::JNIEnv,
+    _class: jni::objects::JClass,
+) {
+    SOFT_ENTER_PENDING.store(true, Ordering::Release);
+}
 
 pub(crate) struct ImePlugin;
 
@@ -97,7 +110,19 @@ fn drive_soft_keyboard(
             }
             show_android_keyboard();
         } else {
+            SOFT_ENTER_PENDING.store(false, Ordering::Relaxed);
             hide_android_keyboard();
+        }
+    }
+
+    // 0. 消费 Android 软键盘/外接键盘通过 `dispatchKeyEvent` 捕获的回车/发送键（单次精确触发，不双击）。
+    let mut emitted_enter = false;
+    if SOFT_ENTER_PENDING.swap(false, Ordering::AcqRel) {
+        emit_special_key(window_entity, KeyCode::Enter, Key::Enter, &mut keys_out);
+        emitted_enter = true;
+        #[cfg(target_os = "android")]
+        {
+            ctrl.last_text = current_android_ime_text().unwrap_or_default();
         }
     }
 
@@ -107,6 +132,9 @@ fn drive_soft_keyboard(
         if let Ime::Commit { value, .. } = ev {
             if !value.is_empty() {
                 got_winit_commit = true;
+                if value.contains('\n') || value.contains('\r') {
+                    emitted_enter = true;
+                }
                 emit_committed_text(window_entity, value, &mut keys_out);
             }
         }
@@ -120,29 +148,36 @@ fn drive_soft_keyboard(
             if let Some(t) = current_android_ime_text() {
                 ctrl.last_text = t;
             }
-        } else if ctrl.visible && !ctrl.saw_winit_ime {
+        } else if ctrl.visible {
             if let Some(app) = bevy::android::ANDROID_APP.get() {
                 let state = app.text_input_state();
                 if state.compose_region.is_none() && state.text != ctrl.last_text {
-                    let prev_chars: Vec<char> = ctrl.last_text.chars().collect();
-                    let next_chars: Vec<char> = state.text.chars().collect();
-                    let common = prev_chars
-                        .iter()
-                        .zip(next_chars.iter())
-                        .take_while(|(a, b)| a == b)
-                        .count();
-                    let deletes = prev_chars.len().saturating_sub(common);
-                    for _ in 0..deletes {
-                        emit_special_key(
-                            window_entity,
-                            KeyCode::Backspace,
-                            Key::Backspace,
-                            &mut keys_out,
-                        );
-                    }
-                    if common < next_chars.len() {
-                        let added: String = next_chars[common..].iter().collect();
-                        emit_committed_text(window_entity, &added, &mut keys_out);
+                    if !ctrl.saw_winit_ime {
+                        let prev_chars: Vec<char> = ctrl.last_text.chars().collect();
+                        let next_chars: Vec<char> = state.text.chars().collect();
+                        let common = prev_chars
+                            .iter()
+                            .zip(next_chars.iter())
+                            .take_while(|(a, b)| a == b)
+                            .count();
+                        let deletes = prev_chars.len().saturating_sub(common);
+                        for _ in 0..deletes {
+                            emit_special_key(
+                                window_entity,
+                                KeyCode::Backspace,
+                                Key::Backspace,
+                                &mut keys_out,
+                            );
+                        }
+                        if common < next_chars.len() {
+                            let added: String = next_chars[common..].iter().collect();
+                            emit_committed_text(window_entity, &added, &mut keys_out);
+                        }
+                    } else if !emitted_enter
+                        && (state.text.ends_with('\n') || state.text.ends_with('\r'))
+                    {
+                        // 即便此前收过 winit Ime::Commit，也绝不放过软键盘追加的换行/发送符。
+                        emit_special_key(window_entity, KeyCode::Enter, Key::Enter, &mut keys_out);
                     }
                     ctrl.last_text = state.text;
                 }
@@ -150,7 +185,7 @@ fn drive_soft_keyboard(
         }
     }
     #[cfg(not(target_os = "android"))]
-    let _ = got_winit_commit;
+    let _ = (got_winit_commit, emitted_enter);
 }
 
 fn emit_committed_text(
