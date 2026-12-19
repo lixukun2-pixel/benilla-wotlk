@@ -11,18 +11,29 @@ on:
         options:
           - apk
           - check
-      lto:
-        description: "Rust LTO 模式（off 最快最省内存，thin 体积更小略快）"
+      build_type:
+        description: "打包变体：debug（固定开发签名，无缝覆盖不丢17GB数据）或 release（R8瘦身+正式签名/无Secrets时回退开发签名）"
         required: true
-        default: "off"
+        default: "debug"
         type: choice
         options:
+          - debug
+          - release
+      lto:
+        description: "Rust LTO 模式：auto（debug用off最快，release用thin更小更快）/ off / thin"
+        required: true
+        default: "auto"
+        type: choice
+        options:
+          - auto
           - "off"
-          - "thin"
+          - thin
   push:
     branches:
       - main
       - "android/**"
+    tags:
+      - "v*"
     paths:
       - "crates/**"
       - "third_party/**"
@@ -31,6 +42,9 @@ on:
       - "Cargo.toml"
       - "Cargo.lock"
       - ".github/workflows/android-apk.yml"
+
+permissions:
+  contents: write
 
 concurrency:
   group: android-apk-${{ github.ref }}
@@ -51,6 +65,57 @@ jobs:
       SCCACHE_IDLE_TIMEOUT: "0"
 
     steps:
+      - name: Resolve build metadata
+        id: meta
+        shell: bash
+        run: |
+          SHORT_SHA="${GITHUB_SHA:0:7}"
+          IS_TAG="false"
+          if [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then
+            IS_TAG="true"
+          fi
+
+          if [ "$IS_TAG" = "true" ]; then
+            BUILD_TYPE="release"
+            VERSION_NAME="${GITHUB_REF_NAME#v}"
+            VERSION_CODE="$((1000 + GITHUB_RUN_NUMBER))"
+            APK_FILENAME="anilla-wotlk-${GITHUB_REF_NAME}-arm64-v8a.apk"
+            ARTIFACT_NAME="anilla-wotlk-${GITHUB_REF_NAME}-arm64-v8a"
+          else
+            BUILD_TYPE="${{ inputs.build_type || 'debug' }}"
+            VERSION_NAME="0.5.0-dev.${SHORT_SHA}"
+            VERSION_CODE="$((100 + GITHUB_RUN_NUMBER))"
+            APK_FILENAME="anilla-wotlk-${VERSION_NAME}-${BUILD_TYPE}-arm64-v8a.apk"
+            ARTIFACT_NAME="anilla-wotlk-${BUILD_TYPE}-arm64-v8a"
+          fi
+
+          LTO_INPUT="${{ inputs.lto || 'auto' }}"
+          if [ "$LTO_INPUT" = "auto" ]; then
+            if [ "$BUILD_TYPE" = "release" ]; then
+              LTO_MODE="thin"
+            else
+              LTO_MODE="off"
+            fi
+          else
+            LTO_MODE="$LTO_INPUT"
+          fi
+
+          {
+            echo "is_tag=$IS_TAG"
+            echo "build_type=$BUILD_TYPE"
+            echo "lto=$LTO_MODE"
+            echo "version_name=$VERSION_NAME"
+            echo "version_code=$VERSION_CODE"
+            echo "apk_filename=$APK_FILENAME"
+            echo "artifact_name=$ARTIFACT_NAME"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "==> Ref:          ${GITHUB_REF_NAME} (tag=$IS_TAG)"
+          echo "==> Build type:   $BUILD_TYPE"
+          echo "==> LTO mode:     $LTO_MODE"
+          echo "==> Version:      $VERSION_NAME (versionCode=$VERSION_CODE)"
+          echo "==> Output file:  $APK_FILENAME"
+
       - name: Free disk space and add swap on runner
         run: |
           df -h
@@ -104,10 +169,10 @@ jobs:
         with:
           path: ~/.cache/sccache
           save-always: true
-          key: sccache-android-${{ inputs.lto || 'off' }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', 'crates/**', 'third_party/**') }}
+          key: sccache-android-${{ steps.meta.outputs.lto }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', 'crates/**', 'third_party/**') }}
           restore-keys: |
-            sccache-android-${{ inputs.lto || 'off' }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-
-            sccache-android-${{ inputs.lto || 'off' }}-
+            sccache-android-${{ steps.meta.outputs.lto }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-
+            sccache-android-${{ steps.meta.outputs.lto }}-
 
       - name: Start sccache server
         run: |
@@ -132,6 +197,27 @@ jobs:
           echo "Using NDK: $NDK_DIR"
           echo "Using SDK: ${ANDROID_HOME:-unset}"
 
+      - name: Prepare optional Release keystore from GitHub Secrets
+        if: ${{ steps.meta.outputs.build_type == 'release' && (github.event_name != 'workflow_dispatch' || inputs.mode == 'apk') }}
+        shell: bash
+        env:
+          KEYSTORE_B64: ${{ secrets.ANILLA_RELEASE_KEYSTORE_BASE64 }}
+          KEYSTORE_PASS: ${{ secrets.ANILLA_RELEASE_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANILLA_RELEASE_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.ANILLA_RELEASE_KEY_PASSWORD }}
+        run: |
+          if [ -n "$KEYSTORE_B64" ] && [ -n "$KEYSTORE_PASS" ] && [ -n "$KEY_ALIAS" ] && [ -n "$KEY_PASS" ]; then
+            KS_FILE="${RUNNER_TEMP}/anilla-release.keystore"
+            printf '%s' "$KEYSTORE_B64" | tr -d '[:space:]' | base64 --decode > "$KS_FILE"
+            echo "ANILLA_KEYSTORE_PATH=$KS_FILE" >> "$GITHUB_ENV"
+            echo "ANILLA_KEYSTORE_PASSWORD=$KEYSTORE_PASS" >> "$GITHUB_ENV"
+            echo "ANILLA_KEY_ALIAS=$KEY_ALIAS" >> "$GITHUB_ENV"
+            echo "ANILLA_KEY_PASSWORD=$KEY_PASS" >> "$GITHUB_ENV"
+            echo "::notice::Using production Release keystore from GitHub Secrets."
+          else
+            echo "::notice::Release keystore Secrets not configured; falling back to shared dev signature (safe overwrite-install without losing 17GB WoW data)."
+          fi
+
       - name: Check Rust crate for aarch64-linux-android
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.mode == 'check' }}
         run: |
@@ -140,11 +226,36 @@ jobs:
       - name: Build libanilla_android.so and assemble APK
         if: ${{ github.event_name != 'workflow_dispatch' || inputs.mode == 'apk' }}
         env:
-          ANILLA_ANDROID_LTO: ${{ inputs.lto || 'off' }}
+          ANILLA_BUILD_TYPE: ${{ steps.meta.outputs.build_type }}
+          ANILLA_ANDROID_LTO: ${{ steps.meta.outputs.lto }}
+          ANILLA_STRIP: "1"
+          ANILLA_VERSION_CODE: ${{ steps.meta.outputs.version_code }}
+          ANILLA_VERSION_NAME: ${{ steps.meta.outputs.version_name }}
           ANILLA_GRADLE_BIN: gradle
         run: |
           chmod +x scripts/android/build-apk.sh
           scripts/android/build-apk.sh
+
+      - name: Stage named APK and SHA-256 checksum
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.mode == 'apk' }}
+        shell: bash
+        run: |
+          mkdir -p dist
+          if [ "${{ steps.meta.outputs.build_type }}" = "release" ]; then
+            SRC_APK="android/app/build/outputs/apk/release/app-release.apk"
+          else
+            SRC_APK="android/app/build/outputs/apk/debug/app-debug.apk"
+          fi
+          DST_APK="dist/${{ steps.meta.outputs.apk_filename }}"
+          cp -f "$SRC_APK" "$DST_APK"
+          (cd dist && sha256sum "${{ steps.meta.outputs.apk_filename }}" > "${{ steps.meta.outputs.apk_filename }}.sha256")
+          ls -lh dist/
+          cat "dist/${{ steps.meta.outputs.apk_filename }}.sha256"
+
+      - name: Clean temporary keystore
+        if: always()
+        shell: bash
+        run: rm -f "${RUNNER_TEMP}/anilla-release.keystore"
 
       - name: Show sccache stats
         if: always()
@@ -154,6 +265,21 @@ jobs:
         if: ${{ github.event_name != 'workflow_dispatch' || inputs.mode == 'apk' }}
         uses: actions/upload-artifact@v4
         with:
-          name: anilla-wotlk-m3a-arm64-v8a
-          path: android/app/build/outputs/apk/debug/app-debug.apk
+          name: ${{ steps.meta.outputs.artifact_name }}
+          path: dist/
           retention-days: 30
+
+      - name: Publish GitHub Release for v* tag
+        if: ${{ steps.meta.outputs.is_tag == 'true' }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* \
+              --title "aNilla-WotLK ${TAG}" \
+              --generate-notes
+          fi

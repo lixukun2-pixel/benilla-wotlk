@@ -36,6 +36,37 @@ def resolveSharedDebugKeystore = {
 }
 def sharedDebugKeystore = resolveSharedDebugKeystore()
 
+// Resolve dynamic version metadata from Gradle properties or CI env vars (e.g. GitHub Actions).
+def resolveVersionCode = {
+    def raw = project.findProperty("anillaVersionCode") ?: System.getenv("ANILLA_VERSION_CODE")
+    if (raw != null && raw.toString().trim().isInteger()) {
+        return Math.max(1, raw.toString().trim().toInteger())
+    }
+    return 5
+}
+def resolveVersionName = {
+    def raw = project.findProperty("anillaVersionName") ?: System.getenv("ANILLA_VERSION_NAME")
+    if (raw != null && !raw.toString().trim().isEmpty()) {
+        return raw.toString().trim()
+    }
+    return "0.5.0-m4"
+}
+
+// Optional production Release keystore supplied via environment variables / GitHub Secrets.
+// When unset, `release` falls back to the shared dev signature so local/CI testers can
+// overwrite-install without losing their 17 GB `/Android/data/com.anilla.wotlk/files/WoW/`.
+def releaseStorePath = System.getenv("ANILLA_KEYSTORE_PATH")
+def releaseStorePassword = System.getenv("ANILLA_KEYSTORE_PASSWORD")
+def releaseKeyAlias = System.getenv("ANILLA_KEY_ALIAS")
+def releaseKeyPassword = System.getenv("ANILLA_KEY_PASSWORD")
+def hasReleaseKeystore = (
+        releaseStorePath != null && !releaseStorePath.trim().isEmpty()
+                && new File(releaseStorePath).isFile()
+                && releaseStorePassword != null && !releaseStorePassword.isEmpty()
+                && releaseKeyAlias != null && !releaseKeyAlias.trim().isEmpty()
+                && releaseKeyPassword != null && !releaseKeyPassword.isEmpty()
+)
+
 android {
     namespace 'com.anilla.wotlk'
     // games-activity 4.4.0 (matched to android-activity 0.6.1) targets compileSdk 35.
@@ -46,8 +77,8 @@ android {
         // Android 8.0+: Vulkan 1.1, AAudio/Oboe, Bionic POSIX/localeconv, adaptive icons.
         minSdk 26
         targetSdk 35
-        versionCode 4
-        versionName "0.4.0-hud"
+        versionCode resolveVersionCode()
+        versionName resolveVersionName()
 
         ndk {
             abiFilters 'arm64-v8a'
@@ -64,6 +95,14 @@ android {
                 keyPassword = "android"
             }
         }
+        release {
+            if (hasReleaseKeystore) {
+                storeFile = file(releaseStorePath)
+                storePassword = releaseStorePassword
+                keyAlias = releaseKeyAlias
+                keyPassword = releaseKeyPassword
+            }
+        }
     }
 
     buildTypes {
@@ -74,8 +113,20 @@ android {
             debuggable true
         }
         release {
-            minifyEnabled false
+            signingConfig = hasReleaseKeystore ? signingConfigs.release : signingConfigs.debug
+            debuggable false
+            minifyEnabled true
+            shrinkResources true
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+        }
+    }
+
+    packaging {
+        jniLibs {
+            // Compress stripped arm64-v8a `.so` inside the APK for ~65% smaller distribution size
+            // (~25-40 MB vs ~80+ MB uncompressed). Installed footprint difference is negligible
+            // compared to the 17 GB 3.3.5a client data.
+            useLegacyPackaging = true
         }
     }
 
@@ -85,6 +136,10 @@ android {
     }
     // Note: Do NOT enable `prefab true` here — android-activity 0.6.1 statically compiles its own
     // matched GameActivity 4.4.0 C++ glue into `libanilla_android.so`.
+}
+
+gradle.projectsEvaluated {
+    logger.lifecycle("aNilla-WotLK: versionCode=${android.defaultConfig.versionCode} versionName=${android.defaultConfig.versionName} releaseSigning=${hasReleaseKeystore ? 'production-keystore' : 'shared-dev-fallback'}")
 }
 
 dependencies {

@@ -29,16 +29,19 @@
 - [x] 固定开发调试签名（`android/debug-signing/`）实现无缝覆盖安装，并兼容跳过 `android-env.txt` 的 UTF-8 BOM 头
 - [x] **真机验收**：小米 14（Adreno 750 / Vulkan + 原生 BC 直传）连接本地 AzerothCore 3.3.5a 进世界稳态 42~53 FPS、VmRSS 收敛 ~2.29 GB、Oboe 0 underrun、切后台音频暂停与回前台不黑屏/保活均验收通过
 
-### M3：移植 `iNilla` 触控 HUD + 手柄支持（真·脱离键鼠可玩 — M3a 核心已完成待真机验收）
+### M3：移植 `iNilla` 触控 HUD + 手柄支持（真·脱离键鼠可玩 — 已完成并真机验收通过）
 - [x] 建立纯 Rust `crates/anilla-core`（多指手势路由、左悬浮摇杆、3.3.5a 绑定表、4 层手柄映射），对接 Bevy `TouchInput` 与 `Gamepad`
 - [x] 在 `benilla-app/src/bindings.rs` 增加 `SynthBindings` + `Held::Synth` 接缝，在 `char_select` 暴露只读 `MobileClientState` 快照
-- [x] 实现程序化 2D 触控 HUD 叠加层（悬浮摇杆、跳跃/交互/切目标/自动奔跑/技能 1~4、动态载具下车 `VEHICLEEXIT`、3.3.5a 8 键径向菜单含 LFG/天赋/法术书/任务/地图/背包/角色/ESC、一键折叠与登录自动隐藏）
-- [x] 接入安卓原生软键盘 IME（焦点自动弹出 + `KB` 手动开关 + `Ime::Commit`/`GameTextInput` 前缀 diff 支持中文提交与退格/回车）与挖孔屏左右安全边距可配项
-- [x] 接入切后台 `shortService` 前台保活服务（`KeepAliveService.java`）并消除 Android 端 `bevy_winit` 光标/抓取刷屏日志与音频周期抖动误报
-- [ ] **M3a 真机验收**：小米 14 覆盖安装 `anilla-wotlk-m3a-arm64-v8a`，验证多指摇杆+转视角+技能、径向菜单、中文软键盘聊天与后台保活
-- [ ] **M3b 进阶增强**：HUD 拖拽布局编辑器与配置持久化、JNI 实时读取系统挖孔 `DisplayCutout` 像素、顶部悬浮聊天预览条、Wi-Fi 浏览器远程控制台（电脑看日志/跑 Lua/抓图）
+- [x] 实现全套自定义手游触控 HUD（常驻摇杆 + 上推 2 秒自动奔跑、整合大圆情境交互、12 格弧形动作条 + 冷却转盘/倒计时/缺蓝/超距 + 3×2 坐骑条、宠物环、右上 10 项原版图标圆形菜单、窗口化 1.30x 叠加式大地图、底中聊天框 + 语音免键盘直发 + 古铜输入栏、登录界面服务器配置与声明、片头动画 ESC 跳过、编辑 HUD 网格拖动持久化、ESC 视角设置与顶部实时性能监控条）
+- [x] 接入安卓原生软键盘 IME（`onEditorAction` 软键盘回车直发 + 收起自动失焦 + 禁用登录页自动弹出）
+- [x] 接入切后台 `shortService` 前台保活服务（`KeepAliveService.java`）并消除 Android 端 `bevy_winit` 刷屏日志与 UI 重建掉帧
+- [x] **M3 真机验收**：小米 14 全功能真机验收通过（含帧率回归修复、古铜聊天栏软键盘回车发送、编辑 HUD 拖动目标框体）
 
 ### M4：极致性能与傻瓜化分发
-- [ ] 离线/后台异步将高频 BLP2 贴图转码缓存为手机原生硬件压缩格式 **ASTC 4x4 / 6x6**，彻底根除无 BC 解压导致的 4~6 倍显存膨胀
-- [ ] 升级 HTTP 断点续传数据下载器支持 3.3.5a 两级目录（`Data/` + `Data/<locale>/` + `Wow.exe`）与多语言/插件同步
-- [ ] 补充 Release 签名配置与自动化版本号发布流水线
+#### M4-A：极致瘦身、游戏内画质调节与自动化发版（已完成待真机验收）
+- [x] NDK `llvm-strip --strip-unneeded` + `useLegacyPackaging` 压缩打包 + R8 JNI 保护，将 APK 体积从 ~307 MB 压缩至 ~30–45 MB
+- [x] ESC 菜单新增「画质与性能」实时设置面板（省电流畅 / 均衡推荐 / 旗舰高清三档预设、渲染分辨率、视距、粒子密度、原生 `maxFPS` 帧率上限、地表植被、动态阴影、贴图采样/过滤、贴图上限重启生效）并持久化至 `mobile-settings.txt`
+- [x] 双轨 Release 签名配置（日常构建默认沿用固定开发签名不丢 17 GB 数据，配置 GitHub Secrets 并打 `v*` Tag 时自动正式签名发布 GitHub Release + SHA-256）与动态版本号流水线
+#### M4-B：傻瓜化数据同步与无 BC 机型 ASTC 缓存（待启动）
+- [ ] 离线/后台异步将高频 BLP2 贴图转码缓存为手机原生硬件压缩格式 **ASTC 4x4 / 6x6**，根除无 BC 解压导致的 4~6 倍显存膨胀（小米 14 等原生 BC 机型继续零开销直通）
+- [ ] HTTP 断点续传数据下载器支持 3.3.5a 两级目录（`Data/` + `Data/<locale>/` + `Wow.exe` + `Interface/AddOns/`）及电脑端零依赖局域网共享脚本

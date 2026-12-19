@@ -1,21 +1,32 @@
 #!/usr/bin/env bash
-# Build `libanilla_android.so` (arm64-v8a) and package `android/app/build/outputs/apk/debug/app-debug.apk`.
+# Build `libanilla_android.so` (arm64-v8a), strip debug symbols, and package an installable APK.
 # Works identically on GitHub Actions (Ubuntu) and local Linux/macOS developer machines.
 #
 # Optional env vars:
-#   ANDROID_NDK_HOME   Path to Android NDK (auto-detected from ANDROID_HOME/ndk/* if unset)
-#   ANILLA_ANDROID_LTO Rust LTO override for profile `play` (`off` default for lower RAM, or `thin`)
-#   ANILLA_API_LEVEL   Android NDK platform API level (default: 26)
-#   ANILLA_GRADLE_BIN  Gradle command (default: `gradle`, or `./gradlew` if present)
-#   ANILLA_SKIP_APK    Set to `1` to build only the `.so` and copy `libc++_shared.so`
+#   ANDROID_NDK_HOME    Path to Android NDK (auto-detected from ANDROID_HOME/ndk/* if unset)
+#   ANILLA_BUILD_TYPE   Gradle build type: `debug` (default) or `release`
+#   ANILLA_ANDROID_LTO  Rust LTO override for profile `play` (`off` default, or `thin`)
+#   ANILLA_STRIP        Set to `0` to keep unstripped `.so` symbols for ndk-stack (default: `1`)
+#   ANILLA_API_LEVEL    Android NDK platform API level (default: 26)
+#   ANILLA_VERSION_CODE Optional Android versionCode override
+#   ANILLA_VERSION_NAME Optional Android versionName override
+#   ANILLA_GRADLE_BIN   Gradle command (default: `gradle`, or `./gradlew` if present)
+#   ANILLA_SKIP_APK     Set to `1` to build only the `.so` and copy `libc++_shared.so`
 
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$ROOT_DIR"
 
+BUILD_TYPE="${ANILLA_BUILD_TYPE:-debug}"
+if [ "$BUILD_TYPE" != "debug" ] && [ "$BUILD_TYPE" != "release" ]; then
+  echo "error: ANILLA_BUILD_TYPE must be 'debug' or 'release' (got '$BUILD_TYPE')" >&2
+  exit 1
+fi
+
 API_LEVEL="${ANILLA_API_LEVEL:-26}"
 LTO_MODE="${ANILLA_ANDROID_LTO:-off}"
+STRIP_SO="${ANILLA_STRIP:-1}"
 JNI_DIR="android/app/src/main/jniLibs"
 
 # 1. Resolve Android NDK directory (prefer stable LTS ANDROID_NDK_ROOT over bleeding-edge previews).
@@ -30,16 +41,19 @@ fi
 export ANDROID_NDK_HOME="$NDK_DIR"
 export ANDROID_NDK_ROOT="$NDK_DIR"
 
-# 2. Locate libc++_shared.so for aarch64-linux-android inside the NDK.
+# 2. Locate libc++_shared.so and llvm-strip inside the NDK.
 LIBCXX_PATH="$(find "$NDK_DIR/toolchains/llvm/prebuilt" -path "*/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so" 2>/dev/null | head -n 1 || true)"
 if [ -z "$LIBCXX_PATH" ] || [ ! -f "$LIBCXX_PATH" ]; then
   echo "error: libc++_shared.so not found under $NDK_DIR" >&2
   exit 1
 fi
+LLVM_STRIP="$(find "$NDK_DIR/toolchains/llvm/prebuilt" -path "*/bin/llvm-strip" 2>/dev/null | head -n 1 || true)"
 
+echo "==> Build type: $BUILD_TYPE"
 echo "==> NDK:        $NDK_DIR"
 echo "==> API level:  $API_LEVEL"
 echo "==> LTO mode:   $LTO_MODE (profile: play)"
+echo "==> Strip .so:  $STRIP_SO (${LLVM_STRIP:-not found})"
 echo "==> libc++:     $LIBCXX_PATH"
 
 # 3. Compile Rust `cdylib` (`libanilla_android.so`).
@@ -54,7 +68,16 @@ CARGO_PROFILE_PLAY_LTO="$LTO_MODE" \
     --no-default-features \
     --profile play
 
-# 4. Bundle libc++_shared.so beside libanilla_android.so.
+# 4. Strip non-exported debug symbols from `libanilla_android.so` (keeps all JNI / GameActivity exports).
+SO_PATH="$JNI_DIR/arm64-v8a/libanilla_android.so"
+if [ "$STRIP_SO" = "1" ] && [ -n "$LLVM_STRIP" ] && [ -x "$LLVM_STRIP" ]; then
+  BEFORE_SIZE="$(ls -lh "$SO_PATH" | awk '{print $5}')"
+  "$LLVM_STRIP" --strip-unneeded "$SO_PATH"
+  AFTER_SIZE="$(ls -lh "$SO_PATH" | awk '{print $5}')"
+  echo "==> Stripped libanilla_android.so: $BEFORE_SIZE -> $AFTER_SIZE"
+fi
+
+# 5. Bundle libc++_shared.so beside libanilla_android.so.
 cp -f "$LIBCXX_PATH" "$JNI_DIR/arm64-v8a/libc++_shared.so"
 ls -lh "$JNI_DIR/arm64-v8a/"
 
@@ -63,7 +86,7 @@ if [ "${ANILLA_SKIP_APK:-0}" = "1" ]; then
   exit 0
 fi
 
-# 5. Assemble APK with Gradle.
+# 6. Assemble APK with Gradle.
 GRADLE_BIN="${ANILLA_GRADLE_BIN:-}"
 if [ -z "$GRADLE_BIN" ]; then
   if [ -x "$ROOT_DIR/android/gradlew" ]; then
@@ -73,8 +96,18 @@ if [ -z "$GRADLE_BIN" ]; then
   fi
 fi
 
-"$GRADLE_BIN" -p "$ROOT_DIR/android" assembleDebug
+if [ "$BUILD_TYPE" = "release" ]; then
+  GRADLE_TASK="assembleRelease"
+  APK_PATH="$ROOT_DIR/android/app/build/outputs/apk/release/app-release.apk"
+else
+  GRADLE_TASK="assembleDebug"
+  APK_PATH="$ROOT_DIR/android/app/build/outputs/apk/debug/app-debug.apk"
+fi
 
-APK_PATH="$ROOT_DIR/android/app/build/outputs/apk/debug/app-debug.apk"
+"$GRADLE_BIN" -p "$ROOT_DIR/android" "$GRADLE_TASK"
+
 echo "==> Built APK: $APK_PATH"
 ls -lh "$APK_PATH"
+if command -v sha256sum >/dev/null 2>&1; then
+  sha256sum "$APK_PATH" | tee "${APK_PATH}.sha256"
+fi

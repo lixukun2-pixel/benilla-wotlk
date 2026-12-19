@@ -130,6 +130,10 @@ fn prepare_android_environment() {
     ensure_sample_env_file(&env_file);
     load_env_file(&env_file);
 
+    // 若玩家已在游戏内「ESC -> 画质与性能」面板保存过设置，以次优先级注入启动环境变量
+    // （`android-env.txt` 中手动取消注释的行仍拥有最高覆盖优先级）。
+    apply_saved_mobile_graphics(&config_dir.join("mobile-settings.txt"));
+
     // 若用户已在登录界面「服务器设置」弹窗保存过服务器地址，优先读取持久化配置。
     let server_host_file = config_dir.join("server-host.txt");
     if let Ok(saved) = fs::read_to_string(&server_host_file) {
@@ -206,20 +210,90 @@ fn set_env_default(key: &str, value: &str) {
 }
 
 #[cfg(target_os = "android")]
+fn apply_saved_mobile_graphics(path: &std::path::Path) {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return;
+    };
+    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+    for raw_line in text.lines() {
+        let Some((k, v)) = raw_line.split_once('=') else {
+            continue;
+        };
+        let key = k.trim();
+        let val = v.trim();
+        match key {
+            "gfx_render_scale" => {
+                if let Ok(f) = val.parse::<f32>() {
+                    if f.is_finite() {
+                        set_env_default("WOW_RENDER_SCALE", &format!("{:.2}", f.clamp(0.50, 1.00)));
+                    }
+                }
+            }
+            "gfx_farclip" => {
+                if let Ok(f) = val.parse::<f32>() {
+                    if f.is_finite() {
+                        set_env_default("WOW_FARCLIP", &format!("{:.0}", f.clamp(200.0, 800.0)));
+                    }
+                }
+            }
+            "gfx_clutter" => {
+                if let Ok(n) = val.parse::<u8>() {
+                    match n {
+                        0 => set_env_default("WOW_CLUTTER_DENSITY", "0"),
+                        1 => {
+                            set_env_default("WOW_CLUTTER_DENSITY", "1.5");
+                            set_env_default("WOW_CLUTTER_FADE", "60");
+                        }
+                        _ => {
+                            set_env_default("WOW_CLUTTER_DENSITY", "4.0");
+                            set_env_default("WOW_CLUTTER_FADE", "95");
+                        }
+                    }
+                }
+            }
+            "gfx_shadow" => {
+                if let Ok(n) = val.parse::<u8>() {
+                    set_env_default("WOW_EXT_SHADOW", &n.min(2).to_string());
+                }
+            }
+            "gfx_base_mip" => {
+                if let Ok(n) = val.parse::<u8>() {
+                    set_env_default("WOW_BASE_MIP", &n.min(1).to_string());
+                }
+            }
+            "gfx_tex_filter" => {
+                if let Ok(n) = val.parse::<u8>() {
+                    set_env_default("WOW_TEXTURE_FILTERING", &n.min(3).to_string());
+                }
+            }
+            "gfx_tex_max_dim" => {
+                if let Ok(d) = val.parse::<u32>() {
+                    if d >= 64 {
+                        set_env_default("WOW_TEX_MAX_DIM", &d.to_string());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+#[cfg(target_os = "android")]
 fn ensure_sample_env_file(path: &std::path::Path) {
     if path.exists() {
         return;
     }
     let sample = "\
-# aNilla-wotlk (Android M3) 启动参数配置
-# 取消对应行首的 # 即可生效，修改后完全关闭并重新打开 App：
+# aNilla-wotlk (Android M4) 启动参数配置
+# 提示：服务器地址可在登录界面「服务器设置」修改；画质、视距、帧率上限可在游戏内「ESC -> 画质与性能」实时调节。
+# 仅在需要强制硬覆盖启动参数时，取消对应行首的 # 并重新打开 App：
 #
 # WOW_HOST=192.168.1.100:3724
 # WOW_USER=your_account
 # WOW_PASS=your_password
 # WOW_CHAR=YourCharacter
 #
-# 画质与显存保护（默认值，可按机型调整）：
+# 画质与显存保护（可选硬覆盖）：
 # WOW_MSAA=1
 # WOW_EXT_SHADOW=0
 # WOW_CLUTTER_DENSITY=0
@@ -229,9 +303,8 @@ fn ensure_sample_env_file(path: &std::path::Path) {
 # WOW_BASE_MIP=0
 # WOW_TEX_MAX_DIM=512
 #
-# M3 触控 HUD 与蓝牙手柄开关（1=开启，0=关闭）：
+# 触控 HUD 与蓝牙手柄开关（1=开启，0=关闭）：
 # ANILLA_TOUCH=1
-# ANILLA_TOUCH_INSET_X=34
 # ANILLA_GAMEPAD=1
 ";
     let _ = std::fs::write(path, sample);

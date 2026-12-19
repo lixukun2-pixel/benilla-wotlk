@@ -135,6 +135,24 @@ pub struct MobileSettings {
     pub cam_invert_y: bool,
     /// 屏幕顶部性能监控一行文字。
     pub perf_overlay: bool,
+    /// 3D 世界渲染分辨率倍率（0.50~1.00，实时生效，UI 始终原生高清）。
+    pub gfx_render_scale: f32,
+    /// 世界视野距离（200~800 码，实时生效）。
+    pub gfx_farclip: f32,
+    /// 前台帧率上限（0 = 不限，或 30 / 45 / 60 FPS，实时生效）。
+    pub gfx_fps_cap: u32,
+    /// 粒子特效密度（0.2~1.0，实时生效）。
+    pub gfx_particle_density: f32,
+    /// 地表草丛/植被档位（0 = 关，1 = 中，2 = 高，实时生效）。
+    pub gfx_clutter: u8,
+    /// 动态阴影档位（0 = 脚底圆影/最省电，1 = 低，2 = 中，实时生效）。
+    pub gfx_shadow: u8,
+    /// 贴图起始 Mip（0 = 高清原档，1 = 降一档省显存，实时生效）。
+    pub gfx_base_mip: u8,
+    /// 贴图过滤（0 = 双线性，1 = 三线性，2 = 2x 各向异性，3 = 4x 各向异性，实时生效）。
+    pub gfx_tex_filter: u8,
+    /// 贴图最大边长上限（0 = 原画不限，或 1024 / 512 / 256，重启客户端后生效）。
+    pub gfx_tex_max_dim: u32,
 }
 
 impl Default for MobileSettings {
@@ -145,32 +163,139 @@ impl Default for MobileSettings {
             cam_slop_px: 16.0,
             cam_invert_y: false,
             perf_overlay: false,
+            gfx_render_scale: 0.75,
+            gfx_farclip: 350.0,
+            gfx_fps_cap: 60,
+            gfx_particle_density: 0.7,
+            gfx_clutter: 0,
+            gfx_shadow: 0,
+            gfx_base_mip: 0,
+            gfx_tex_filter: 0,
+            gfx_tex_max_dim: 0,
         }
     }
 }
 
 impl MobileSettings {
+    /// 以当前进程的 `WOW_*` 启动环境变量推导缺省画质基准，保证未写过 `gfx_*` 的旧配置
+    /// 仍能准确反映 `android-env.txt` 中的覆盖值。
+    fn default_from_env() -> Self {
+        let mut s = Self::default();
+        if let Ok(v) = std::env::var("WOW_RENDER_SCALE") {
+            if let Ok(f) = v.trim().parse::<f32>() {
+                s.gfx_render_scale = f;
+            }
+        }
+        if let Ok(v) = std::env::var("WOW_FARCLIP") {
+            if let Ok(f) = v.trim().parse::<f32>() {
+                s.gfx_farclip = f;
+            }
+        }
+        if let Ok(v) = std::env::var("WOW_CLUTTER_DENSITY") {
+            if let Ok(f) = v.trim().parse::<f32>() {
+                s.gfx_clutter = if f <= 0.01 {
+                    0
+                } else if f <= 2.5 {
+                    1
+                } else {
+                    2
+                };
+            }
+        }
+        if let Ok(v) = std::env::var("WOW_EXT_SHADOW") {
+            if let Ok(n) = v.trim().parse::<u8>() {
+                s.gfx_shadow = n.min(2);
+            }
+        }
+        if let Ok(v) = std::env::var("WOW_BASE_MIP") {
+            if let Ok(n) = v.trim().parse::<u8>() {
+                s.gfx_base_mip = n.min(1);
+            }
+        }
+        if let Ok(v) = std::env::var("WOW_TEXTURE_FILTERING") {
+            if let Ok(n) = v.trim().parse::<u8>() {
+                s.gfx_tex_filter = n.min(3);
+            }
+        }
+        if let Ok(v) = std::env::var("WOW_TEX_MAX_DIM") {
+            if let Ok(n) = v.trim().parse::<u32>() {
+                s.gfx_tex_max_dim = n;
+            }
+        }
+        s.clamped()
+    }
+
+    fn normalize_fps_cap(v: u32) -> u32 {
+        match v {
+            0 => 0,
+            1..=37 => 30,
+            38..=52 => 45,
+            _ => 60,
+        }
+    }
+
+    fn normalize_tex_max_dim(v: u32) -> u32 {
+        match v {
+            0 => 0,
+            1..=384 => 256,
+            385..=768 => 512,
+            _ => 1024,
+        }
+    }
+
     fn clamped(mut self) -> Self {
         let fix = |v: f32, lo: f32, hi: f32, d: f32| if v.is_finite() { v.clamp(lo, hi) } else { d };
         self.cam_sens_x = fix(self.cam_sens_x, 0.2, 3.0, 1.0);
         self.cam_sens_y = fix(self.cam_sens_y, 0.2, 3.0, 1.0);
         self.cam_slop_px = fix(self.cam_slop_px, 4.0, 48.0, 16.0);
+        self.gfx_render_scale = (fix(self.gfx_render_scale, 0.50, 1.00, 0.75) * 20.0).round() / 20.0;
+        self.gfx_farclip = (fix(self.gfx_farclip, 200.0, 800.0, 350.0) / 50.0).round() * 50.0;
+        self.gfx_fps_cap = Self::normalize_fps_cap(self.gfx_fps_cap);
+        self.gfx_particle_density =
+            (fix(self.gfx_particle_density, 0.2, 1.0, 0.7) * 10.0).round() / 10.0;
+        self.gfx_clutter = self.gfx_clutter.min(2);
+        self.gfx_shadow = self.gfx_shadow.min(2);
+        self.gfx_base_mip = self.gfx_base_mip.min(1);
+        self.gfx_tex_filter = self.gfx_tex_filter.min(3);
+        self.gfx_tex_max_dim = Self::normalize_tex_max_dim(self.gfx_tex_max_dim);
         self
+    }
+
+    fn graphics_changed(&self, other: &Self) -> bool {
+        (self.gfx_render_scale - other.gfx_render_scale).abs() > 0.001
+            || (self.gfx_farclip - other.gfx_farclip).abs() > 0.5
+            || self.gfx_fps_cap != other.gfx_fps_cap
+            || (self.gfx_particle_density - other.gfx_particle_density).abs() > 0.01
+            || self.gfx_clutter != other.gfx_clutter
+            || self.gfx_shadow != other.gfx_shadow
+            || self.gfx_base_mip != other.gfx_base_mip
+            || self.gfx_tex_filter != other.gfx_tex_filter
     }
 
     fn serialize(&self) -> String {
         format!(
-            "cam_sens_x={:.2}\ncam_sens_y={:.2}\ncam_slop_px={:.0}\ncam_invert_y={}\nperf_overlay={}\n",
+            "cam_sens_x={:.2}\ncam_sens_y={:.2}\ncam_slop_px={:.0}\ncam_invert_y={}\nperf_overlay={}\n\
+             gfx_render_scale={:.2}\ngfx_farclip={:.0}\ngfx_fps_cap={}\ngfx_particle_density={:.1}\n\
+             gfx_clutter={}\ngfx_shadow={}\ngfx_base_mip={}\ngfx_tex_filter={}\ngfx_tex_max_dim={}\n",
             self.cam_sens_x,
             self.cam_sens_y,
             self.cam_slop_px,
             u8::from(self.cam_invert_y),
             u8::from(self.perf_overlay),
+            self.gfx_render_scale,
+            self.gfx_farclip,
+            self.gfx_fps_cap,
+            self.gfx_particle_density,
+            self.gfx_clutter,
+            self.gfx_shadow,
+            self.gfx_base_mip,
+            self.gfx_tex_filter,
+            self.gfx_tex_max_dim,
         )
     }
 
     fn deserialize(text: &str) -> Self {
-        let mut s = Self::default();
+        let mut s = Self::default_from_env();
         for line in text.lines() {
             let Some((k, v)) = line.split_once('=') else {
                 continue;
@@ -182,6 +307,17 @@ impl MobileSettings {
                 "cam_slop_px" => s.cam_slop_px = v.parse().unwrap_or(s.cam_slop_px),
                 "cam_invert_y" => s.cam_invert_y = v == "1",
                 "perf_overlay" => s.perf_overlay = v == "1",
+                "gfx_render_scale" => s.gfx_render_scale = v.parse().unwrap_or(s.gfx_render_scale),
+                "gfx_farclip" => s.gfx_farclip = v.parse().unwrap_or(s.gfx_farclip),
+                "gfx_fps_cap" => s.gfx_fps_cap = v.parse().unwrap_or(s.gfx_fps_cap),
+                "gfx_particle_density" => {
+                    s.gfx_particle_density = v.parse().unwrap_or(s.gfx_particle_density)
+                }
+                "gfx_clutter" => s.gfx_clutter = v.parse().unwrap_or(s.gfx_clutter),
+                "gfx_shadow" => s.gfx_shadow = v.parse().unwrap_or(s.gfx_shadow),
+                "gfx_base_mip" => s.gfx_base_mip = v.parse().unwrap_or(s.gfx_base_mip),
+                "gfx_tex_filter" => s.gfx_tex_filter = v.parse().unwrap_or(s.gfx_tex_filter),
+                "gfx_tex_max_dim" => s.gfx_tex_max_dim = v.parse().unwrap_or(s.gfx_tex_max_dim),
                 _ => {}
             }
         }
@@ -196,7 +332,7 @@ impl MobileSettings {
         Self::file()
             .and_then(|p| std::fs::read_to_string(p).ok())
             .map(|t| Self::deserialize(&t))
-            .unwrap_or_default()
+            .unwrap_or_else(Self::default_from_env)
     }
 
     fn save(&self) {
@@ -407,6 +543,16 @@ if not ANILLA_MOBILE_BOOTED then
   ANILLA_CAM_SLOP = ANILLA_CAM_SLOP or 16
   ANILLA_CAM_INVERT = ANILLA_CAM_INVERT or false
   ANILLA_PERF_ENABLED = ANILLA_PERF_ENABLED or false
+  ANILLA_GFX_RENDER_SCALE = ANILLA_GFX_RENDER_SCALE or 0.75
+  ANILLA_GFX_FARCLIP = ANILLA_GFX_FARCLIP or 350
+  ANILLA_GFX_FPS_CAP = ANILLA_GFX_FPS_CAP or 60
+  ANILLA_GFX_PARTICLE = ANILLA_GFX_PARTICLE or 0.7
+  ANILLA_GFX_CLUTTER = ANILLA_GFX_CLUTTER or 0
+  ANILLA_GFX_SHADOW = ANILLA_GFX_SHADOW or 0
+  ANILLA_GFX_BASE_MIP = ANILLA_GFX_BASE_MIP or 0
+  ANILLA_GFX_TEX_FILTER = ANILLA_GFX_TEX_FILTER or 0
+  ANILLA_GFX_TEX_MAX_DIM = ANILLA_GFX_TEX_MAX_DIM or 0
+  ANILLA_GFX_BOOT_TEX_MAX = ANILLA_GFX_BOOT_TEX_MAX or nil
 
   local function safeHide(f)
     if not f then return end
@@ -844,17 +990,325 @@ if not ANILLA_MOBILE_BOOTED then
     return dlg
   end
 
-  function ANILLA_SYNC_SETTINGS(sx, sy, slop, inv, perf)
+  -- 3b2. 画质与性能设置窗口（ESC 菜单 -> 画质与性能，M4-A）
+  local gfxWidgets = {}
+  local function refreshGraphicsDialog()
+    if gfxWidgets.renderScale then gfxWidgets.renderScale.refresh(ANILLA_GFX_RENDER_SCALE) end
+    if gfxWidgets.farclip then gfxWidgets.farclip.refresh(ANILLA_GFX_FARCLIP) end
+    if gfxWidgets.particle then gfxWidgets.particle.refresh(ANILLA_GFX_PARTICLE) end
+    if gfxWidgets.fpsBtn then
+      local cap = tonumber(ANILLA_GFX_FPS_CAP) or 60
+      gfxWidgets.fpsBtn:SetText(cap == 0 and "帧率上限：不限" or ("帧率上限：" .. cap .. " FPS"))
+    end
+    if gfxWidgets.clutterBtn then
+      local c = tonumber(ANILLA_GFX_CLUTTER) or 0
+      local lbl = (c == 0 and "关") or (c == 1 and "中") or "高"
+      gfxWidgets.clutterBtn:SetText("地表植被：" .. lbl)
+    end
+    if gfxWidgets.shadowBtn then
+      local sh = tonumber(ANILLA_GFX_SHADOW) or 0
+      local lbl = (sh == 0 and "关(省电)") or (sh == 1 and "低") or "中"
+      gfxWidgets.shadowBtn:SetText("动态阴影：" .. lbl)
+    end
+    if gfxWidgets.mipBtn then
+      local m = tonumber(ANILLA_GFX_BASE_MIP) or 0
+      gfxWidgets.mipBtn:SetText(m == 1 and "贴图采样：省显存" or "贴图采样：高清")
+    end
+    if gfxWidgets.filterBtn then
+      local fl = tonumber(ANILLA_GFX_TEX_FILTER) or 0
+      local lbl = (fl == 0 and "双线性") or (fl == 1 and "三线性") or (fl == 2 and "2x过滤") or "4x过滤"
+      gfxWidgets.filterBtn:SetText("贴图过滤：" .. lbl)
+    end
+    if gfxWidgets.texMaxBtn then
+      local td = tonumber(ANILLA_GFX_TEX_MAX_DIM) or 0
+      local lbl = (td == 0 and "原画") or (td .. "px")
+      gfxWidgets.texMaxBtn:SetText("贴图上限*：" .. lbl)
+    end
+    if gfxWidgets.hintFs then
+      local boot = ANILLA_GFX_BOOT_TEX_MAX
+      if boot ~= nil and boot ~= (tonumber(ANILLA_GFX_TEX_MAX_DIM) or 0) then
+        gfxWidgets.hintFs:SetTextColor(1.0, 0.84, 0.28, 1.0)
+        gfxWidgets.hintFs:SetText("* 贴图上限已保存，重启客户端后生效；其余画质项已立即生效")
+      else
+        gfxWidgets.hintFs:SetTextColor(0.76, 0.76, 0.78, 0.92)
+        gfxWidgets.hintFs:SetText("所有画质与帧率调节实时生效并自动保存（带 * 项需重启生效）")
+      end
+    end
+  end
+
+  local function ensureGraphicsSettingsDialog()
+    if AnillaGraphicsSettingsFrame then
+      refreshGraphicsDialog()
+      return AnillaGraphicsSettingsFrame
+    end
+    local fontPath, _, fontFlags = getHudFont()
+    local dlg = CreateFrame("Frame", "AnillaGraphicsSettingsFrame", UIParent)
+    dlg:SetFrameStrata("DIALOG")
+    dlg:SetFrameLevel(122)
+    dlg:SetWidth(520)
+    dlg:SetHeight(404)
+    dlg:SetPoint("CENTER", UIParent, "CENTER", 0, 12)
+    if dlg.EnableMouse then dlg:EnableMouse(true) end
+    if dlg.SetBackdrop then
+      pcall(function()
+        dlg:SetBackdrop({
+          bgFile = "Interface\\DialogFrame\\UI-DialogBox-Background-Dark",
+          edgeFile = "Interface\\DialogFrame\\UI-DialogBox-Border",
+          tile = true, tileSize = 32, edgeSize = 24,
+          insets = { left = 8, right = 8, top = 8, bottom = 8 },
+        })
+        dlg:SetBackdropColor(0.05, 0.05, 0.07, 0.96)
+      end)
+    end
+
+    local title = dlg:CreateFontString(nil, "OVERLAY")
+    pcall(function() title:SetFont(fontPath, 15, fontFlags) end)
+    title:SetTextColor(1.0, 0.84, 0.24, 1.0)
+    title:SetPoint("TOP", dlg, "TOP", 0, -16)
+    title:SetText("移动端画质与性能设置")
+
+    -- 顶部三档一键预设（省电流畅 / 均衡推荐 / 旗舰高清）
+    local function applyPreset(rs, fc, fps, pt, cl, sh, mip, fl, td)
+      ANILLA_GFX_RENDER_SCALE = rs
+      ANILLA_GFX_FARCLIP = fc
+      ANILLA_GFX_FPS_CAP = fps
+      ANILLA_GFX_PARTICLE = pt
+      ANILLA_GFX_CLUTTER = cl
+      ANILLA_GFX_SHADOW = sh
+      ANILLA_GFX_BASE_MIP = mip
+      ANILLA_GFX_TEX_FILTER = fl
+      ANILLA_GFX_TEX_MAX_DIM = td
+      refreshGraphicsDialog()
+    end
+
+    local presetDefs = {
+      { name = "AnillaGfxPresetLow", label = "省电流畅", x = -158, fn = function() applyPreset(0.60, 250, 30, 0.4, 0, 0, 1, 0, 512) end },
+      { name = "AnillaGfxPresetMid", label = "均衡推荐", x = 0, fn = function() applyPreset(0.75, 350, 60, 0.7, 0, 0, 0, 0, 0) end },
+      { name = "AnillaGfxPresetHigh", label = "旗舰高清", x = 158, fn = function() applyPreset(0.90, 550, 60, 1.0, 1, 0, 0, 2, 0) end },
+    }
+    for _, p in ipairs(presetDefs) do
+      local pb = CreateFrame("Button", p.name, dlg, "UIPanelButtonTemplate")
+      pb:SetWidth(146)
+      pb:SetHeight(24)
+      pb:SetPoint("TOP", dlg, "TOP", p.x, -42)
+      pb:SetText(p.label)
+      pb:SetScript("OnClick", p.fn)
+    end
+
+    local function makeGfxStepper(idPrefix, yOffset, label, minV, maxV, stepV, fmtFn, getFn, setFn)
+      local lbl = dlg:CreateFontString(nil, "OVERLAY")
+      pcall(function() lbl:SetFont(fontPath, 12, fontFlags) end)
+      lbl:SetTextColor(0.96, 0.92, 0.80, 1.0)
+      lbl:SetPoint("TOPLEFT", dlg, "TOPLEFT", 24, yOffset)
+      lbl:SetText(label)
+
+      local valFs = dlg:CreateFontString(nil, "OVERLAY")
+      pcall(function() valFs:SetFont(fontPath, 12, fontFlags) end)
+      valFs:SetTextColor(1.0, 0.86, 0.32, 1.0)
+      valFs:SetPoint("TOPRIGHT", dlg, "TOPRIGHT", -24, yOffset)
+
+      local minusBtn = CreateFrame("Button", idPrefix .. "MinusBtn", dlg, "UIPanelButtonTemplate")
+      minusBtn:SetWidth(36)
+      minusBtn:SetHeight(22)
+      minusBtn:SetPoint("TOPLEFT", dlg, "TOPLEFT", 24, yOffset - 18)
+      minusBtn:SetText("-")
+
+      local plusBtn = CreateFrame("Button", idPrefix .. "PlusBtn", dlg, "UIPanelButtonTemplate")
+      plusBtn:SetWidth(36)
+      plusBtn:SetHeight(22)
+      plusBtn:SetPoint("TOPRIGHT", dlg, "TOPRIGHT", -24, yOffset - 18)
+      plusBtn:SetText("+")
+
+      local track = CreateFrame("Button", idPrefix .. "TrackBtn", dlg)
+      track:SetHeight(16)
+      track:SetPoint("LEFT", minusBtn, "RIGHT", 10, 0)
+      track:SetPoint("RIGHT", plusBtn, "LEFT", -10, 0)
+      if track.SetBackdrop then
+        pcall(function()
+          track:SetBackdrop({
+            bgFile = "Interface\\Tooltips\\UI-Tooltip-Background",
+            edgeFile = "Interface\\Tooltips\\UI-Tooltip-Border",
+            tile = true, tileSize = 16, edgeSize = 8,
+            insets = { left = 2, right = 2, top = 2, bottom = 2 },
+          })
+          track:SetBackdropColor(0.05, 0.05, 0.07, 0.92)
+          track:SetBackdropBorderColor(0.75, 0.64, 0.39, 0.85)
+        end)
+      end
+
+      local fill = track:CreateTexture(nil, "ARTWORK")
+      fill:SetTexture("Interface\\TargetingFrame\\UI-StatusBar")
+      fill:SetVertexColor(0.84, 0.68, 0.28, 0.94)
+      fill:SetPoint("TOPLEFT", track, "TOPLEFT", 3, -3)
+      fill:SetPoint("BOTTOMLEFT", track, "BOTTOMLEFT", 3, 3)
+      fill:SetWidth(40)
+
+      local function refresh(v)
+        local c = clampNum(v, minV, maxV)
+        valFs:SetText(fmtFn(c))
+        local ratio = (c - minV) / math.max(0.0001, maxV - minV)
+        local tw = (track.GetWidth and track:GetWidth()) or 360
+        if tw < 40 then tw = 360 end
+        fill:SetWidth(math.max(4, (tw - 6) * ratio))
+      end
+
+      minusBtn:SetScript("OnClick", function()
+        local nv = clampNum(getFn() - stepV, minV, maxV)
+        setFn(nv)
+        refresh(nv)
+      end)
+      plusBtn:SetScript("OnClick", function()
+        local nv = clampNum(getFn() + stepV, minV, maxV)
+        setFn(nv)
+        refresh(nv)
+      end)
+      track:SetScript("OnClick", function(self)
+        pcall(function()
+          if not GetCursorPosition or not self.GetLeft or not self.GetWidth then return end
+          local cx = GetCursorPosition()
+          local sc = (self.GetEffectiveScale and self:GetEffectiveScale()) or 1
+          local left = self:GetLeft()
+          local width = self:GetWidth()
+          if left and width and width > 1 then
+            local ratio = clampNum(((cx / sc) - left) / width, 0, 1)
+            local raw = minV + ratio * (maxV - minV)
+            local snapped = minV + math.floor((raw - minV) / stepV + 0.5) * stepV
+            local nv = clampNum(snapped, minV, maxV)
+            setFn(nv)
+            refresh(nv)
+          end
+        end)
+      end)
+
+      refresh(getFn())
+      return { refresh = refresh }
+    end
+
+    gfxWidgets.renderScale = makeGfxStepper(
+      "AnillaGfxScale",
+      -76,
+      "3D 渲染分辨率（UI 始终原生高清）",
+      0.50, 1.00, 0.05,
+      function(v) return string.format("%d%%", math.floor(v * 100 + 0.5)) end,
+      function() return ANILLA_GFX_RENDER_SCALE end,
+      function(v) ANILLA_GFX_RENDER_SCALE = math.floor(v * 20 + 0.5) / 20 end
+    )
+    gfxWidgets.farclip = makeGfxStepper(
+      "AnillaGfxFarclip",
+      -128,
+      "视野距离（码，越高越吃 GPU 与内存）",
+      200, 800, 50,
+      function(v) return string.format("%d 码", math.floor(v + 0.5)) end,
+      function() return ANILLA_GFX_FARCLIP end,
+      function(v) ANILLA_GFX_FARCLIP = math.floor(v / 50 + 0.5) * 50 end
+    )
+    gfxWidgets.particle = makeGfxStepper(
+      "AnillaGfxParticle",
+      -180,
+      "粒子特效密度（法术 / 火焰 / 烟雾）",
+      0.2, 1.0, 0.1,
+      function(v) return string.format("%d%%", math.floor(v * 100 + 0.5)) end,
+      function() return ANILLA_GFX_PARTICLE end,
+      function(v) ANILLA_GFX_PARTICLE = math.floor(v * 10 + 0.5) / 10 end
+    )
+
+    -- 2x3 触屏档位循环按钮区（手指好点，无需小下拉框）
+    local function makeCycleBtn(name, col, row, onClick)
+      local btn = CreateFrame("Button", name, dlg, "UIPanelButtonTemplate")
+      btn:SetWidth(150)
+      btn:SetHeight(28)
+      local x = (col - 2) * 158
+      local y = -238 - (row - 1) * 38
+      btn:SetPoint("TOP", dlg, "TOP", x, y)
+      btn:SetScript("OnClick", function()
+        onClick()
+        refreshGraphicsDialog()
+      end)
+      return btn
+    end
+
+    gfxWidgets.fpsBtn = makeCycleBtn("AnillaGfxFpsBtn", 1, 1, function()
+      local cur = tonumber(ANILLA_GFX_FPS_CAP) or 60
+      if cur == 30 then ANILLA_GFX_FPS_CAP = 45
+      elseif cur == 45 then ANILLA_GFX_FPS_CAP = 60
+      elseif cur == 60 then ANILLA_GFX_FPS_CAP = 0
+      else ANILLA_GFX_FPS_CAP = 30 end
+    end)
+    gfxWidgets.clutterBtn = makeCycleBtn("AnillaGfxClutterBtn", 2, 1, function()
+      ANILLA_GFX_CLUTTER = ((tonumber(ANILLA_GFX_CLUTTER) or 0) + 1) % 3
+    end)
+    gfxWidgets.shadowBtn = makeCycleBtn("AnillaGfxShadowBtn", 3, 1, function()
+      ANILLA_GFX_SHADOW = ((tonumber(ANILLA_GFX_SHADOW) or 0) + 1) % 3
+    end)
+    gfxWidgets.mipBtn = makeCycleBtn("AnillaGfxMipBtn", 1, 2, function()
+      ANILLA_GFX_BASE_MIP = ((tonumber(ANILLA_GFX_BASE_MIP) or 0) + 1) % 2
+    end)
+    gfxWidgets.filterBtn = makeCycleBtn("AnillaGfxFilterBtn", 2, 2, function()
+      ANILLA_GFX_TEX_FILTER = ((tonumber(ANILLA_GFX_TEX_FILTER) or 0) + 1) % 4
+    end)
+    gfxWidgets.texMaxBtn = makeCycleBtn("AnillaGfxTexMaxBtn", 3, 2, function()
+      local cur = tonumber(ANILLA_GFX_TEX_MAX_DIM) or 0
+      if cur == 0 then ANILLA_GFX_TEX_MAX_DIM = 1024
+      elseif cur == 1024 then ANILLA_GFX_TEX_MAX_DIM = 512
+      elseif cur == 512 then ANILLA_GFX_TEX_MAX_DIM = 256
+      else ANILLA_GFX_TEX_MAX_DIM = 0 end
+    end)
+
+    local hintFs = dlg:CreateFontString(nil, "OVERLAY")
+    pcall(function() hintFs:SetFont(fontPath, 11, fontFlags) end)
+    hintFs:SetPoint("BOTTOM", dlg, "BOTTOM", 0, 56)
+    gfxWidgets.hintFs = hintFs
+
+    local resetBtn = CreateFrame("Button", "AnillaGfxResetBtn", dlg, "UIPanelButtonTemplate")
+    resetBtn:SetWidth(124)
+    resetBtn:SetHeight(26)
+    resetBtn:SetPoint("BOTTOMRIGHT", dlg, "BOTTOM", -12, 18)
+    resetBtn:SetText("恢复均衡默认")
+    resetBtn:SetScript("OnClick", function()
+      applyPreset(0.75, 350, 60, 0.7, 0, 0, 0, 0, 0)
+    end)
+
+    local doneBtn = CreateFrame("Button", "AnillaGfxDoneBtn", dlg, "UIPanelButtonTemplate")
+    doneBtn:SetWidth(124)
+    doneBtn:SetHeight(26)
+    doneBtn:SetPoint("BOTTOMLEFT", dlg, "BOTTOM", 12, 18)
+    doneBtn:SetText("完成")
+    doneBtn:SetScript("OnClick", function()
+      dlg:Hide()
+    end)
+
+    refreshGraphicsDialog()
+    dlg:Hide()
+    AnillaGraphicsSettingsFrame = dlg
+    return dlg
+  end
+
+  function ANILLA_SYNC_SETTINGS(sx, sy, slop, inv, perf, rs, fc, fps, pt, cl, sh, mip, fl, td)
     ANILLA_CAM_SENS_X = tonumber(sx) or 1.0
     ANILLA_CAM_SENS_Y = tonumber(sy) or 1.0
     ANILLA_CAM_SLOP = tonumber(slop) or 16
     ANILLA_CAM_INVERT = (inv == 1 or inv == true)
     ANILLA_PERF_ENABLED = (perf == 1 or perf == true)
+    if rs ~= nil then ANILLA_GFX_RENDER_SCALE = tonumber(rs) or 0.75 end
+    if fc ~= nil then ANILLA_GFX_FARCLIP = tonumber(fc) or 350 end
+    if fps ~= nil then ANILLA_GFX_FPS_CAP = tonumber(fps) or 60 end
+    if pt ~= nil then ANILLA_GFX_PARTICLE = tonumber(pt) or 0.7 end
+    if cl ~= nil then ANILLA_GFX_CLUTTER = tonumber(cl) or 0 end
+    if sh ~= nil then ANILLA_GFX_SHADOW = tonumber(sh) or 0 end
+    if mip ~= nil then ANILLA_GFX_BASE_MIP = tonumber(mip) or 0 end
+    if fl ~= nil then ANILLA_GFX_TEX_FILTER = tonumber(fl) or 0 end
+    if td ~= nil then
+      ANILLA_GFX_TEX_MAX_DIM = tonumber(td) or 0
+      if ANILLA_GFX_BOOT_TEX_MAX == nil then
+        ANILLA_GFX_BOOT_TEX_MAX = ANILLA_GFX_TEX_MAX_DIM
+      end
+    end
     refreshPerfUi()
     refreshCameraDialog()
+    refreshGraphicsDialog()
   end
 
-  -- 3c. 在 ESC 菜单 (GameMenuFrame) 中插入三项移动端功能：「编辑 HUD」「视角设置」「性能监控」
+  -- 3c. 在 ESC 菜单 (GameMenuFrame) 中插入四项移动端功能：「编辑 HUD」「视角设置」「画质与性能」「性能监控」
   pcall(function()
     if GameMenuFrame and not GameMenuButtonEditHud then
       local btnEdit = CreateFrame("Button", "GameMenuButtonEditHud", GameMenuFrame, "GameMenuButtonTemplate")
@@ -877,9 +1331,28 @@ if not ANILLA_MOBILE_BOOTED then
           GameMenuFrame:Hide()
         end
         pcall(function()
+          if AnillaGraphicsSettingsFrame then AnillaGraphicsSettingsFrame:Hide() end
           local dlg = ensureCameraSettingsDialog()
           if dlg then
             refreshCameraDialog()
+            dlg:Show()
+          end
+        end)
+      end)
+
+      local btnGfx = CreateFrame("Button", "GameMenuButtonGraphicsSettings", GameMenuFrame, "GameMenuButtonTemplate")
+      btnGfx:SetText("画质与性能")
+      btnGfx:SetScript("OnClick", function()
+        if HideUIPanel then
+          HideUIPanel(GameMenuFrame)
+        else
+          GameMenuFrame:Hide()
+        end
+        pcall(function()
+          if AnillaCameraSettingsFrame then AnillaCameraSettingsFrame:Hide() end
+          local dlg = ensureGraphicsSettingsDialog()
+          if dlg then
+            refreshGraphicsDialog()
             dlg:Show()
           end
         end)
@@ -898,22 +1371,25 @@ if not ANILLA_MOBILE_BOOTED then
         if pt then
           btnEdit:SetPoint(pt, rel, relPt, ox or 0, oy or 0)
           btnCam:SetPoint("TOP", btnEdit, "BOTTOM", 0, -2)
-          btnPerf:SetPoint("TOP", btnCam, "BOTTOM", 0, -2)
+          btnGfx:SetPoint("TOP", btnCam, "BOTTOM", 0, -2)
+          btnPerf:SetPoint("TOP", btnGfx, "BOTTOM", 0, -2)
           anchor:ClearAllPoints()
           anchor:SetPoint("TOP", btnPerf, "BOTTOM", 0, -2)
           local h = GameMenuFrame:GetHeight()
           if h and h > 0 then
-            GameMenuFrame:SetHeight(h + 74)
+            GameMenuFrame:SetHeight(h + 98)
           end
         else
           btnEdit:SetPoint("TOP", GameMenuFrame, "TOP", 0, -130)
           btnCam:SetPoint("TOP", btnEdit, "BOTTOM", 0, -2)
-          btnPerf:SetPoint("TOP", btnCam, "BOTTOM", 0, -2)
+          btnGfx:SetPoint("TOP", btnCam, "BOTTOM", 0, -2)
+          btnPerf:SetPoint("TOP", btnGfx, "BOTTOM", 0, -2)
         end
       else
         btnEdit:SetPoint("TOP", GameMenuFrame, "TOP", 0, -130)
         btnCam:SetPoint("TOP", btnEdit, "BOTTOM", 0, -2)
-        btnPerf:SetPoint("TOP", btnCam, "BOTTOM", 0, -2)
+        btnGfx:SetPoint("TOP", btnCam, "BOTTOM", 0, -2)
+        btnPerf:SetPoint("TOP", btnGfx, "BOTTOM", 0, -2)
       end
 
       if GameMenuFrame.HookScript and not GameMenuFrame.__anillaPerfHook then
@@ -1619,12 +2095,21 @@ if not ANILLA_MOBILE_BOOTED then
     end
 
     out[idx] = string.format(
-      "S|%.2f|%.2f|%d|%d|%d",
+      "S|%.2f|%.2f|%d|%d|%d|%.2f|%.0f|%d|%.1f|%d|%d|%d|%d|%d",
       tonumber(ANILLA_CAM_SENS_X) or 1.0,
       tonumber(ANILLA_CAM_SENS_Y) or 1.0,
       tonumber(ANILLA_CAM_SLOP) or 16,
       ANILLA_CAM_INVERT and 1 or 0,
-      ANILLA_PERF_ENABLED and 1 or 0
+      ANILLA_PERF_ENABLED and 1 or 0,
+      tonumber(ANILLA_GFX_RENDER_SCALE) or 0.75,
+      tonumber(ANILLA_GFX_FARCLIP) or 350,
+      tonumber(ANILLA_GFX_FPS_CAP) or 60,
+      tonumber(ANILLA_GFX_PARTICLE) or 0.7,
+      tonumber(ANILLA_GFX_CLUTTER) or 0,
+      tonumber(ANILLA_GFX_SHADOW) or 0,
+      tonumber(ANILLA_GFX_BASE_MIP) or 0,
+      tonumber(ANILLA_GFX_TEX_FILTER) or 0,
+      tonumber(ANILLA_GFX_TEX_MAX_DIM) or 0
     )
     idx = idx + 1
 
@@ -2205,12 +2690,17 @@ pub(crate) fn drive_mobile_hud_in_dispatch(world: &mut World) {
         return;
     }
 
-    // 0. 首次加载持久化移动端设置（视角灵敏度、滑动距离、性能监控开关）。
+    // 0. 首次加载持久化移动端设置（视角灵敏度、滑动距离、性能监控与画质性能参数），并立即热应用一次。
+    let mut initial_gfx: Option<MobileSettings> = None;
     if let Some(mut snap) = world.get_resource_mut::<MobileHudSnapshot>() {
         if !snap.settings_loaded {
             snap.settings = MobileSettings::load();
             snap.settings_loaded = true;
+            initial_gfx = Some(snap.settings);
         }
+    }
+    if let Some(gfx) = initial_gfx {
+        apply_mobile_graphics_settings(world, gfx);
     }
 
     // 1. 若当前 Lua VM 是新会话（首次进世界或 `/reload`），幂等注入移动端 UI 脚本并回填设置。
@@ -2237,12 +2727,21 @@ pub(crate) fn drive_mobile_hud_in_dispatch(world: &mut World) {
             .map(|s| s.settings)
         {
             let sync_lua = format!(
-                "if ANILLA_SYNC_SETTINGS then ANILLA_SYNC_SETTINGS({:.2},{:.2},{:.0},{},{}) end",
+                "if ANILLA_SYNC_SETTINGS then ANILLA_SYNC_SETTINGS({:.2},{:.2},{:.0},{},{},{:.2},{:.0},{},{:.1},{},{},{},{},{}) end",
                 settings.cam_sens_x,
                 settings.cam_sens_y,
                 settings.cam_slop_px,
                 u8::from(settings.cam_invert_y),
                 u8::from(settings.perf_overlay),
+                settings.gfx_render_scale,
+                settings.gfx_farclip,
+                settings.gfx_fps_cap,
+                settings.gfx_particle_density,
+                settings.gfx_clutter,
+                settings.gfx_shadow,
+                settings.gfx_base_mip,
+                settings.gfx_tex_filter,
+                settings.gfx_tex_max_dim,
             );
             let _ = crate::ui_script::safe_world::lend(world, |s| s.run(&sync_lua));
         }
@@ -2427,9 +2926,13 @@ pub(crate) fn drive_mobile_hud_in_dispatch(world: &mut World) {
         });
         if let Some(Ok(payload)) = polled {
             if !payload.is_empty() {
+                let mut gfx_to_apply: Option<MobileSettings> = None;
                 if let Some(mut snap) = world.get_resource_mut::<MobileHudSnapshot>() {
                     snap.action_polled_at = Some(now);
-                    parse_poll_payload(&payload, &mut snap, ecs_carrying, ecs_has_pet);
+                    gfx_to_apply = parse_poll_payload(&payload, &mut snap, ecs_carrying, ecs_has_pet);
+                }
+                if let Some(gfx) = gfx_to_apply {
+                    apply_mobile_graphics_settings(world, gfx);
                 }
             }
         }
@@ -2487,12 +2990,72 @@ fn escape_lua_string(s: &str) -> String {
     out
 }
 
+/// 将移动端「画质与性能」面板配置实时热应用到引擎 CVar 与草丛系统（仅在首次加载或玩家改值时调用）。
+fn apply_mobile_graphics_settings(world: &mut World, s: MobileSettings) {
+    let events = if let Some(mut cvars) = world.get_resource_mut::<crate::cvars::Cvars>() {
+        cvars.set("renderScale", &format!("{:.2}", s.gfx_render_scale));
+        cvars.set("farclip", &format!("{:.0}", s.gfx_farclip));
+        cvars.set("maxFPS", &s.gfx_fps_cap.to_string());
+        cvars.set(
+            "particleDensity",
+            &format!("{:.1}", s.gfx_particle_density),
+        );
+        cvars.set("extShadowQuality", &s.gfx_shadow.to_string());
+        cvars.set("baseMip", &s.gfx_base_mip.to_string());
+        cvars.set("textureFilteringMode", &s.gfx_tex_filter.to_string());
+        match s.gfx_clutter {
+            0 => {
+                cvars.set("groundEffectDist", "0");
+            }
+            1 => {
+                cvars.set("groundEffectDensity", "24");
+                cvars.set("groundEffectDist", "60");
+            }
+            _ => {
+                cvars.set("groundEffectDensity", "64");
+                cvars.set("groundEffectDist", "95");
+            }
+        }
+        cvars.take_events()
+    } else {
+        Vec::new()
+    };
+    for ev in events {
+        world.trigger(ev);
+    }
+    // 3.3.5a 的 groundEffectDensity 校验拒绝 < 16，直接按档位同步 ClutterConfig.density，
+    // 确保在「关 ↔ 中 ↔ 高」之间反复切换时每次都能立即触发 rescatter_clutter 热生效。
+    let target_clutter_density = match s.gfx_clutter {
+        0 => 0.0_f32,
+        1 => 1.5_f32,
+        _ => 4.0_f32,
+    };
+    if let Some(mut clutter) = world.get_resource_mut::<benilla_world::clutter::ClutterConfig>() {
+        if (clutter.density - target_clutter_density).abs() > 0.01 {
+            clutter.density = target_clutter_density;
+        }
+    }
+    info!(
+        "mobile_hud: applied graphics settings scale={:.2} farclip={:.0} maxFPS={} particle={:.1} clutter={} shadow={} baseMip={} filter={} texMaxDim={}",
+        s.gfx_render_scale,
+        s.gfx_farclip,
+        s.gfx_fps_cap,
+        s.gfx_particle_density,
+        s.gfx_clutter,
+        s.gfx_shadow,
+        s.gfx_base_mip,
+        s.gfx_tex_filter,
+        s.gfx_tex_max_dim,
+    );
+}
+
 fn parse_poll_payload(
     payload: &str,
     snap: &mut MobileHudSnapshot,
     ecs_carrying: bool,
     ecs_has_pet: bool,
-) {
+) -> Option<MobileSettings> {
+    let mut gfx_updated: Option<MobileSettings> = None;
     if snap.action_slots.len() != 66 {
         snap.action_slots.resize(66, MobileActionSlot::default());
     }
@@ -2582,17 +3145,33 @@ fn parse_poll_payload(
                 if let (Some(sx), Some(sy), Some(slop), Some(inv), Some(perf)) =
                     (sx, sy, slop, inv, perf)
                 {
+                    let cur = snap.settings;
                     let next = MobileSettings {
                         cam_sens_x: sx,
                         cam_sens_y: sy,
                         cam_slop_px: slop,
                         cam_invert_y: inv >= 0.5,
                         perf_overlay: perf >= 0.5,
+                        gfx_render_scale: num().unwrap_or(cur.gfx_render_scale),
+                        gfx_farclip: num().unwrap_or(cur.gfx_farclip),
+                        gfx_fps_cap: num().map_or(cur.gfx_fps_cap, |v| v.round().max(0.0) as u32),
+                        gfx_particle_density: num().unwrap_or(cur.gfx_particle_density),
+                        gfx_clutter: num().map_or(cur.gfx_clutter, |v| v.round().max(0.0) as u8),
+                        gfx_shadow: num().map_or(cur.gfx_shadow, |v| v.round().max(0.0) as u8),
+                        gfx_base_mip: num().map_or(cur.gfx_base_mip, |v| v.round().max(0.0) as u8),
+                        gfx_tex_filter: num()
+                            .map_or(cur.gfx_tex_filter, |v| v.round().max(0.0) as u8),
+                        gfx_tex_max_dim: num()
+                            .map_or(cur.gfx_tex_max_dim, |v| v.round().max(0.0) as u32),
                     }
                     .clamped();
                     if snap.settings_loaded && next != snap.settings {
+                        let need_gfx = next.graphics_changed(&snap.settings);
                         snap.settings = next;
                         next.save();
+                        if need_gfx {
+                            gfx_updated = Some(next);
+                        }
                     }
                 }
             }
@@ -2630,6 +3209,7 @@ fn parse_poll_payload(
     }
     snap.has_pet = lua_has_pet;
     snap.pet_portrait_icon = first_pet_tex;
+    gfx_updated
 }
 
 /// 扫描玩家半径 10 码内最近的可交互实体，按优先级决定右下角整合大圆的功能与图标：

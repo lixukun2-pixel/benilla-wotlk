@@ -1,22 +1,26 @@
 ﻿<#
 .SYNOPSIS
-  在 Windows 高配开发机上本地编译 `libanilla_android.so` (arm64-v8a) 并打包调试版 APK。
+  在 Windows 开发机上本地编译 `libanilla_android.so` (arm64-v8a)、剥离调试符号并打包 APK。
 
 .DESCRIPTION
   前置依赖：
   1. Rust (`rustup target add aarch64-linux-android`) 与 `cargo install cargo-ndk`
   2. Android SDK + NDK（通过 Android Studio 或 sdkmanager 安装，设置 ANDROID_HOME / ANDROID_NDK_HOME）
-  3. JDK 17 与 Gradle 8.6+（或直接在 Android Studio 中打开 `android/` 目录构建）
+  3. JDK 17 与 Gradle 8.9+（或直接在 Android Studio 中打开 `android/` 目录构建）
 
 .EXAMPLE
   .\scripts\android\build-apk.ps1
+  .\scripts\android\build-apk.ps1 -BuildType release -Lto thin
   .\scripts\android\build-apk.ps1 -CheckOnly
-  .\scripts\android\build-apk.ps1 -Lto thin -SkipApk
+  .\scripts\android\build-apk.ps1 -NoStrip -SkipApk
 #>
 param(
+    [ValidateSet("debug", "release")]
+    [string]$BuildType = "debug",
     [ValidateSet("off", "thin")]
     [string]$Lto = "off",
     [int]$ApiLevel = 26,
+    [switch]$NoStrip,
     [switch]$CheckOnly,
     [switch]$SkipApk
 )
@@ -50,29 +54,43 @@ if ($CheckOnly) {
     exit 0
 }
 
-# 2. 定位 libc++_shared.so
+# 2. 定位 libc++_shared.so 与 llvm-strip.exe
 $LibCxx = Get-ChildItem -Path (Join-Path $NdkDir "toolchains\llvm\prebuilt") -Recurse -Filter "libc++_shared.so" -ErrorAction SilentlyContinue |
     Where-Object { $_.FullName -match "aarch64-linux-android" } |
     Select-Object -First 1
 if (-not $LibCxx) {
     throw "在 NDK 中未找到 aarch64-linux-android 的 libc++_shared.so：$NdkDir"
 }
+$LlvmStrip = Get-ChildItem -Path (Join-Path $NdkDir "toolchains\llvm\prebuilt") -Recurse -Filter "llvm-strip.exe" -ErrorAction SilentlyContinue |
+    Select-Object -First 1
 
 $JniDir = Join-Path $RootDir "android\app\src\main\jniLibs"
 $AbiDir = Join-Path $JniDir "arm64-v8a"
 New-Item -ItemType Directory -Force -Path $AbiDir | Out-Null
 
-Write-Host "==> NDK:       $NdkDir"
-Write-Host "==> API level: $ApiLevel"
-Write-Host "==> LTO mode:  $Lto (profile: play)"
-Write-Host "==> libc++:    $($LibCxx.FullName)"
+Write-Host "==> Build type: $BuildType"
+Write-Host "==> NDK:        $NdkDir"
+Write-Host "==> API level:  $ApiLevel"
+Write-Host "==> LTO mode:   $Lto (profile: play)"
+Write-Host "==> Strip .so:  $(-not $NoStrip)"
+Write-Host "==> libc++:     $($LibCxx.FullName)"
 
 # 3. 编译 Rust cdylib
 $env:CARGO_PROFILE_PLAY_LTO = $Lto
 cargo ndk --target arm64-v8a --platform $ApiLevel --output-dir $JniDir build --package anilla-android --no-default-features --profile play
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-# 4. 复制 libc++_shared.so
+# 4. 使用 NDK llvm-strip 剥离非导出调试符号（保留全部 JNI / GameActivity 符号）
+$SoPath = Join-Path $AbiDir "libanilla_android.so"
+if (-not $NoStrip -and $LlvmStrip -and (Test-Path $SoPath)) {
+    $BeforeMB = [math]::Round((Get-Item $SoPath).Length / 1MB, 2)
+    & $LlvmStrip.FullName --strip-unneeded $SoPath
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    $AfterMB = [math]::Round((Get-Item $SoPath).Length / 1MB, 2)
+    Write-Host "==> Stripped libanilla_android.so: $BeforeMB MB -> $AfterMB MB"
+}
+
+# 5. 复制 libc++_shared.so
 Copy-Item -Force $LibCxx.FullName (Join-Path $AbiDir "libc++_shared.so")
 Get-ChildItem $AbiDir | Select-Object Name, @{N='SizeMB';E={[math]::Round($_.Length/1MB,2)}} | Format-Table -AutoSize
 
@@ -81,18 +99,26 @@ if ($SkipApk) {
     exit 0
 }
 
-# 5. 使用 Gradle 打包 APK
+# 6. 使用 Gradle 打包 APK
 $GradleCmd = if (Test-Path (Join-Path $RootDir "android\gradlew.bat")) {
     Join-Path $RootDir "android\gradlew.bat"
 } elseif (Get-Command gradle -ErrorAction SilentlyContinue) {
     "gradle"
 } else {
-    throw "未找到 gradle 命令或 android\gradlew.bat。请安装 Gradle 8.6+ 或用 Android Studio 打开 android\ 目录构建。"
+    throw "未找到 gradle 命令或 android\gradlew.bat。请安装 Gradle 8.9+ 或用 Android Studio 打开 android\ 目录构建。"
 }
 
-& $GradleCmd -p (Join-Path $RootDir "android") assembleDebug
+$GradleTask = if ($BuildType -eq "release") { "assembleRelease" } else { "assembleDebug" }
+& $GradleCmd -p (Join-Path $RootDir "android") $GradleTask
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-$ApkPath = Join-Path $RootDir "android\app\build\outputs\apk\debug\app-debug.apk"
+$ApkPath = if ($BuildType -eq "release") {
+    Join-Path $RootDir "android\app\build\outputs\apk\release\app-release.apk"
+} else {
+    Join-Path $RootDir "android\app\build\outputs\apk\debug\app-debug.apk"
+}
 Write-Host "==> APK 构建成功：$ApkPath"
 Get-Item $ApkPath | Select-Object FullName, @{N='SizeMB';E={[math]::Round($_.Length/1MB,2)}} | Format-List
+$Hash = (Get-FileHash -Algorithm SHA256 $ApkPath).Hash.ToLower()
+"$Hash  $(Split-Path $ApkPath -Leaf)" | Set-Content -Encoding ASCII "$ApkPath.sha256"
+Write-Host "==> SHA-256: $Hash"
