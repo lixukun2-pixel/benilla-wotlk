@@ -1,4 +1,4 @@
-//! Procedural 2D overlay touch HUD rendered on its own `Camera2d` (order 3, `RenderLayers::layer(120)`).
+//! Procedural 2D overlay touch HUD rendered on its own `Camera2d` (order 3, `RenderLayers::from_layers(&[120])`).
 //!
 //! Draws strictly above `PlayerUiCamera` (order 1) and the dev egui camera (order 2) using
 //! premultiplied alpha compositing so WoW's gamma-decoded UI and 3D world are untouched.
@@ -69,7 +69,9 @@ fn default_tone(id: HudButtonId) -> ButtonTone {
 }
 
 fn spawn_hud(mut commands: Commands, mut images: ResMut<Assets<Image>>) {
-    let layer = RenderLayers::layer(HUD_RENDER_LAYER);
+    // Use dynamic `from_layers` (not const `RenderLayers::layer`) because layer 120 exceeds
+    // Bevy's inline 64-layer const storage bound while staying well clear of benilla's 0..=62.
+    let layer = RenderLayers::from_layers(&[HUD_RENDER_LAYER]);
 
     // Match `debug_panel::spawn_egui_camera`: `Msaa::Off` to share the 2D target depth texture
     // cleanly, transparent clear, and premultiplied blit over the decoded swapchain.
