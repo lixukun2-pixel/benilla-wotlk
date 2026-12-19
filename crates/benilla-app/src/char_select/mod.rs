@@ -64,7 +64,7 @@ pub struct MobileClientState {
 pub(crate) fn publish_world_live(
     state: Res<State<ClientState>>,
     mut live: ResMut<benilla_world::schedule::WorldLive>,
-    mut mobile: Option<ResMut<MobileClientState>>,
+    mobile: Option<ResMut<MobileClientState>>,
     cover: Option<Res<crate::loading_screen::LoadingScreen>>,
     capture: Option<Res<crate::ui_script::UiKeyboardCapture>>,
     hover: Option<Res<crate::ui_script::PlayerUiHover>>,

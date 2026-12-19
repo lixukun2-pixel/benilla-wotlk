@@ -630,10 +630,10 @@ pub(crate) fn make_chat_panel_image() -> Image {
                 blend_pixel(&mut pixels, w, x, y, 0.05, 0.04, 0.03, 0.94);
             } else if dist_edge < 4 {
                 // 古铜暗金金属斜角（上左高光，下右沉稳暗铜，四角铆钉微亮）。
-                let ridge = if dist_edge == 2 { 1.08 } else { 0.74 };
-                let light = if top_left { 1.06 } else { 0.78 };
-                let rivet = if corner { 1.12 } else { 1.0 };
-                let f = ridge * light * rivet;
+                let ridge: f32 = if dist_edge == 2 { 1.08 } else { 0.74 };
+                let light: f32 = if top_left { 1.06 } else { 0.78 };
+                let rivet: f32 = if corner { 1.12 } else { 1.0 };
+                let f: f32 = ridge * light * rivet;
                 blend_pixel(
                     &mut pixels,
                     w,
@@ -666,7 +666,7 @@ pub(crate) fn make_xp_bar_bg_image() -> Image {
                 blend_pixel(&mut pixels, w, x, y, 0.05, 0.04, 0.03, 0.96);
             } else if dist_edge == 1 || dist_edge == 2 {
                 let top = y < 3;
-                let f = if dist_edge == 1 {
+                let f: f32 = if dist_edge == 1 {
                     if top { 1.05 } else { 0.72 }
                 } else {
                     0.82
