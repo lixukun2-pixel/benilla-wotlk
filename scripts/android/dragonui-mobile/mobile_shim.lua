@@ -93,6 +93,10 @@ end
 
 if addon.defaults and addon.defaults.profile then
     applyMobileDefaults(addon.defaults.profile)
+    -- 手机横屏小地图默认缩放到 0.78，确保完整显示顶部地名栏、日历、时钟与圆形金框且不压右侧齿轮键
+    if type(addon.defaults.profile.minimap) == "table" then
+        addon.defaults.profile.minimap.scale = 0.78
+    end
 end
 
 -- Safe stubs for stripped desktop subsystems (EditorMode / PositionPresets / UIScale / Refresh*).
@@ -169,7 +173,9 @@ end
 local mobileInitFrame = CreateFrame("Frame")
 mobileInitFrame:RegisterEvent("ADDON_LOADED")
 mobileInitFrame:RegisterEvent("PLAYER_LOGIN")
-mobileInitFrame:SetScript("OnEvent", function(_, event, arg1)
+mobileInitFrame:RegisterEvent("ADDON_ACTION_BLOCKED")
+mobileInitFrame:RegisterEvent("ADDON_ACTION_FORBIDDEN")
+mobileInitFrame:SetScript("OnEvent", function(_, event, arg1, arg2)
     if event == "ADDON_LOADED" and arg1 == "DragonUI" then
         ensureRefreshWrapped()
         if addon.db and addon.db.profile then
@@ -179,6 +185,16 @@ mobileInitFrame:SetScript("OnEvent", function(_, event, arg1)
         ensureRefreshWrapped()
         if addon.db and addon.db.profile then
             applyMobileDefaults(addon.db.profile)
+        end
+        if SetCVar then
+            pcall(SetCVar, "taintLog", "1")
+        end
+    elseif event == "ADDON_ACTION_BLOCKED" or event == "ADDON_ACTION_FORBIDDEN" then
+        if DEFAULT_CHAT_FRAME and DEFAULT_CHAT_FRAME.AddMessage then
+            DEFAULT_CHAT_FRAME:AddMessage(string.format(
+                "|cff99ccff[DRWOW诊断]|r %s: %s -> %s",
+                tostring(event), tostring(arg1), tostring(arg2)
+            ))
         end
     end
 end)

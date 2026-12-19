@@ -297,8 +297,47 @@ if (Test-Path $bookAccessPath) {
     $baTxt = $baTxt -replace 'function Book\.ShowActionGrids\(\)', "function Book.ShowActionGrids()`n    if addon.DRWOW_MOBILE then return end"
     $baTxt = $baTxt -replace 'function Book\.HideActionGrids\(\)', "function Book.HideActionGrids()`n    if addon.DRWOW_MOBILE then return end"
     $baTxt = $baTxt -replace 'local keyButton = CreateFrame\("Button", "DragonUI_SpellbookToggle", UIParent, "SecureHandlerClickTemplate"\)\r?\n\s*keyButton:Hide\(\)\r?\n\s*keyButton:RegisterForClicks\("AnyUp"\)\r?\n\s*SecureHandlerSetFrameRef\(keyButton, "root", Book\.root\)\r?\n\s*keyButton:SetAttribute\("_onclick", Book\.SNIPPET\.keys\)\r?\n\s*keyButton\.SpellbookSync = Book\.SyncLoud', "local keyButton = CreateFrame(`"Button`", `"DragonUI_SpellbookToggle`", UIParent)`n    keyButton:Hide()`n    keyButton:RegisterForClicks(`"AnyUp`")`n    keyButton:SetScript(`"OnClick`", function(_, btn) Book.ToggleBook(btn == `"RightButton`") end)"
-    $baTxt = $baTxt -replace 'function Book\.ReclaimBlizzardBook\(\)\r?\n\s*if not enabled\(\) or Book\.Locked\(\) or not SpellBookFrame:IsShown\(\) then return end\r?\n\s*local pet = SpellBookFrame\.bookType == BOOKTYPE_PET\r?\n\s*HideUIPanel\(SpellBookFrame\)\r?\n\s*Book\.OpenBook\(pet\)', "function Book.ReclaimBlizzardBook()`n    if not enabled() or not SpellBookFrame:IsShown() then return end`n    local pet = SpellBookFrame.bookType == BOOKTYPE_PET`n    HideUIPanel(SpellBookFrame)`n    if Book.IsOpen() and ((pet and Book.root:GetAttribute(`"cat`") == Book.PET) or (not pet and Book.root:GetAttribute(`"cat`") ~= Book.PET)) then`n        Book.CloseBook()`n    else`n        Book.OpenBook(pet)`n    end"
+    $baTxt = $baTxt -replace 'function Book\.ReclaimBlizzardBook\(\)\r?\n\s*if not enabled\(\) or Book\.Locked\(\) or not SpellBookFrame:IsShown\(\) then return end\r?\n\s*local pet = SpellBookFrame\.bookType == BOOKTYPE_PET\r?\n\s*HideUIPanel\(SpellBookFrame\)\r?\n\s*Book\.OpenBook\(pet\)', "function Book.ReclaimBlizzardBook()`n    if not enabled() or Book.Locked() or not SpellBookFrame:IsShown() then return end`n    local pet = SpellBookFrame.bookType == BOOKTYPE_PET`n    HideUIPanel(SpellBookFrame)`n    if Book.IsOpen() and ((pet and Book.root:GetAttribute(`"cat`") == Book.PET) or (not pet and Book.root:GetAttribute(`"cat`") ~= Book.PET)) then`n        Book.CloseBook()`n    else`n        Book.OpenBook(pet)`n    end"
     [System.IO.File]::WriteAllText($bookAccessPath, $baTxt, (New-Object System.Text.UTF8Encoding($false)))
+}
+
+# 5d. 清除残留的 SecureHandler* 模板调用（消除登录即报 SecureHandlers.lua:108 与战斗中 ShowUIPanel 触发的「插件导致界面行为失效」）
+$bossLuaPath = Join-Path $duiRoot "modules\unitframes\boss.lua"
+if (Test-Path $bossLuaPath) {
+    $bossTxt = [System.IO.File]::ReadAllText($bossLuaPath)
+    $bossTxt = $bossTxt -replace 'local function CreateSecureBossAnchor\(wrapper, bossFrame, bossIndex\)\r?\n', "local function CreateSecureBossAnchor(wrapper, bossFrame, bossIndex)`n    if addon.DRWOW_MOBILE then`n        local anchor = CreateFrame(`"Frame`", nil, wrapper)`n        anchor:SetAllPoints(wrapper)`n        BossModule.secureAnchors[bossIndex] = anchor`n        return anchor`n    end`n"
+    [System.IO.File]::WriteAllText($bossLuaPath, $bossTxt, (New-Object System.Text.UTF8Encoding($false)))
+}
+
+$clickboxLuaPath = Join-Path $duiRoot "modules\nameplates\features\clickbox.lua"
+if (Test-Path $clickboxLuaPath) {
+    $cbTxt = [System.IO.File]::ReadAllText($clickboxLuaPath)
+    $cbTxt = $cbTxt -replace 'local function EnsureSecureTrigger\(\)\r?\n', "local function EnsureSecureTrigger()`n    if addon.DRWOW_MOBILE then return nil end`n"
+    $cbTxt = $cbTxt -replace 'local function FireSecureResize\(\)\r?\n', "local function FireSecureResize()`n    if addon.DRWOW_MOBILE then return false end`n"
+    $cbTxt = $cbTxt -replace 'local function RequestSecureResize\(plateData\)\r?\n', "local function RequestSecureResize(plateData)`n    if addon.DRWOW_MOBILE then return end`n"
+    $cbTxt = $cbTxt -replace 'local trigger = EnsureSecureTrigger\(\)\r?\n', "local trigger = EnsureSecureTrigger()`n    if not trigger then return false end`n"
+    [System.IO.File]::WriteAllText($clickboxLuaPath, $cbTxt, (New-Object System.Text.UTF8Encoding($false)))
+}
+
+$talentEntryPath = Join-Path $duiRoot "modules\talents\entry_points.lua"
+if (Test-Path $talentEntryPath) {
+    $teTxt = [System.IO.File]::ReadAllText($talentEntryPath)
+    $teTxt = $teTxt -replace 'if not frame or not frame:IsShown\(\) then return end', 'if not frame or not frame:IsShown() or InCombatLockdown() then return end'
+    [System.IO.File]::WriteAllText($talentEntryPath, $teTxt, (New-Object System.Text.UTF8Encoding($false)))
+}
+
+# 5e. 手机端小地图防裁切与编辑 HUD 联动：
+#     - 停止与 DRWOW 的 MinimapCluster TOPRIGHT 锚点抢控制权，让「编辑 HUD」自由拖动小地图；
+#     - 在 MinimapCluster 内部把顶部地名栏与圆形小地图整体向左下平移 (-26, -12)，配合 0.78 默认缩放，确保顶部地名栏、日历、时钟与金圈 100% 完整露在屏内且不压右侧齿轮键。
+$minimapLuaPath = Join-Path $duiRoot "modules\minimap.lua"
+if (Test-Path $minimapLuaPath) {
+    $mmTxt = [System.IO.File]::ReadAllText($minimapLuaPath)
+    $mmTxt = $mmTxt -replace '    MinimapCluster:ClearAllPoints\(\)\r?\n    MinimapCluster:SetPoint\("CENTER", mover, "CENTER", shiftX, clusterLift \+ shiftY\)\r?\n    -- Anchor offsets are read in the map''s own scaled units\.\r?\n    Minimap:ClearAllPoints\(\)\r?\n    Minimap:SetPoint\("CENTER", MinimapCluster, "CENTER", 0, mapOffsetY / blipScale\)', "    if not addon.DRWOW_MOBILE then`n        MinimapCluster:ClearAllPoints()`n        MinimapCluster:SetPoint(`"CENTER`", mover, `"CENTER`", shiftX, clusterLift + shiftY)`n    end`n    -- Anchor offsets are read in the map's own scaled units.`n    local mobShiftX = addon.DRWOW_MOBILE and -26 or 0`n    local mobShiftY = addon.DRWOW_MOBILE and -12 or 0`n    Minimap:ClearAllPoints()`n    Minimap:SetPoint(`"CENTER`", MinimapCluster, `"CENTER`", mobShiftX / blipScale, (mapOffsetY + mobShiftY) / blipScale)"
+    $mmTxt = $mmTxt -replace '    local minimapCluster = MinimapCluster\r?\n    minimapCluster:ClearAllPoints\(\)\r?\n    minimapCluster:SetPoint\("CENTER", frame, "CENTER", 0, clusterLift\)', "    local minimapCluster = MinimapCluster`n    if not addon.DRWOW_MOBILE then`n        minimapCluster:ClearAllPoints()`n        minimapCluster:SetPoint(`"CENTER`", frame, `"CENTER`", 0, clusterLift)`n    end"
+    $mmTxt = $mmTxt -replace 'minimapBorderTop:SetPoint\("TOP", 0, 5\)', 'minimapBorderTop:SetPoint("TOP", addon.DRWOW_MOBILE and -26 or 0, addon.DRWOW_MOBILE and -7 or 5)'
+    $mmTxt = $mmTxt -replace 'minimapFrame:SetPoint\("CENTER", minimapCluster, "CENTER", 0, mapOffsetY\)', 'minimapFrame:SetPoint("CENTER", minimapCluster, "CENTER", addon.DRWOW_MOBILE and -26 or 0, mapOffsetY + (addon.DRWOW_MOBILE and -12 or 0))'
+    $mmTxt = $mmTxt -replace 'if button == "LeftButton" then\r?\n\s*if WorldMapFrame:IsShown\(\) then', "if button == `"LeftButton`" and not InCombatLockdown() then`n                if WorldMapFrame:IsShown() then"
+    [System.IO.File]::WriteAllText($minimapLuaPath, $mmTxt, (New-Object System.Text.UTF8Encoding($false)))
 }
 
 # 6. 静态完整性校验：验证全部 .toc 与 .xml 引用的每一个文件都真实存在
