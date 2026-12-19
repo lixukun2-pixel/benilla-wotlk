@@ -130,6 +130,15 @@ fn prepare_android_environment() {
     ensure_sample_env_file(&env_file);
     load_env_file(&env_file);
 
+    // 若用户已在登录界面「服务器设置」弹窗保存过服务器地址，优先读取持久化配置。
+    let server_host_file = config_dir.join("server-host.txt");
+    if let Ok(saved) = fs::read_to_string(&server_host_file) {
+        let host = saved.trim().trim_start_matches('\u{feff}').trim();
+        if !host.is_empty() {
+            std::env::set_var("WOW_HOST", host);
+        }
+    }
+
     // Resolve the 3.3.5a client install folder unless `android-env.txt` already set one.
     if std::env::var_os("WOW_INSTALL").is_none() && std::env::var_os("WOW_DATA").is_none() {
         if let Some(install_root) = detect_install_root(&root, &wow_dir) {

@@ -89,7 +89,10 @@ pub struct MobileHudSnapshot {
     pub pet_slots: Vec<MobilePetSlot>,
     pub pet_portrait_icon: Option<String>,
     initialized_vm: u64,
+    initialized_glue_vm: u64,
+    last_glue_host: String,
     last_lua_poll: Option<Instant>,
+    last_glue_poll: Option<Instant>,
     last_world_scan: Option<Instant>,
 }
 
@@ -111,7 +114,10 @@ impl Default for MobileHudSnapshot {
             pet_slots: vec![MobilePetSlot::default(); 10],
             pet_portrait_icon: None,
             initialized_vm: 0,
+            initialized_glue_vm: 0,
+            last_glue_host: String::new(),
             last_lua_poll: None,
+            last_glue_poll: None,
             last_world_scan: None,
         }
     }
@@ -538,6 +544,485 @@ if not ANILLA_MOBILE_BOOTED then
   end
 end
 "#;
+
+/// 登录界面（GlueXML）移动端改造脚本：
+/// 1. 清除原版底部「版权所有...」与私服「月下...」两行声明，替换为指定单行声明；
+/// 2. 在右侧「服务条款」按钮正下方新增同风格「服务器设置」按钮；
+/// 3. 点击「服务器设置」弹出魔兽风格配置窗口，支持配置服务器地址并立即热生效 + 持久化保存。
+const MOBILE_GLUE_INIT_LUA: &str = r#"
+if not ANILLA_GLUE_BOOTED then
+  ANILLA_GLUE_BOOTED = true
+  ANILLA_PENDING_SERVER_HOST = nil
+
+  local CUSTOM_NOTICE = "本客户端由DuRuo Li制作，警惕无良倒狗，谁买谁煞笔"
+
+  local function getLoginFont()
+    if AccountLoginVersion and AccountLoginVersion.GetFont then
+      local f, sz, fl = AccountLoginVersion:GetFont()
+      if f and f ~= "" then
+        return f, sz or 13, fl or ""
+      end
+    end
+    if AccountLoginAccountEdit and AccountLoginAccountEdit.GetFont then
+      local f, sz, fl = AccountLoginAccountEdit:GetFont()
+      if f and f ~= "" then
+        return f, sz or 14, fl or ""
+      end
+    end
+    return "Fonts\\ARKai_T.ttf", 13, ""
+  end
+
+  local function isCopyrightOrThirdPartyText(txt)
+    if type(txt) ~= "string" or txt == "" then return false end
+    if txt == CUSTOM_NOTICE then return false end
+    if string.find(txt, "版权", 1, true)
+      or string.find(txt, "版權", 1, true)
+      or string.find(txt, "暴雪", 1, true)
+      or string.find(txt, "保留所有权利", 1, true)
+      or string.find(txt, "月下", 1, true)
+      or string.find(txt, "交流群", 1, true)
+      or string.find(txt, "Copyright", 1, true)
+      or string.find(txt, "Blizzard", 1, true)
+      or string.find(txt, "All Rights Reserved", 1, true)
+    then
+      return true
+    end
+    return false
+  end
+
+  local function scrubCopyrightRegions(frame, depth)
+    if not frame or depth > 3 then return end
+    local name = frame.GetName and frame:GetName() or ""
+    if name == "AnillaServerConfigDialog"
+      or name == "AnillaServerConfigOverlay"
+      or name == "AnillaServerConfigBtn"
+    then
+      return
+    end
+    if frame.GetRegions then
+      local regions = { frame:GetRegions() }
+      for _, r in ipairs(regions) do
+        if r and r.GetObjectType and r:GetObjectType() == "FontString" then
+          local rname = r.GetName and r:GetName() or ""
+          if rname ~= "AnillaLoginNoticeText" and rname ~= "AnillaServerAddrText" then
+            local txt = r.GetText and r:GetText() or ""
+            if isCopyrightOrThirdPartyText(txt) then
+              pcall(function()
+                r:SetText("")
+                r:Hide()
+              end)
+            end
+          end
+        end
+      end
+    end
+    if frame.GetChildren then
+      local children = { frame:GetChildren() }
+      for _, child in ipairs(children) do
+        scrubCopyrightRegions(child, depth + 1)
+      end
+    end
+  end
+
+  local function applyLoginNotice()
+    pcall(function()
+      if not AccountLoginUI then return end
+      scrubCopyrightRegions(AccountLoginUI, 0)
+      if AccountLogin then
+        scrubCopyrightRegions(AccountLogin, 0)
+      end
+      if not AnillaLoginNoticeText then
+        local fs = AccountLoginUI:CreateFontString("AnillaLoginNoticeText", "OVERLAY")
+        local fontPath, _, fontFlags = getLoginFont()
+        pcall(function() fs:SetFont(fontPath, 13, fontFlags) end)
+        fs:SetTextColor(1.0, 0.86, 0.28, 1.0)
+        if fs.SetShadowOffset then fs:SetShadowOffset(1, -1) end
+        if fs.SetShadowColor then fs:SetShadowColor(0, 0, 0, 1) end
+        fs:SetPoint("BOTTOM", AccountLoginUI, "BOTTOM", 0, 14)
+        AnillaLoginNoticeText = fs
+      end
+      AnillaLoginNoticeText:SetText(CUSTOM_NOTICE)
+      AnillaLoginNoticeText:Show()
+    end)
+  end
+
+  local function findTosButton()
+    if AccountLoginTOSButton then
+      return AccountLoginTOSButton
+    end
+    if AccountLoginUI and AccountLoginUI.GetChildren then
+      local children = { AccountLoginUI:GetChildren() }
+      for _, child in ipairs(children) do
+        if child and child.GetObjectType and child:GetObjectType() == "Button" then
+          local cname = child.GetName and child:GetName() or ""
+          local ctxt = child.GetText and child:GetText() or ""
+          if string.find(cname, "TOS", 1, true)
+            or string.find(ctxt, "服务条款", 1, true)
+            or string.find(ctxt, "服務條款", 1, true)
+            or string.find(ctxt, "Terms", 1, true)
+          then
+            return child
+          end
+        end
+      end
+    end
+    return AccountLoginCreditsButton or AccountLoginOptionsButton
+  end
+
+  local function createGlueButton(name, parent, width, height, label)
+    local ok, btn = pcall(CreateFrame, "Button", name, parent, "GlueButtonSmallTemplateBlue")
+    if not ok or not btn then
+      ok, btn = pcall(CreateFrame, "Button", name, parent, "GlueButtonSmallTemplate")
+    end
+    if not ok or not btn then
+      btn = CreateFrame("Button", name, parent)
+      if btn.SetBackdrop then
+        pcall(function()
+          btn:SetBackdrop({
+            bgFile = "Interface\\DialogFrame\\UI-DialogBox-Background-Dark",
+            edgeFile = "Interface\\Tooltips\\UI-Tooltip-Border",
+            tile = true, tileSize = 16, edgeSize = 12,
+            insets = { left = 3, right = 3, top = 3, bottom = 3 },
+          })
+          btn:SetBackdropColor(0.08, 0.22, 0.48, 0.95)
+          btn:SetBackdropBorderColor(0.86, 0.72, 0.34, 1.0)
+        end)
+      end
+      local fs = btn:CreateFontString(nil, "OVERLAY")
+      local fontPath, _, fontFlags = getLoginFont()
+      pcall(function() fs:SetFont(fontPath, 13, fontFlags) end)
+      fs:SetPoint("CENTER", btn, "CENTER", 0, 0)
+      fs:SetTextColor(1.0, 0.88, 0.35, 1.0)
+      btn:SetFontString(fs)
+    end
+    btn:SetWidth(width)
+    btn:SetHeight(height)
+    btn:SetText(label)
+    return btn
+  end
+
+  local function ensureServerConfigDialog()
+    if AnillaServerConfigOverlay then
+      return AnillaServerConfigOverlay
+    end
+    local parent = GlueParent or AccountLoginUI or AccountLogin
+    if not parent then return nil end
+
+    local overlay = CreateFrame("Frame", "AnillaServerConfigOverlay", parent)
+    overlay:SetFrameStrata("DIALOG")
+    overlay:SetAllPoints(parent)
+    overlay:EnableMouse(true)
+    overlay:Hide()
+
+    local dim = overlay:CreateTexture(nil, "BACKGROUND")
+    dim:SetAllPoints(overlay)
+    dim:SetTexture(0, 0, 0, 0.58)
+
+    local dlg = CreateFrame("Frame", "AnillaServerConfigDialog", overlay)
+    dlg:SetFrameStrata("DIALOG")
+    dlg:SetWidth(430)
+    dlg:SetHeight(216)
+    dlg:SetPoint("CENTER", overlay, "CENTER", 0, 42)
+    dlg:EnableMouse(true)
+    if dlg.SetBackdrop then
+      pcall(function()
+        dlg:SetBackdrop({
+          bgFile = "Interface\\DialogFrame\\UI-DialogBox-Background-Dark",
+          edgeFile = "Interface\\DialogFrame\\UI-DialogBox-Border",
+          tile = true, tileSize = 32, edgeSize = 32,
+          insets = { left = 11, right = 12, top = 12, bottom = 11 },
+        })
+        dlg:SetBackdropColor(0.04, 0.08, 0.14, 0.96)
+      end)
+    end
+
+    local fontPath, _, fontFlags = getLoginFont()
+
+    local title = dlg:CreateFontString(nil, "OVERLAY")
+    pcall(function() title:SetFont(fontPath, 16, fontFlags) end)
+    title:SetTextColor(1.0, 0.86, 0.32, 1.0)
+    title:SetPoint("TOP", dlg, "TOP", 0, -22)
+    title:SetText("服务器设置")
+
+    local hint = dlg:CreateFontString(nil, "OVERLAY")
+    pcall(function() hint:SetFont(fontPath, 12, fontFlags) end)
+    hint:SetTextColor(0.85, 0.90, 0.96, 1.0)
+    hint:SetPoint("TOP", title, "BOTTOM", 0, -12)
+    hint:SetText("请输入服务器地址或 IP:端口（默认端口 3724）")
+
+    local edit = CreateFrame("EditBox", "AnillaServerEditBox", dlg)
+    edit:SetWidth(356)
+    edit:SetHeight(34)
+    edit:SetPoint("TOP", hint, "BOTTOM", 0, -14)
+    edit:SetAutoFocus(false)
+    edit:SetMaxLetters(64)
+    pcall(function() edit:SetFont(fontPath, 14, fontFlags) end)
+    edit:SetTextColor(1.0, 1.0, 1.0, 1.0)
+    if edit.SetTextInsets then edit:SetTextInsets(10, 10, 4, 4) end
+    local editBg = edit:CreateTexture(nil, "BACKGROUND")
+    editBg:SetAllPoints(edit)
+    editBg:SetTexture(0.03, 0.08, 0.16, 0.94)
+    if edit.SetBackdrop then
+      pcall(function()
+        edit:SetBackdrop({
+          bgFile = "Interface\\DialogFrame\\UI-DialogBox-Background-Dark",
+          edgeFile = "Interface\\Tooltips\\UI-Tooltip-Border",
+          tile = true, tileSize = 16, edgeSize = 14,
+          insets = { left = 4, right = 4, top = 4, bottom = 4 },
+        })
+        edit:SetBackdropColor(0.03, 0.06, 0.11, 0.95)
+        edit:SetBackdropBorderColor(0.84, 0.70, 0.34, 1.0)
+      end)
+    end
+
+    local errFs = dlg:CreateFontString("AnillaServerErrorText", "OVERLAY")
+    pcall(function() errFs:SetFont(fontPath, 11, fontFlags) end)
+    errFs:SetTextColor(1.0, 0.35, 0.35, 1.0)
+    errFs:SetPoint("TOP", edit, "BOTTOM", 0, -6)
+    errFs:SetText("")
+
+    local function submitServerHost()
+      local raw = edit:GetText() or ""
+      raw = string.gsub(raw, "^%s+", "")
+      raw = string.gsub(raw, "%s+$", "")
+      if raw == "" then
+        errFs:SetText("请输入有效的服务器地址，例：192.168.1.25:3724")
+        return
+      end
+      errFs:SetText("")
+      ANILLA_PENDING_SERVER_HOST = raw
+      edit:ClearFocus()
+      overlay:Hide()
+    end
+
+    edit:SetScript("OnEnterPressed", submitServerHost)
+    edit:SetScript("OnEscapePressed", function(self)
+      self:ClearFocus()
+      overlay:Hide()
+    end)
+
+    local saveBtn = createGlueButton("AnillaServerSaveBtn", dlg, 128, 32, "保存")
+    saveBtn:SetPoint("BOTTOMRIGHT", dlg, "BOTTOM", -12, 22)
+    saveBtn:SetScript("OnClick", submitServerHost)
+
+    local cancelBtn = createGlueButton("AnillaServerCancelBtn", dlg, 128, 32, "取消")
+    cancelBtn:SetPoint("BOTTOMLEFT", dlg, "BOTTOM", 12, 22)
+    cancelBtn:SetScript("OnClick", function()
+      edit:ClearFocus()
+      overlay:Hide()
+    end)
+
+    AnillaServerConfigOverlay = overlay
+    return overlay
+  end
+
+  function ANILLA_UPDATE_SERVER_LABEL(addr)
+    ANILLA_CURRENT_SERVER_HOST = addr or ""
+    pcall(function()
+      if AnillaServerAddrText then
+        AnillaServerAddrText:SetText(addr or "")
+      end
+      if AccountLoginRealmName and AccountLoginRealmName.SetText then
+        AccountLoginRealmName:SetText(addr or "")
+      end
+    end)
+  end
+
+  function ANILLA_SERVER_ERROR(msg)
+    pcall(function()
+      local overlay = ensureServerConfigDialog()
+      if overlay then
+        overlay:Show()
+        if AnillaServerErrorText then
+          AnillaServerErrorText:SetText(msg or "服务器地址格式无效")
+        end
+        if AnillaServerEditBox then
+          AnillaServerEditBox:SetFocus()
+        end
+      end
+    end)
+  end
+
+  local function installServerConfigButton()
+    pcall(function()
+      if not AccountLoginUI or AnillaServerConfigBtn then return end
+      local tos = findTosButton()
+      local w = (tos and tos.GetWidth and tos:GetWidth()) or 132
+      local h = (tos and tos.GetHeight and tos:GetHeight()) or 30
+      if w < 80 then w = 132 end
+      if h < 20 then h = 30 end
+
+      local btn = createGlueButton("AnillaServerConfigBtn", AccountLoginUI, w, h, "服务器设置")
+      if tos then
+        btn:SetPoint("TOP", tos, "BOTTOM", 0, -4)
+      else
+        btn:SetPoint("BOTTOMRIGHT", AccountLoginUI, "BOTTOMRIGHT", -24, 108)
+      end
+      btn:SetScript("OnClick", function()
+        local overlay = ensureServerConfigDialog()
+        if overlay then
+          overlay:Show()
+          if AnillaServerErrorText then
+            AnillaServerErrorText:SetText("")
+          end
+          if AnillaServerEditBox then
+            AnillaServerEditBox:SetText(ANILLA_CURRENT_SERVER_HOST or "")
+            AnillaServerEditBox:SetFocus()
+            if AnillaServerEditBox.HighlightText then
+              AnillaServerEditBox:HighlightText()
+            end
+          end
+        end
+      end)
+
+      -- 把原本在服务条款下方的服务器名（如 yuexia335）挪到「服务器设置」按钮正下方显示当前真实地址
+      if AccountLoginRealmName then
+        pcall(function()
+          AccountLoginRealmName:ClearAllPoints()
+          AccountLoginRealmName:SetPoint("TOP", btn, "BOTTOM", 0, -6)
+          AccountLoginRealmName:SetText(ANILLA_CURRENT_SERVER_HOST or "")
+        end)
+      else
+        local addrFs = AccountLoginUI:CreateFontString("AnillaServerAddrText", "OVERLAY")
+        local fontPath, _, fontFlags = getLoginFont()
+        pcall(function() addrFs:SetFont(fontPath, 11, fontFlags) end)
+        addrFs:SetTextColor(0.95, 0.84, 0.45, 0.92)
+        addrFs:SetPoint("TOP", btn, "BOTTOM", 0, -6)
+        addrFs:SetText(ANILLA_CURRENT_SERVER_HOST or "")
+        AnillaServerAddrText = addrFs
+      end
+    end)
+  end
+
+  applyLoginNotice()
+  installServerConfigButton()
+
+  if AccountLogin and AccountLogin.HookScript and not AccountLogin.__anillaGlueHook then
+    AccountLogin.__anillaGlueHook = true
+    AccountLogin:HookScript("OnShow", function()
+      applyLoginNotice()
+      installServerConfigButton()
+      ANILLA_UPDATE_SERVER_LABEL(ANILLA_CURRENT_SERVER_HOST or "")
+    end)
+  end
+end
+"#;
+
+/// 登录界面（Glue）移动端驱动系统（由 `anilla-android` 注册到 `Update`，桌面端不注册、零影响）：
+/// - 替换底部版权/月下文字为自定义声明；
+/// - 在「服务条款」下方注入「服务器设置」按钮与弹窗；
+/// - 实时接收弹窗保存的新服务器地址，热更新 `Realmlist` + `Config.wtf` + `benilla-config/server-host.txt`。
+pub fn drive_mobile_glue_system(world: &mut World) {
+    if !world.contains_resource::<MobileHudSnapshot>() {
+        return;
+    }
+    let in_world = world
+        .get_resource::<crate::char_select::MobileClientState>()
+        .is_some_and(|m| m.in_world);
+    if in_world {
+        return;
+    }
+
+    let vm_session = world
+        .get_non_send_resource::<benilla_ui::script::UiScript>()
+        .map(|s| s.session())
+        .unwrap_or(0);
+    if vm_session == 0 {
+        return;
+    }
+
+    let need_init = world
+        .get_resource::<MobileHudSnapshot>()
+        .is_some_and(|s| s.initialized_glue_vm != vm_session);
+
+    if need_init {
+        let current_host = world
+            .get_resource::<crate::realmlist::Realmlist>()
+            .map(|r| r.address().to_string())
+            .unwrap_or_default();
+        let escaped_host = escape_lua_string(&current_host);
+        let seed = format!(r#"ANILLA_CURRENT_SERVER_HOST = "{escaped_host}""#);
+        let _ = crate::ui_script::safe_world::lend(world, |s| s.run(&seed));
+        match crate::ui_script::safe_world::lend(world, |s| s.run(MOBILE_GLUE_INIT_LUA)) {
+            Some(Err(e)) => warn!("mobile_hud glue init lua failed: {e}"),
+            Some(Ok(())) => {
+                if let Some(mut snap) = world.get_resource_mut::<MobileHudSnapshot>() {
+                    snap.initialized_glue_vm = vm_session;
+                }
+            }
+            None => {}
+        }
+        return;
+    }
+
+    // 约每 80ms 检查一次玩家是否在「服务器设置」弹窗点了保存。
+    let now = Instant::now();
+    let due = world
+        .get_resource::<MobileHudSnapshot>()
+        .and_then(|s| s.last_glue_poll)
+        .is_none_or(|t| now.duration_since(t).as_millis() >= 80);
+    if !due {
+        return;
+    }
+    if let Some(mut snap) = world.get_resource_mut::<MobileHudSnapshot>() {
+        snap.last_glue_poll = Some(now);
+    }
+
+    // 同步最新真实 Realmlist 地址到登录界面显示（确保读完 Config.wtf / realmlist.wtf 后实时更新）。
+    let live_host = world
+        .get_resource::<crate::realmlist::Realmlist>()
+        .map(|r| r.address().to_string())
+        .unwrap_or_default();
+    let host_changed = world
+        .get_resource::<MobileHudSnapshot>()
+        .is_some_and(|s| s.last_glue_host != live_host);
+    if host_changed {
+        if let Some(mut snap) = world.get_resource_mut::<MobileHudSnapshot>() {
+            snap.last_glue_host = live_host.clone();
+        }
+        let escaped = escape_lua_string(&live_host);
+        let sync_lua = format!(
+            r#"if ANILLA_UPDATE_SERVER_LABEL then ANILLA_UPDATE_SERVER_LABEL("{escaped}") end"#
+        );
+        let _ = crate::ui_script::safe_world::lend(world, |s| s.run(&sync_lua));
+    }
+
+    let pending = crate::ui_script::safe_world::lend(world, |s| {
+        s.eval::<String>(
+            "local v = ANILLA_PENDING_SERVER_HOST; ANILLA_PENDING_SERVER_HOST = nil; return v or ''",
+        )
+    });
+    let Some(Ok(raw)) = pending else {
+        return;
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+
+    match crate::realmlist::normalize(trimmed) {
+        Some(normalized) => {
+            if let Some(mut rl) = world.get_resource_mut::<crate::realmlist::Realmlist>() {
+                rl.set_from_ui(&normalized);
+            }
+            if let Some(dir) = crate::config_dir() {
+                let _ = std::fs::write(dir.join("server-host.txt"), format!("{normalized}\n"));
+            }
+            let escaped = escape_lua_string(&normalized);
+            let update_lua = format!(
+                r#"pcall(SetCVar, "realmList", "{escaped}")
+                   if ANILLA_UPDATE_SERVER_LABEL then ANILLA_UPDATE_SERVER_LABEL("{escaped}") end"#
+            );
+            let _ = crate::ui_script::safe_world::lend(world, |s| s.run(&update_lua));
+            info!("mobile_hud: updated server realmlist from login dialog -> {normalized}");
+        }
+        None => {
+            let _ = crate::ui_script::safe_world::lend(world, |s| {
+                s.run(r#"if ANILLA_SERVER_ERROR then ANILLA_SERVER_ERROR("地址格式无效，例：192.168.1.25:3724") end"#)
+            });
+        }
+    }
+}
 
 /// 在 `bindings::latch_and_dispatch` 末尾执行移动端队列与周期状态轮询。
 ///

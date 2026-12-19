@@ -88,6 +88,12 @@ impl Realmlist {
         }
         self.address = address.to_string();
     }
+
+    /// 由登录界面「服务器设置」弹窗显式保存的地址：解除环境锁定并立即生效，无需重启客户端。
+    pub(crate) fn set_from_ui(&mut self, address: &str) {
+        self.pinned_by_env = false;
+        self.address = address.to_string();
+    }
 }
 
 /// Normalizes typed or pasted text into a `host[:port]`, checking syntax only; reachability

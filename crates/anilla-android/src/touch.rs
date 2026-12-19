@@ -61,7 +61,8 @@ impl Plugin for TouchPlugin {
             .add_systems(
                 PreUpdate,
                 drive_touch_bridge.before(bevy::input::InputSystems),
-            );
+            )
+            .add_systems(Update, benilla_app::mobile_hud::drive_mobile_glue_system);
     }
 }
 
