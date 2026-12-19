@@ -757,6 +757,10 @@ pub(crate) fn latch_and_dispatch(
     for k in stuck {
         release!(k);
     }
+
+    // 释放 SystemState 借用后排空移动端 HUD 队列与周期快照（桌面端无此资源，直接跳过）。
+    crate::ui_script::safe_world::release(p);
+    crate::mobile_hud::drive_mobile_hud_in_dispatch(world);
 }
 
 /// End the frame's binding edges once their readers (the follow cancel after the binding pass,

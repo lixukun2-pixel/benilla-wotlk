@@ -1,12 +1,19 @@
 package com.anilla.wotlk;
 
+import android.Manifest;
 import android.content.Intent;
+import android.content.pm.PackageManager;
 import android.os.Build;
 import android.os.Bundle;
+import android.speech.RecognitionListener;
+import android.speech.RecognizerIntent;
+import android.speech.SpeechRecognizer;
 import android.util.Log;
 import android.view.View;
 import android.view.WindowManager;
 
+import androidx.annotation.NonNull;
+import androidx.core.app.ActivityCompat;
 import androidx.core.content.ContextCompat;
 import androidx.core.view.WindowCompat;
 import androidx.core.view.WindowInsetsCompat;
@@ -18,17 +25,27 @@ import java.io.File;
 import java.io.FileWriter;
 import java.io.IOException;
 import java.text.SimpleDateFormat;
+import java.util.ArrayList;
 import java.util.Date;
 import java.util.Locale;
 
 public class MainActivity extends GameActivity {
     private static final String TAG = "aNillaMainActivity";
+    private static final int REQ_RECORD_AUDIO = 4101;
+    private static final int REQ_VOICE_INTENT = 4102;
+
+    private SpeechRecognizer speechRecognizer;
+    private boolean voiceListening = false;
 
     static {
         // Explicitly load libc++_shared first so Bevy/Oboe/GameActivity symbols resolve on all ROMs.
         System.loadLibrary("c++_shared");
         System.loadLibrary("anilla_android");
     }
+
+    private static native void nativeOnVoiceState(boolean listening);
+
+    private static native void nativeOnVoiceResult(String text);
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -57,6 +74,7 @@ public class MainActivity extends GameActivity {
 
     @Override
     protected void onPause() {
+        stopVoiceRecognitionInternal();
         if (!isFinishing() && !isChangingConfigurations()) {
             startKeepAliveService();
         }
@@ -65,8 +83,193 @@ public class MainActivity extends GameActivity {
 
     @Override
     protected void onDestroy() {
+        destroySpeechRecognizer();
         stopKeepAliveService();
         super.onDestroy();
+    }
+
+    /**
+     * Called from Rust via JNI when the player taps the chat speaker button.
+     * Starts native speech-to-text directly without bringing up the soft keyboard.
+     */
+    public void startVoiceInput() {
+        runOnUiThread(() -> {
+            if (voiceListening) {
+                stopVoiceRecognitionInternal();
+                return;
+            }
+            if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
+                    != PackageManager.PERMISSION_GRANTED) {
+                ActivityCompat.requestPermissions(
+                        this,
+                        new String[]{Manifest.permission.RECORD_AUDIO},
+                        REQ_RECORD_AUDIO
+                );
+                return;
+            }
+            beginVoiceRecognition();
+        });
+    }
+
+    private void beginVoiceRecognition() {
+        Intent intent = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
+        intent.putExtra(
+                RecognizerIntent.EXTRA_LANGUAGE_MODEL,
+                RecognizerIntent.LANGUAGE_MODEL_FREE_FORM
+        );
+        intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE, Locale.getDefault().toLanguageTag());
+        intent.putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1);
+        intent.putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, false);
+
+        if (SpeechRecognizer.isRecognitionAvailable(this)) {
+            try {
+                if (speechRecognizer == null) {
+                    speechRecognizer = SpeechRecognizer.createSpeechRecognizer(this);
+                    speechRecognizer.setRecognitionListener(new RecognitionListener() {
+                        @Override
+                        public void onReadyForSpeech(Bundle params) {
+                            setVoiceListening(true);
+                        }
+
+                        @Override
+                        public void onBeginningOfSpeech() {
+                        }
+
+                        @Override
+                        public void onRmsChanged(float rmsdB) {
+                        }
+
+                        @Override
+                        public void onBufferReceived(byte[] buffer) {
+                        }
+
+                        @Override
+                        public void onEndOfSpeech() {
+                            setVoiceListening(false);
+                        }
+
+                        @Override
+                        public void onError(int error) {
+                            Log.w(TAG, "SpeechRecognizer error code=" + error);
+                            setVoiceListening(false);
+                        }
+
+                        @Override
+                        public void onResults(Bundle results) {
+                            setVoiceListening(false);
+                            if (results == null) {
+                                return;
+                            }
+                            ArrayList<String> matches =
+                                    results.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION);
+                            if (matches != null && !matches.isEmpty()) {
+                                String text = matches.get(0);
+                                if (text != null && !text.trim().isEmpty()) {
+                                    safeNotifyVoiceResult(text.trim());
+                                }
+                            }
+                        }
+
+                        @Override
+                        public void onPartialResults(Bundle partialResults) {
+                        }
+
+                        @Override
+                        public void onEvent(int eventType, Bundle params) {
+                        }
+                    });
+                }
+                setVoiceListening(true);
+                speechRecognizer.startListening(intent);
+                return;
+            } catch (Throwable t) {
+                Log.w(TAG, "Inline SpeechRecognizer failed, trying intent fallback: " + t.getMessage());
+                setVoiceListening(false);
+                destroySpeechRecognizer();
+            }
+        }
+
+        // Fallback for ROMs without inline RecognitionService: system speech activity (still no IME).
+        try {
+            intent.putExtra(RecognizerIntent.EXTRA_PROMPT, "请说话（识别完将直接发送）");
+            setVoiceListening(true);
+            startActivityForResult(intent, REQ_VOICE_INTENT);
+        } catch (Throwable t) {
+            Log.w(TAG, "No Android speech recognition service installed: " + t.getMessage());
+            setVoiceListening(false);
+        }
+    }
+
+    private void stopVoiceRecognitionInternal() {
+        if (speechRecognizer != null && voiceListening) {
+            try {
+                speechRecognizer.stopListening();
+            } catch (Throwable ignored) {
+            }
+        }
+        setVoiceListening(false);
+    }
+
+    private void destroySpeechRecognizer() {
+        if (speechRecognizer != null) {
+            try {
+                speechRecognizer.destroy();
+            } catch (Throwable ignored) {
+            }
+            speechRecognizer = null;
+        }
+        setVoiceListening(false);
+    }
+
+    private void setVoiceListening(boolean active) {
+        if (voiceListening == active) {
+            return;
+        }
+        voiceListening = active;
+        try {
+            nativeOnVoiceState(active);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void safeNotifyVoiceResult(String text) {
+        try {
+            nativeOnVoiceResult(text);
+        } catch (Throwable t) {
+            Log.w(TAG, "nativeOnVoiceResult failed: " + t.getMessage());
+        }
+    }
+
+    @Override
+    public void onRequestPermissionsResult(
+            int requestCode,
+            @NonNull String[] permissions,
+            @NonNull int[] grantResults
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode == REQ_RECORD_AUDIO
+                && grantResults.length > 0
+                && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
+            beginVoiceRecognition();
+        }
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == REQ_VOICE_INTENT) {
+            setVoiceListening(false);
+            if (resultCode == RESULT_OK && data != null) {
+                ArrayList<String> matches =
+                        data.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS);
+                if (matches != null && !matches.isEmpty()) {
+                    String text = matches.get(0);
+                    if (text != null && !text.trim().isEmpty()) {
+                        safeNotifyVoiceResult(text.trim());
+                    }
+                }
+            }
+        }
     }
 
     private void startKeepAliveService() {

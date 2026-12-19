@@ -86,6 +86,7 @@ mod local_state;
 mod locale_names;
 mod login;
 mod minimap;
+pub mod mobile_hud;
 mod model_frame;
 mod nameplates;
 mod names;
@@ -252,6 +253,10 @@ pub use bevy::app::AppExit;
 pub use benilla_protocol::{messages::ObjectType, ObjectFields};
 pub use bindings::SynthBindings;
 pub use char_select::MobileClientState;
+pub use mobile_hud::{
+    MobileActionSlot, MobileContextKind, MobileHudSnapshot, MobilePetSlot, MobileUiQueue,
+    StockFrameLayout,
+};
 pub use net::Objects;
 pub use target::Interact;
 

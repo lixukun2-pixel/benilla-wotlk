@@ -10,4 +10,7 @@ pub mod layout;
 
 pub use gamepad::{GamepadMapper, PadAction, PadButton, PadLayer, PadSnapshot};
 pub use gesture::{ClientSnapshot, MouseBtn, StickVisual, TouchAction, TouchEventPhase, TouchRouter};
-pub use layout::{ButtonSpec, ButtonTone, HudButtonId, HudMode, Point, SafeInsets};
+pub use layout::{
+    ButtonSpec, ButtonTone, EditBoxSpec, HudButtonId, HudGroup, HudLayout, HudMode, HudOffsets,
+    Point, Rect, SafeInsets, StickGeometry,
+};

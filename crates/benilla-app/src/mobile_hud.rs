@@ -1,0 +1,1054 @@
+//! 移动端触控 HUD 引擎接缝（只读快照 + Lua/交互命令队列）。
+//!
+//! - 桌面端不插入 [`MobileHudSnapshot`] / [`MobileUiQueue`] 资源时本模块全程零开销、零行为变更。
+//! - 复用 [`crate::bindings::latch_and_dispatch`] 独占系统末尾执行，不新增任何 `Update` 系统，
+//!   完整保持 `game_loop` 槽位审计与 3.3.5a 原版管线纯净。
+
+use std::time::Instant;
+
+use bevy::prelude::*;
+
+use crate::net::{Guid, NetEntity, ObjectStore, SelfPlayer};
+use crate::target::cursor_mode::npc_flags;
+use crate::target::{Interact, Selection};
+use crate::ui_pet::PetBar;
+use crate::ui_quest::QuestStatuses;
+use crate::ui_script::CursorPayloadHeld;
+
+/// 移动端整合大圆（右下主按钮）自动识别的情境交互类型。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum MobileContextKind {
+    #[default]
+    Attack,
+    Loot,
+    Gear,
+    Repair,
+    Buy,
+    Speak,
+    Quest,
+    QuestTurnIn,
+    Trainer,
+    Taxi,
+    Innkeeper,
+    Mail,
+}
+
+/// 单个动作条槽位只读状态（支持第 1~5 条 60 格 + 第 6 条前 6 格 = 共 66 格）。
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MobileActionSlot {
+    pub texture: Option<String>,
+    pub usable: bool,
+    pub on_cooldown: bool,
+    pub active: bool,
+    pub count: u32,
+}
+
+/// 单个宠物动作条槽位只读状态（3.3.5a 固定 10 格）。
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MobilePetSlot {
+    pub texture: Option<String>,
+    pub active: bool,
+    pub autocast_allowed: bool,
+    pub autocast_enabled: bool,
+    pub usable: bool,
+    pub on_cooldown: bool,
+}
+
+/// 同步原版 WoW 框体位置与聊天区尺寸的参数包（以 900p 基准逻辑像素表示）。
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct StockFrameLayout {
+    pub screen_w: f32,
+    pub screen_h: f32,
+    pub player_dx: f32,
+    pub player_dy: f32,
+    pub target_dx: f32,
+    pub target_dy: f32,
+    pub minimap_dx: f32,
+    pub minimap_dy: f32,
+    pub chat_x: f32,
+    pub chat_y: f32,
+    pub chat_w: f32,
+    pub chat_h: f32,
+}
+
+/// 每帧/周期同步给 `anilla-android` 触控 HUD 的只读客户端快照。
+#[derive(Resource, Clone, Debug)]
+pub struct MobileHudSnapshot {
+    pub has_target: bool,
+    pub target_hostile_alive: bool,
+    pub cursor_carrying: bool,
+    pub has_pet: bool,
+    pub faction_horde: bool,
+    pub edit_hud_requested: bool,
+    pub context_kind: MobileContextKind,
+    pub context_entity: Option<Entity>,
+    pub auto_attack_icon: Option<String>,
+    pub xp_ratio: f32,
+    pub xp_rested: bool,
+    pub action_slots: Vec<MobileActionSlot>,
+    pub pet_slots: Vec<MobilePetSlot>,
+    pub pet_portrait_icon: Option<String>,
+    initialized_vm: u64,
+    last_lua_poll: Option<Instant>,
+    last_world_scan: Option<Instant>,
+}
+
+impl Default for MobileHudSnapshot {
+    fn default() -> Self {
+        Self {
+            has_target: false,
+            target_hostile_alive: false,
+            cursor_carrying: false,
+            has_pet: false,
+            faction_horde: false,
+            edit_hud_requested: false,
+            context_kind: MobileContextKind::Attack,
+            context_entity: None,
+            auto_attack_icon: None,
+            xp_ratio: 0.0,
+            xp_rested: false,
+            action_slots: vec![MobileActionSlot::default(); 66],
+            pet_slots: vec![MobilePetSlot::default(); 10],
+            pet_portrait_icon: None,
+            initialized_vm: 0,
+            last_lua_poll: None,
+            last_world_scan: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+enum MobileUiOp {
+    UseAction(u8),
+    PlaceAction(u8),
+    PickupAction(u8),
+    CastPet(u8),
+    TogglePetAutocast(u8),
+    SelectPet,
+    TriggerContextMain,
+    FocusChatInput,
+    SendVoiceChat(String),
+    SyncStockFrames(StockFrameLayout),
+    SetEditModeVisual(bool),
+}
+
+/// 移动端 HUD 发往引擎执行的操作队列（在 `bindings::latch_and_dispatch` 同帧排空）。
+#[derive(Resource, Default)]
+pub struct MobileUiQueue {
+    ops: Vec<MobileUiOp>,
+    last_stock_layout: Option<StockFrameLayout>,
+}
+
+impl MobileUiQueue {
+    pub fn use_action_slot(&mut self, slot: u8) {
+        self.ops.push(MobileUiOp::UseAction(slot));
+    }
+
+    pub fn place_action_slot(&mut self, slot: u8) {
+        self.ops.push(MobileUiOp::PlaceAction(slot));
+    }
+
+    pub fn pickup_action_slot(&mut self, slot: u8) {
+        self.ops.push(MobileUiOp::PickupAction(slot));
+    }
+
+    pub fn cast_pet_slot(&mut self, slot: u8) {
+        self.ops.push(MobileUiOp::CastPet(slot));
+    }
+
+    pub fn toggle_pet_autocast(&mut self, slot: u8) {
+        self.ops.push(MobileUiOp::TogglePetAutocast(slot));
+    }
+
+    pub fn select_pet(&mut self) {
+        self.ops.push(MobileUiOp::SelectPet);
+    }
+
+    pub fn trigger_context_main(&mut self) {
+        self.ops.push(MobileUiOp::TriggerContextMain);
+    }
+
+    pub fn focus_chat_input(&mut self) {
+        self.ops.push(MobileUiOp::FocusChatInput);
+    }
+
+    pub fn send_voice_chat(&mut self, text: String) {
+        if !text.trim().is_empty() {
+            self.ops.push(MobileUiOp::SendVoiceChat(text));
+        }
+    }
+
+    pub fn sync_stock_frames(&mut self, layout: StockFrameLayout) {
+        self.last_stock_layout = Some(layout);
+        self.ops.push(MobileUiOp::SyncStockFrames(layout));
+    }
+
+    pub fn set_edit_mode_visual(&mut self, editing: bool) {
+        self.ops.push(MobileUiOp::SetEditModeVisual(editing));
+    }
+}
+
+/// 移动端初始化 Lua 补丁（进世界或 `/reload` 后每个新 VM 幂等执行一次）：
+/// 1. 隐藏原版底部动作条 / 微型菜单 / 背包 / 狮鹫 / 原版宠物条 / 原版经验条；
+/// 2. 去除大地图两边黑屏（隐藏 `BlackoutWorld`），居中叠在现有游戏画面上，并支持点小地图开关大地图；
+/// 3. 在 ESC 主菜单 (`GameMenuFrame`) 新增一行「编辑 HUD」按钮；
+/// 4. 提供原版框体偏移同步函数 `ANILLA_APPLY_STOCK_OFFSETS`、编辑态目标框显隐函数与无软键盘语音直发函数。
+const MOBILE_INIT_LUA: &str = r#"
+if not ANILLA_MOBILE_BOOTED then
+  ANILLA_MOBILE_BOOTED = true
+  ANILLA_EDIT_HUD_REQUESTED = false
+  ANILLA_EDIT_MODE = false
+
+  local function safeHide(f)
+    if not f then return end
+    pcall(function()
+      f:Hide()
+      f:SetAlpha(0)
+      if f.EnableMouse then f:EnableMouse(false) end
+      if not f.__anillaHiddenHook then
+        f.__anillaHiddenHook = true
+        if f.HookScript then
+          f:HookScript("OnShow", function(self)
+            self:Hide()
+          end)
+        end
+      end
+    end)
+  end
+
+  -- 1. 隐藏原版底部动作条、微型菜单、背包栏、狮鹫、原版宠物条与经验条
+  local hideNames = {
+    "MainMenuBar",
+    "MainMenuBarArtFrame",
+    "MainMenuBarLeftEndCap",
+    "MainMenuBarRightEndCap",
+    "MainMenuBarBackpackButton",
+    "CharacterBag0Slot",
+    "CharacterBag1Slot",
+    "CharacterBag2Slot",
+    "CharacterBag3Slot",
+    "KeyRingButton",
+    "MainMenuExpBar",
+    "ReputationWatchBar",
+    "ExhaustionTick",
+    "PetActionBarFrame",
+    "ShapeshiftBarFrame",
+    "PossessBarFrame",
+    "BonusActionBarFrame",
+    "VehicleMenuBar",
+    "MultiBarBottomLeft",
+    "MultiBarBottomRight",
+  }
+  for _, name in ipairs(hideNames) do
+    safeHide(_G[name])
+  end
+
+  -- 2. 大地图无黑屏叠加模式（隐藏 BlackoutWorld，居中缩小叠在现有 3D 游戏内容上）
+  local function styleWorldMapOverlay()
+    pcall(function()
+      if BlackoutWorld then
+        BlackoutWorld:Hide()
+        BlackoutWorld:SetAlpha(0)
+        if BlackoutWorld.EnableMouse then BlackoutWorld:EnableMouse(false) end
+      end
+      if WorldMapFrame then
+        if WORLDMAP_SETTINGS then
+          WORLDMAP_SETTINGS.size = WORLDMAP_WINDOWED_SIZE or 2
+        end
+        if WorldMap_ToggleSizeDown and WORLDMAP_FULLMAP_SIZE and WORLDMAP_SETTINGS and WORLDMAP_SETTINGS.size == WORLDMAP_FULLMAP_SIZE then
+          pcall(WorldMap_ToggleSizeDown)
+        end
+        if UIParent then
+          WorldMapFrame:SetScale(0.72)
+          WorldMapFrame:ClearAllPoints()
+          WorldMapFrame:SetPoint("CENTER", UIParent, "CENTER", 0, 12)
+        end
+      end
+    end)
+  end
+  if WorldMapFrame and WorldMapFrame.HookScript and not WorldMapFrame.__anillaMapHook then
+    WorldMapFrame.__anillaMapHook = true
+    WorldMapFrame:HookScript("OnShow", styleWorldMapOverlay)
+  end
+  if BlackoutWorld and BlackoutWorld.HookScript and not BlackoutWorld.__anillaNoBlackout then
+    BlackoutWorld.__anillaNoBlackout = true
+    BlackoutWorld:HookScript("OnShow", function(self)
+      self:Hide()
+      self:SetAlpha(0)
+    end)
+  end
+
+  -- 点击小地图圆面直接开关无黑屏大地图
+  if Minimap and Minimap.HookScript and not Minimap.__anillaMapClick then
+    Minimap.__anillaMapClick = true
+    Minimap:HookScript("OnMouseUp", function(_, btn)
+      if ANILLA_EDIT_MODE then return end
+      if btn and btn ~= "LeftButton" then return end
+      pcall(function()
+        if WorldMapFrame then
+          if WorldMapFrame:IsShown() then
+            if HideUIPanel then HideUIPanel(WorldMapFrame) else WorldMapFrame:Hide() end
+          else
+            if ShowUIPanel then ShowUIPanel(WorldMapFrame) else WorldMapFrame:Show() end
+            styleWorldMapOverlay()
+          end
+        elseif ToggleWorldMap then
+          ToggleWorldMap()
+        end
+      end)
+    end)
+  end
+
+  -- 3. 在 ESC 菜单 (GameMenuFrame) 中插入一行「编辑 HUD」
+  pcall(function()
+    if GameMenuFrame and not GameMenuButtonEditHud then
+      local btn = CreateFrame("Button", "GameMenuButtonEditHud", GameMenuFrame, "GameMenuButtonTemplate")
+      btn:SetText("编辑 HUD")
+      btn:SetScript("OnClick", function()
+        ANILLA_EDIT_HUD_REQUESTED = true
+        if HideUIPanel then
+          HideUIPanel(GameMenuFrame)
+        else
+          GameMenuFrame:Hide()
+        end
+      end)
+      local anchor = GameMenuButtonKeybindings or GameMenuButtonUIOptions or GameMenuButtonOptions
+      if anchor then
+        local pt, rel, relPt, ox, oy = anchor:GetPoint(1)
+        if pt then
+          btn:SetPoint(pt, rel, relPt, ox or 0, oy or 0)
+          anchor:ClearAllPoints()
+          anchor:SetPoint("TOP", btn, "BOTTOM", 0, -2)
+          local h = GameMenuFrame:GetHeight()
+          if h and h > 0 then
+            GameMenuFrame:SetHeight(h + 26)
+          end
+        else
+          btn:SetPoint("TOP", GameMenuFrame, "TOP", 0, -140)
+        end
+      else
+        btn:SetPoint("TOP", GameMenuFrame, "TOP", 0, -140)
+      end
+    end
+  end)
+
+  -- 4. 原版框体偏移与底中聊天区同步函数（供编辑 HUD 与聊天展开收起调用）
+  function ANILLA_APPLY_STOCK_OFFSETS(sw, sh, px, py, tx, ty, mx, my, cx, cy, cw, ch)
+    pcall(function()
+      if not UIParent or not sh or sh <= 1 then return end
+      local uiW = UIParent:GetWidth() or 1024
+      local uiH = UIParent:GetHeight() or 768
+      local sx = uiW / sw
+      local sy = uiH / sh
+
+      if PlayerFrame then
+        PlayerFrame:SetUserPlaced(true)
+        PlayerFrame:ClearAllPoints()
+        PlayerFrame:SetPoint("TOPLEFT", UIParent, "TOPLEFT", -19 + px * sx, -4 - py * sy)
+      end
+      if TargetFrame then
+        TargetFrame:SetUserPlaced(true)
+        TargetFrame:ClearAllPoints()
+        TargetFrame:SetPoint("TOPLEFT", UIParent, "TOPLEFT", 250 + tx * sx, -4 - ty * sy)
+      end
+      if MinimapCluster then
+        MinimapCluster:SetUserPlaced(true)
+        MinimapCluster:ClearAllPoints()
+        MinimapCluster:SetPoint("TOPRIGHT", UIParent, "TOPRIGHT", mx * sx, -my * sy)
+      end
+      if ChatFrame1 then
+        ChatFrame1:SetUserPlaced(true)
+        if ChatFrame1.SetClampedToScreen then ChatFrame1:SetClampedToScreen(true) end
+        local leftUi = cx * sx
+        local bottomUi = (sh - (cy + ch)) * sy
+        local wUi = math.max(180, cw * sx)
+        local hUi = math.max(62, (ch - 26) * sy)
+        ChatFrame1:ClearAllPoints()
+        ChatFrame1:SetPoint("BOTTOMLEFT", UIParent, "BOTTOMLEFT", leftUi, bottomUi)
+        ChatFrame1:SetWidth(wUi)
+        ChatFrame1:SetHeight(hUi)
+        if ChatFrameMenuButton then ChatFrameMenuButton:Hide() end
+        if ChatFrame1UpButton then ChatFrame1UpButton:Hide() end
+        if ChatFrame1DownButton then ChatFrame1DownButton:Hide() end
+        if ChatFrame1BottomButton then ChatFrame1BottomButton:Hide() end
+      end
+      local eb = ChatFrame1EditBox or ChatFrameEditBox
+      if eb then
+        eb:ClearAllPoints()
+        eb:SetPoint("CENTER", UIParent, "CENTER", 0, 96)
+        eb:SetWidth(math.min(540, uiW * 0.56))
+      end
+    end)
+  end
+
+  -- 编辑态临时展示目标框体（无目标时也可拖动调整位置），退出编辑自动复原
+  function ANILLA_SET_EDIT_MODE(editing)
+    ANILLA_EDIT_MODE = editing and true or false
+    pcall(function()
+      if not TargetFrame then return end
+      if editing then
+        if not TargetFrame:IsShown() then
+          TargetFrame.__anillaEditPreview = true
+          TargetFrame:Show()
+          TargetFrame:SetAlpha(0.78)
+        end
+      else
+        if TargetFrame.__anillaEditPreview then
+          TargetFrame.__anillaEditPreview = nil
+          TargetFrame:SetAlpha(1.0)
+          if not UnitExists("target") then
+            TargetFrame:Hide()
+          end
+        end
+      end
+    end)
+  end
+
+  -- 5. 无软键盘语音转文字直接发送到当前活跃聊天频道
+  function ANILLA_SEND_VOICE_CHAT(msg)
+    if not msg or msg == "" then return end
+    pcall(function()
+      local eb = ChatFrame1EditBox or ChatFrameEditBox
+      local chatType = "SAY"
+      local target = nil
+      if eb and eb.GetAttribute then
+        local t = eb:GetAttribute("chatType")
+        if type(t) == "string" and t ~= "" then
+          chatType = t
+        end
+        if chatType == "WHISPER" then
+          target = eb:GetAttribute("tellTarget")
+          if not target or target == "" then chatType = "SAY" end
+        elseif chatType == "CHANNEL" then
+          target = eb:GetAttribute("channelTarget")
+          if not target then chatType = "SAY" end
+        end
+      end
+      if SendChatMessage then
+        SendChatMessage(msg, chatType, nil, target)
+      end
+    end)
+  end
+
+  -- 点击底中聊天区打字气泡时打开并聚焦输入框
+  function ANILLA_FOCUS_CHAT()
+    pcall(function()
+      if ChatFrame_OpenChat then
+        ChatFrame_OpenChat("")
+      else
+        local eb = ChatFrame1EditBox or ChatFrameEditBox
+        if eb then
+          eb:Show()
+          eb:SetFocus()
+        end
+      end
+    end)
+  end
+
+  -- 单次轻量轮询函数：一次性打包动作条(1..66)、宠物条(1..10)、经验、自动攻击图标、阵营、光标与编辑标志
+  function ANILLA_POLL_HUD()
+    local out = {}
+    local faction = select(1, UnitFactionGroup("player")) or ""
+    local curKind = GetCursorInfo and GetCursorInfo() or nil
+    local carrying = (CursorHasItem and CursorHasItem())
+      or (CursorHasSpell and CursorHasSpell())
+      or (CursorHasMacro and CursorHasMacro())
+      or (curKind ~= nil)
+    local xp = UnitXP and UnitXP("player") or 0
+    local xpMax = UnitXPMax and UnitXPMax("player") or 1
+    if xpMax <= 0 then xpMax = 1 end
+    local rested = (GetXPExhaustion and (GetXPExhaustion() or 0) > 0) and 1 or 0
+    local editReq = ANILLA_EDIT_HUD_REQUESTED and 1 or 0
+    ANILLA_EDIT_HUD_REQUESTED = false
+
+    local _, classFile = UnitClass("player")
+    local atkTex = ""
+    if classFile == "HUNTER" and GetInventoryItemTexture then
+      atkTex = GetInventoryItemTexture("player", 18) or ""
+    end
+    if atkTex == "" and GetInventoryItemTexture then
+      atkTex = GetInventoryItemTexture("player", 16) or ""
+    end
+    if atkTex == "" then
+      atkTex = "Interface\\Icons\\INV_Sword_04"
+    end
+
+    out[1] = string.format(
+      "H|%d|%d|%.4f|%d|%d|%s",
+      (faction == "Horde") and 1 or 0,
+      carrying and 1 or 0,
+      xp / xpMax,
+      rested,
+      editReq,
+      atkTex
+    )
+
+    local now = GetTime and GetTime() or 0
+    local idx = 2
+    for slot = 1, 66 do
+      local tex = GetActionTexture and GetActionTexture(slot) or nil
+      if tex and tex ~= "" then
+        local usable = IsUsableAction and IsUsableAction(slot)
+        local start, dur, enable = 0, 0, 1
+        if GetActionCooldown then
+          start, dur, enable = GetActionCooldown(slot)
+        end
+        local onCd = (enable == 1 and dur and dur > 1.5 and start and (start + dur - now) > 0.05) and 1 or 0
+        local act = ((IsCurrentAction and IsCurrentAction(slot)) or (IsAutoRepeatAction and IsAutoRepeatAction(slot))) and 1 or 0
+        local cnt = GetActionCount and GetActionCount(slot) or 0
+        out[idx] = string.format("A|%d|%s|%d|%d|%d|%d", slot, tex, usable and 1 or 0, onCd, act, cnt)
+        idx = idx + 1
+      end
+    end
+
+    local hasPet = (HasPetUI and HasPetUI()) and true or false
+    if hasPet then
+      out[idx] = "P|1"
+      idx = idx + 1
+      for p = 1, 10 do
+        local name, _, tex, isToken, isActive, autoAllowed, autoEnabled = GetPetActionInfo(p)
+        if tex and tex ~= "" then
+          if isToken and _G[tex] then
+            tex = _G[tex]
+          end
+          local usable = GetPetActionSlotUsable and GetPetActionSlotUsable(p)
+          local start, dur, enable = 0, 0, 1
+          if GetPetActionCooldown then
+            start, dur, enable = GetPetActionCooldown(p)
+          end
+          local onCd = (enable == 1 and dur and dur > 1.5 and start and (start + dur - now) > 0.05) and 1 or 0
+          out[idx] = string.format(
+            "T|%d|%s|%d|%d|%d|%d|%d",
+            p,
+            tostring(tex),
+            isActive and 1 or 0,
+            autoAllowed and 1 or 0,
+            autoEnabled and 1 or 0,
+            (usable == nil or usable) and 1 or 0,
+            onCd
+          )
+          idx = idx + 1
+        end
+      end
+    else
+      out[idx] = "P|0"
+    end
+
+    return table.concat(out, "\n")
+  end
+end
+"#;
+
+/// 在 `bindings::latch_and_dispatch` 末尾执行移动端队列与周期状态轮询。
+///
+/// 桌面端没有注册 [`MobileHudSnapshot`] / [`MobileUiQueue`] 资源时会立即返回，零开销。
+pub(crate) fn drive_mobile_hud_in_dispatch(world: &mut World) {
+    if !world.contains_resource::<MobileHudSnapshot>()
+        || !world.contains_resource::<MobileUiQueue>()
+    {
+        return;
+    }
+
+    let in_world = world
+        .get_resource::<crate::char_select::MobileClientState>()
+        .is_some_and(|m| m.in_world && !m.loading);
+    if !in_world {
+        if let Some(mut snap) = world.get_resource_mut::<MobileHudSnapshot>() {
+            snap.has_target = false;
+            snap.cursor_carrying = false;
+            snap.has_pet = false;
+            snap.edit_hud_requested = false;
+            snap.context_kind = MobileContextKind::Attack;
+            snap.context_entity = None;
+        }
+        return;
+    }
+
+    // 1. 若当前 Lua VM 是新会话（首次进世界或 `/reload`），幂等注入移动端 UI 脚本。
+    let vm_session = world
+        .get_non_send_resource::<benilla_ui::script::UiScript>()
+        .map(|s| s.session())
+        .unwrap_or(0);
+    let need_init = vm_session != 0
+        && world
+            .get_resource::<MobileHudSnapshot>()
+            .is_some_and(|s| s.initialized_vm != vm_session);
+
+    if need_init {
+        if let Some(Err(e)) =
+            crate::ui_script::safe_world::lend(world, |s| s.run(MOBILE_INIT_LUA))
+        {
+            warn!("mobile_hud init lua failed: {e}");
+        } else if let Some(mut snap) = world.get_resource_mut::<MobileHudSnapshot>() {
+            snap.initialized_vm = vm_session;
+        }
+        // 新 VM 挂载完毕后立即重放上一次缓存的原版框体偏移。
+        let cached_layout = world
+            .get_resource::<MobileUiQueue>()
+            .and_then(|q| q.last_stock_layout);
+        if let Some(lay) = cached_layout {
+            apply_stock_frames_lua(world, lay);
+        }
+    }
+
+    // 2. 消费移动端队列中的全部指令（UseAction / PlaceAction / PickupAction / Pet / Interact / 语音直发）。
+    let ops = world
+        .get_resource_mut::<MobileUiQueue>()
+        .map(|mut q| std::mem::take(&mut q.ops))
+        .unwrap_or_default();
+
+    for op in ops {
+        match op {
+            MobileUiOp::UseAction(slot) if (1..=120).contains(&slot) => {
+                let code = format!("pcall(UseAction, {slot})");
+                let _ = crate::ui_script::safe_world::lend(world, |s| s.run(&code));
+            }
+            MobileUiOp::PlaceAction(slot) if (1..=120).contains(&slot) => {
+                let code = format!("pcall(PlaceAction, {slot})");
+                let _ = crate::ui_script::safe_world::lend(world, |s| s.run(&code));
+            }
+            MobileUiOp::PickupAction(slot) if (1..=120).contains(&slot) => {
+                let code = format!("pcall(PickupAction, {slot})");
+                let _ = crate::ui_script::safe_world::lend(world, |s| s.run(&code));
+            }
+            MobileUiOp::CastPet(slot) if (1..=10).contains(&slot) => {
+                let code = format!("pcall(CastPetAction, {slot})");
+                let _ = crate::ui_script::safe_world::lend(world, |s| s.run(&code));
+            }
+            MobileUiOp::TogglePetAutocast(slot) if (1..=10).contains(&slot) => {
+                let code = format!("pcall(TogglePetAutocast, {slot})");
+                let _ = crate::ui_script::safe_world::lend(world, |s| s.run(&code));
+            }
+            MobileUiOp::SelectPet => {
+                let _ = crate::ui_script::safe_world::lend(world, |s| {
+                    s.run(r#"pcall(TargetUnit, "pet")"#)
+                });
+            }
+            MobileUiOp::TriggerContextMain => {
+                let (kind, entity) = world
+                    .get_resource::<MobileHudSnapshot>()
+                    .map(|s| (s.context_kind, s.context_entity))
+                    .unwrap_or((MobileContextKind::Attack, None));
+                if kind != MobileContextKind::Attack {
+                    if let Some(ent) = entity {
+                        world.write_message(Interact(ent));
+                        continue;
+                    }
+                }
+                // 默认/战斗态：触发玩家自动攻击（猎人优先尝试自动射击，其余职业走 AttackTarget）。
+                let _ = crate::ui_script::safe_world::lend(world, |s| {
+                    s.run(
+                        r#"pcall(function()
+                            local _, cls = UnitClass("player")
+                            if cls == "HUNTER" and CastSpellByName and UnitExists("target") and UnitCanAttack("player", "target") then
+                                CastSpellByName("Auto Shot")
+                            end
+                            if AttackTarget then AttackTarget() end
+                        end)"#,
+                    )
+                });
+            }
+            MobileUiOp::FocusChatInput => {
+                let _ = crate::ui_script::safe_world::lend(world, |s| {
+                    s.run("if ANILLA_FOCUS_CHAT then ANILLA_FOCUS_CHAT() end")
+                });
+            }
+            MobileUiOp::SendVoiceChat(text) => {
+                let escaped = escape_lua_string(&text);
+                let code = format!(
+                    r#"if ANILLA_SEND_VOICE_CHAT then ANILLA_SEND_VOICE_CHAT("{escaped}") end"#
+                );
+                let _ = crate::ui_script::safe_world::lend(world, |s| s.run(&code));
+            }
+            MobileUiOp::SyncStockFrames(lay) => {
+                apply_stock_frames_lua(world, lay);
+            }
+            MobileUiOp::SetEditModeVisual(editing) => {
+                let code = format!(
+                    "if ANILLA_SET_EDIT_MODE then ANILLA_SET_EDIT_MODE({}) end",
+                    if editing { "true" } else { "false" }
+                );
+                let _ = crate::ui_script::safe_world::lend(world, |s| s.run(&code));
+            }
+            _ => {}
+        }
+    }
+
+    // 3. 轻量同步 ECS 基础标志（每帧零成本）。
+    let has_target = world
+        .get_resource::<Selection>()
+        .is_some_and(|s| s.guid.is_some());
+    let ecs_carrying = world
+        .get_resource::<CursorPayloadHeld>()
+        .is_some_and(|c| c.0);
+    let ecs_has_pet = world
+        .get_resource::<PetBar>()
+        .is_some_and(PetBar::has_bar);
+    if let Some(mut snap) = world.get_resource_mut::<MobileHudSnapshot>() {
+        snap.has_target = has_target;
+        if ecs_carrying {
+            snap.cursor_carrying = true;
+        }
+        snap.has_pet = ecs_has_pet;
+    }
+
+    // 4. 约每 90ms 扫描一次周围 10 码可交互实体，动态更新整合大圆（尸体拾取/箱子门锣齿轮/NPC类型）。
+    let now = Instant::now();
+    let due_scan = world
+        .get_resource::<MobileHudSnapshot>()
+        .and_then(|s| s.last_world_scan)
+        .is_none_or(|t| now.duration_since(t).as_millis() >= 90);
+    if due_scan {
+        let (target_hostile_alive, ctx_kind, ctx_entity) = scan_nearest_context(world);
+        if let Some(mut snap) = world.get_resource_mut::<MobileHudSnapshot>() {
+            snap.last_world_scan = Some(now);
+            snap.target_hostile_alive = target_hostile_alive;
+            snap.context_kind = ctx_kind;
+            snap.context_entity = ctx_entity;
+        }
+    }
+
+    // 5. 约每 100ms 通过 `ANILLA_POLL_HUD()` 刷新 1~66 槽动作条、宠物条、经验条、自动攻击图标与编辑标志。
+    let due_lua = world
+        .get_resource::<MobileHudSnapshot>()
+        .and_then(|s| s.last_lua_poll)
+        .is_none_or(|t| now.duration_since(t).as_millis() >= 100);
+    if due_lua {
+        if let Some(mut snap) = world.get_resource_mut::<MobileHudSnapshot>() {
+            snap.last_lua_poll = Some(now);
+        }
+        let polled = crate::ui_script::safe_world::lend(world, |s| {
+            s.eval::<String>("return ANILLA_POLL_HUD and ANILLA_POLL_HUD() or ''")
+        });
+        if let Some(Ok(payload)) = polled {
+            if !payload.is_empty() {
+                if let Some(mut snap) = world.get_resource_mut::<MobileHudSnapshot>() {
+                    parse_poll_payload(&payload, &mut snap, ecs_carrying, ecs_has_pet);
+                }
+            }
+        }
+    }
+}
+
+fn apply_stock_frames_lua(world: &mut World, lay: StockFrameLayout) {
+    let code = format!(
+        "if ANILLA_APPLY_STOCK_OFFSETS then ANILLA_APPLY_STOCK_OFFSETS({:.1},{:.1},{:.1},{:.1},{:.1},{:.1},{:.1},{:.1},{:.1},{:.1},{:.1},{:.1}) end",
+        lay.screen_w,
+        lay.screen_h,
+        lay.player_dx,
+        lay.player_dy,
+        lay.target_dx,
+        lay.target_dy,
+        lay.minimap_dx,
+        lay.minimap_dy,
+        lay.chat_x,
+        lay.chat_y,
+        lay.chat_w,
+        lay.chat_h,
+    );
+    let _ = crate::ui_script::safe_world::lend(world, |s| s.run(&code));
+}
+
+fn escape_lua_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' | '\r' => out.push(' '),
+            '\0' => {}
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn parse_poll_payload(
+    payload: &str,
+    snap: &mut MobileHudSnapshot,
+    ecs_carrying: bool,
+    ecs_has_pet: bool,
+) {
+    if snap.action_slots.len() != 66 {
+        snap.action_slots.resize(66, MobileActionSlot::default());
+    }
+    if snap.pet_slots.len() != 10 {
+        snap.pet_slots.resize(10, MobilePetSlot::default());
+    }
+    for slot in &mut snap.action_slots {
+        *slot = MobileActionSlot::default();
+    }
+    for slot in &mut snap.pet_slots {
+        *slot = MobilePetSlot::default();
+    }
+    let mut lua_has_pet = ecs_has_pet;
+    let mut first_pet_tex: Option<String> = None;
+
+    for line in payload.lines() {
+        let mut parts = line.split('|');
+        let Some(tag) = parts.next() else {
+            continue;
+        };
+        match tag {
+            "H" => {
+                snap.faction_horde = parts.next() == Some("1");
+                let lua_carry = parts.next() == Some("1");
+                snap.cursor_carrying = lua_carry || ecs_carrying;
+                snap.xp_ratio = parts
+                    .next()
+                    .and_then(|v| v.parse::<f32>().ok())
+                    .unwrap_or(0.0)
+                    .clamp(0.0, 1.0);
+                snap.xp_rested = parts.next() == Some("1");
+                if parts.next() == Some("1") {
+                    snap.edit_hud_requested = true;
+                }
+                if let Some(tex) = parts.next().filter(|s| !s.is_empty()) {
+                    snap.auto_attack_icon = Some(tex.to_string());
+                }
+            }
+            "A" => {
+                let Some(slot_idx) = parts.next().and_then(|v| v.parse::<usize>().ok()) else {
+                    continue;
+                };
+                if !(1..=66).contains(&slot_idx) {
+                    continue;
+                }
+                let tex = parts.next().unwrap_or_default();
+                let usable = parts.next() == Some("1");
+                let on_cd = parts.next() == Some("1");
+                let active = parts.next() == Some("1");
+                let count = parts
+                    .next()
+                    .and_then(|v| v.parse::<u32>().ok())
+                    .unwrap_or(0);
+                snap.action_slots[slot_idx - 1] = MobileActionSlot {
+                    texture: (!tex.is_empty()).then(|| tex.to_string()),
+                    usable,
+                    on_cooldown: on_cd,
+                    active,
+                    count,
+                };
+            }
+            "P" => {
+                lua_has_pet = parts.next() == Some("1") || ecs_has_pet;
+            }
+            "T" => {
+                let Some(p_idx) = parts.next().and_then(|v| v.parse::<usize>().ok()) else {
+                    continue;
+                };
+                if !(1..=10).contains(&p_idx) {
+                    continue;
+                }
+                let tex = parts.next().unwrap_or_default();
+                let active = parts.next() == Some("1");
+                let auto_allowed = parts.next() == Some("1");
+                let auto_enabled = parts.next() == Some("1");
+                let usable = parts.next() != Some("0");
+                let on_cd = parts.next() == Some("1");
+                let tex_opt = (!tex.is_empty()).then(|| tex.to_string());
+                if p_idx >= 4 && first_pet_tex.is_none() {
+                    first_pet_tex = tex_opt.clone();
+                }
+                snap.pet_slots[p_idx - 1] = MobilePetSlot {
+                    texture: tex_opt,
+                    active,
+                    autocast_allowed: auto_allowed,
+                    autocast_enabled: auto_enabled,
+                    usable,
+                    on_cooldown: on_cd,
+                };
+            }
+            _ => {}
+        }
+    }
+    snap.has_pet = lua_has_pet;
+    snap.pet_portrait_icon = first_pet_tex;
+}
+
+/// 扫描玩家半径 10 码内最近的可交互实体，按优先级决定右下角整合大圆的功能与图标：
+/// 1. 若当前选中存活可攻击敌对目标 → 锁定自动攻击（防止战中误交互周围尸体/箱子）；
+/// 2. 附近有可拾取战利品的尸体 (`unit_lootable`) → 背包拾取图标；
+/// 3. 附近可交互物件（箱子、门、锣、任务点、采集点、邮箱等）或 NPC（修理/购买/任务/交谈/训练/飞行/旅店）。
+fn scan_nearest_context(world: &mut World) -> (bool, MobileContextKind, Option<Entity>) {
+    world
+        .run_system_cached(scan_nearest_context_step)
+        .unwrap_or((false, MobileContextKind::Attack, None))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scan_nearest_context_step(
+    self_q: Query<(Entity, &Transform, &ObjectStore), With<SelfPlayer>>,
+    entities: Query<(Entity, &Transform, &ObjectStore, &NetEntity, &Guid)>,
+    stores: Query<&ObjectStore>,
+    selection: Option<Res<Selection>>,
+    quest_statuses: Option<Res<QuestStatuses>>,
+    factions: Option<Res<crate::target::Factions>>,
+    reputations: Option<Res<crate::net::Reputations>>,
+    group: Option<Res<crate::ui_party::GroupState>>,
+) -> (bool, MobileContextKind, Option<Entity>) {
+    use benilla_protocol::EntityKind;
+
+    let Ok((self_entity, self_tf, self_store)) = self_q.single() else {
+        return (false, MobileContextKind::Attack, None);
+    };
+    let self_pos = self_tf.translation;
+    let selected_entity = selection.and_then(|s| s.target);
+
+    // 判断是否选中了存活敌对目标（无 NPC 服务标记且非死亡，且阵营可攻击）。
+    if let Some(sel) = selected_entity {
+        if sel != self_entity {
+            if let Ok(store) = stores.get(sel) {
+                let dead = store.0.unit_is_dead();
+                let is_service_npc = store.0.unit_npc_flags() != 0;
+                if !dead && !is_service_npc {
+                    let party = crate::target::party_of(group.as_deref());
+                    if let Some(reps) = reputations.as_deref() {
+                        if crate::target::can_attack(
+                            Some(store),
+                            factions.as_deref(),
+                            reps,
+                            party,
+                            Some(self_store),
+                        ) {
+                            return (true, MobileContextKind::Attack, None);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    const INTERACT_RANGE_SQ: f32 = 10.5 * 10.5;
+    let mut best_loot: Option<(f32, Entity)> = None;
+    let mut best_other: Option<(f32, MobileContextKind, Entity)> = None;
+
+    for (ent, tf, store, net, guid) in &entities {
+        if ent == self_entity {
+            continue;
+        }
+        let dist_sq = tf.translation.distance_squared(self_pos);
+        if dist_sq > INTERACT_RANGE_SQ {
+            continue;
+        }
+
+        match net.kind {
+            EntityKind::Unit | EntityKind::Corpse => {
+                if store.0.unit_is_dead() {
+                    if store.0.unit_lootable() && best_loot.is_none_or(|(d, _)| dist_sq < d) {
+                        best_loot = Some((dist_sq, ent));
+                    }
+                    continue;
+                }
+                let flags = store.0.unit_npc_flags();
+                if flags == 0 {
+                    continue;
+                }
+                let qstatus = quest_statuses.as_deref().and_then(|q| q.status(guid.0));
+                let kind = classify_npc_flags(flags, qstatus);
+                // 若玩家主动选中了某个近处 NPC，给距离加权优先显示该 NPC。
+                let score = if Some(ent) == selected_entity {
+                    dist_sq * 0.25
+                } else {
+                    dist_sq
+                };
+                if best_other.is_none_or(|(d, _, _)| score < d) {
+                    best_other = Some((score, kind, ent));
+                }
+            }
+            EntityKind::GameObject => {
+                let go_type = store.0.gameobject_type_id();
+                if let Some(kind) = classify_gameobject_type(go_type) {
+                    if best_other.is_none_or(|(d, _, _)| dist_sq < d) {
+                        best_other = Some((dist_sq, kind, ent));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if let Some((_, ent)) = best_loot {
+        return (false, MobileContextKind::Loot, Some(ent));
+    }
+    if let Some((_, kind, ent)) = best_other {
+        return (false, kind, Some(ent));
+    }
+
+    (false, MobileContextKind::Attack, None)
+}
+
+fn classify_npc_flags(flags: u32, quest_status: Option<u32>) -> MobileContextKind {
+    // 3.3.5a QuestGiverStatus: 7/8 = 可交任务问号，5/6 = 可接任务感叹号。
+    if let Some(qs) = quest_status {
+        if qs == 7 || qs == 8 {
+            return MobileContextKind::QuestTurnIn;
+        }
+        if qs == 5 || qs == 6 {
+            return MobileContextKind::Quest;
+        }
+    }
+    if flags & npc_flags::REPAIR != 0 {
+        return MobileContextKind::Repair;
+    }
+    if flags & npc_flags::VENDOR != 0 {
+        return MobileContextKind::Buy;
+    }
+    if flags & npc_flags::TRAINER != 0 {
+        return MobileContextKind::Trainer;
+    }
+    if flags & npc_flags::FLIGHTMASTER != 0 {
+        return MobileContextKind::Taxi;
+    }
+    if flags & npc_flags::INNKEEPER != 0 {
+        return MobileContextKind::Innkeeper;
+    }
+    if flags & npc_flags::MAILBOX != 0 {
+        return MobileContextKind::Mail;
+    }
+    if flags & npc_flags::QUESTGIVER != 0 {
+        return MobileContextKind::Quest;
+    }
+    if flags
+        & (npc_flags::GOSSIP
+            | npc_flags::BANKER
+            | npc_flags::AUCTIONEER
+            | npc_flags::STABLEMASTER
+            | npc_flags::BATTLEMASTER
+            | npc_flags::SPIRITHEALER
+            | npc_flags::SPIRITGUIDE
+            | npc_flags::GUILD_BANKER
+            | npc_flags::PETITIONER
+            | npc_flags::TABARDDESIGNER
+            | npc_flags::SPELLCLICK)
+        != 0
+    {
+        return MobileContextKind::Speak;
+    }
+    MobileContextKind::Speak
+}
+
+/// 3.3.5a 可交互 `GameObject` 类型映射（箱子、门、按钮/锣、任务点、采集点、椅子、邮箱等）。
+fn classify_gameobject_type(go_type: i32) -> Option<MobileContextKind> {
+    match go_type {
+        19 => Some(MobileContextKind::Mail), // GAMEOBJECT_TYPE_MAILBOX
+        0  // DOOR 门
+        | 1  // BUTTON 按钮/锣
+        | 2  // QUESTGIVER 任务物件
+        | 3  // CHEST 宝箱/矿草
+        | 4  // BINDER 旅店绑定石
+        | 5  // GENERIC 通用交互
+        | 7  // CHAIR 椅子
+        | 9  // TEXT 书本/告示牌
+        | 10 // GOOBER 机关/锣/传送门/任务点
+        | 18 // RITUAL 召唤仪式
+        | 22 // SPELLCASTER 施法点
+        | 23 // MEETINGSTONE 集合石
+        | 25 // FISHINGHOLE 鱼点
+        | 27 // MINI_GAME 小游戏
+        | 29 // GUILD_BANK 公会银行
+        | 31 // BARBER_CHAIR 理发椅
+        => Some(MobileContextKind::Gear),
+        _ => None,
+    }
+}

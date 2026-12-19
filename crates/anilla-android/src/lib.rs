@@ -18,6 +18,7 @@ mod hud_art;
 mod ime;
 mod telemetry;
 mod touch;
+mod voice;
 
 use benilla_app::BuildId;
 use bevy::prelude::*;

@@ -23,5 +23,8 @@ benilla-app = { path = "../benilla-app", default-features = false }
 benilla-assets = { path = "../benilla-assets", default-features = false }
 bevy.workspace = true
 
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.21.1"
+
 [build-dependencies]
 benilla-buildstamp = { path = "../benilla-buildstamp" }

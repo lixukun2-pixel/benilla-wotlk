@@ -1,10 +1,7 @@
-//! Android soft-keyboard (IME) bridge for WoW 3.3.5a `EditBox`es (login, chat, macros, search).
+//! Android 原生软键盘（IME）桥接：仅由 WoW 原版 `EditBox` 焦点自动驱动（已移除悬浮 KB 按钮）。
 //!
-//! - Auto-opens Android's native soft keyboard when a WoW `EditBox` gains keyboard focus
-//!   (`MobileClientState::typing`), or manually via the `KB` touch HUD button.
-//! - Forwards both `bevy::window::Ime::Commit` events (when emitted by `winit`) and `GameActivity`
-//!   `TextInputState` diffs (when `winit` leaves text in `GameTextInput`), supporting Chinese IME
-//!   composition, multi-character commits, Backspace, and Enter.
+//! - 点击登录框、角色名框或底中聊天区打字气泡时，系统自动弹出软键盘；
+//! - 点击底中聊天区小喇叭语音按钮时不会聚焦 `EditBox`，因此全程绝不弹出软键盘。
 
 use benilla_app::MobileClientState;
 use bevy::input::keyboard::{Key, KeyboardInput, NativeKeyCode};
@@ -23,24 +20,14 @@ impl Plugin for ImePlugin {
     }
 }
 
-/// Coordinates automatic (`EditBox` focus) and manual (`KB` HUD button) soft-keyboard visibility.
+/// 仅响应原版 `EditBox` 焦点的软键盘控制器。
 #[derive(Resource, Default)]
 pub(crate) struct SoftKeyboardController {
     visible: bool,
-    manual_override: Option<bool>,
-    prev_typing: bool,
-    pending_toggle: bool,
     #[cfg(target_os = "android")]
     last_text: String,
     #[cfg(target_os = "android")]
     saw_winit_ime: bool,
-}
-
-impl SoftKeyboardController {
-    /// Request toggling the OS soft keyboard (invoked by the `KB` HUD button).
-    pub(crate) fn request_toggle(&mut self) {
-        self.pending_toggle = true;
-    }
 }
 
 fn drive_soft_keyboard(
@@ -55,11 +42,8 @@ fn drive_soft_keyboard(
         return;
     };
 
-    // Hide soft keyboard cleanly on OS suspend.
     for ev in lifecycle.read() {
         if matches!(ev, AppLifecycle::WillSuspend | AppLifecycle::Suspended) {
-            ctrl.manual_override = None;
-            ctrl.pending_toggle = false;
             if ctrl.visible {
                 ctrl.visible = false;
                 window.ime_enabled = false;
@@ -68,20 +52,7 @@ fn drive_soft_keyboard(
         }
     }
 
-    let typing = mobile.is_some_and(|m| m.typing);
-    if typing != ctrl.prev_typing {
-        // An explicit focus change in WoW clears any stale manual override.
-        ctrl.manual_override = None;
-        ctrl.prev_typing = typing;
-    }
-
-    if ctrl.pending_toggle {
-        ctrl.pending_toggle = false;
-        let next = !ctrl.visible;
-        ctrl.manual_override = Some(next);
-    }
-
-    let want_visible = ctrl.manual_override.unwrap_or(typing);
+    let want_visible = mobile.is_some_and(|m| m.typing);
     if want_visible != ctrl.visible {
         ctrl.visible = want_visible;
         window.ime_enabled = want_visible;
@@ -96,7 +67,7 @@ fn drive_soft_keyboard(
         }
     }
 
-    // 1. Forward standard Bevy `Ime::Commit` events (if `winit` emits them).
+    // 1. 转发标准 Bevy `Ime::Commit` 事件。
     let mut got_winit_commit = false;
     for ev in ime_events.read() {
         if let Ime::Commit { value, .. } = ev {
@@ -107,8 +78,7 @@ fn drive_soft_keyboard(
         }
     }
 
-    // 2. On Android `GameActivity`, also diff `AndroidApp::text_input_state()` whenever no
-    //    pre-edit composition is active and `winit` did not already deliver `Ime::Commit`.
+    // 2. Android `GameActivity` `TextInputState` 增量兜底（支持中文输入法提交、退格与回车）。
     #[cfg(target_os = "android")]
     {
         if got_winit_commit {
@@ -129,7 +99,12 @@ fn drive_soft_keyboard(
                         .count();
                     let deletes = prev_chars.len().saturating_sub(common);
                     for _ in 0..deletes {
-                        emit_special_key(window_entity, KeyCode::Backspace, Key::Backspace, &mut keys_out);
+                        emit_special_key(
+                            window_entity,
+                            KeyCode::Backspace,
+                            Key::Backspace,
+                            &mut keys_out,
+                        );
                     }
                     if common < next_chars.len() {
                         let added: String = next_chars[common..].iter().collect();

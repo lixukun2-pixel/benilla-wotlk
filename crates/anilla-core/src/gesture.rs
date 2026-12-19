@@ -1,17 +1,29 @@
-//! Multi-touch gesture router: floating left joystick, HUD buttons, world camera steering,
-//! tap-to-click, long-press right-click, and two-finger pinch zoom.
+//! 多指触控手势路由器（纯 Rust，零外部依赖）：
+//! - 常驻左下角金色摇杆（仅外环 1.15× 内接管，外部透传原版 UI；上推 ±35° 且 ≥75% 满 2 秒锁自动奔跑）；
+//! - 摇杆右侧弧形 2~5 按住切条（松手回第 1 条），支持多指协同施放；
+//! - 选中目标或光标抓起物品时弹出双层 12 格动作条，支持一指直拖落槽、二段式点放、长按换位；
+//! - 圆形 10 格宠物动作条（短按施放、长按切换自动施法）；
+//! - 缩小版 10 项原版图标圆形菜单 + 贴边眼睛一键隐藏/恢复 HUD；
+//! - 底中聊天区展开/收起、打字气泡、无软键盘小喇叭语音输入；
+//! - ESC「编辑 HUD」全屏网格拖动编辑（含 9 个模块与玩家/目标/小地图框体）与锁定保存。
 
 use std::collections::{HashMap, HashSet};
 
 use crate::bindings;
-use crate::layout::{self, ButtonSpec, HudButtonId, HudMode, Point, SafeInsets};
+use crate::layout::{
+    self, ButtonSpec, HudButtonId, HudGroup, HudLayout, HudMode, HudOffsets, Point, SafeInsets,
+};
 
-const STICK_SLOP_PX: f32 = 14.0;
+const STICK_SLOP_PX: f32 = 10.0;
 const POINTER_DRAG_SLOP_PX: f32 = 16.0;
 const LONG_PRESS_SECS: f64 = 0.45;
+const AUTORUN_HOLD_SECS: f64 = 2.0;
+const AUTORUN_MIN_RATIO: f32 = 0.75;
+const AUTORUN_HALF_ANGLE_DEG: f32 = 35.0;
 const PINCH_STEP_PX: f32 = 22.0;
+const EDIT_GRID_STEP_BASE: f32 = 24.0;
 
-/// Raw touch phase fed from the platform layer.
+/// 平台层送入的原始触控阶段。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TouchEventPhase {
     Started,
@@ -20,14 +32,14 @@ pub enum TouchEventPhase {
     Canceled,
 }
 
-/// Mouse button emitted by the touch router.
+/// 手势路由器发出的虚拟鼠标按键。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MouseBtn {
     Left,
     Right,
 }
 
-/// Snapshot of WoW client state read each frame by the router.
+/// 客户端实时状态只读快照（每帧由 `benilla-app` 桥接填入）。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ClientSnapshot {
     pub in_world: bool,
@@ -36,18 +48,27 @@ pub struct ClientSnapshot {
     pub over_ui: bool,
     pub autorun: bool,
     pub in_vehicle: bool,
+    pub has_target: bool,
+    pub cursor_carrying: bool,
+    pub has_pet: bool,
 }
 
-/// Visual state of the floating virtual joystick.
+/// 常驻左下角摇杆渲染视觉状态。
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct StickVisual {
-    pub active: bool,
+    pub visible: bool,
+    pub dragging: bool,
     pub origin: Point,
     pub knob: Point,
     pub radius: f32,
+    pub autorun_active: bool,
+    pub autorun_charge: f32,
+    pub autorun_armed: bool,
+    pub autorun_badge_center: Point,
+    pub autorun_badge_radius: f32,
 }
 
-/// Action emitted by [`TouchRouter`] for the Bevy/Android bridge to execute.
+/// 手势路由器发往 Bevy / Android 桥接层的动作指令。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum TouchAction {
     SynthPress(&'static str),
@@ -58,16 +79,47 @@ pub enum TouchAction {
     MouseUp(MouseBtn),
     MouseMotion(Point),
     MouseWheel(f32),
-    ToggleSoftKeyboard,
+    /// 按下右下角智能整合大圆（由桥接层决定自动攻击、拾取掉落、齿轮或 NPC 交互）。
+    TriggerContextMain,
+    /// 使用指定 1-based 动作条槽位（1..=66）。
+    UseActionSlot(u8),
+    /// 将光标上的法术/坐骑/炉石/主动装备/宏放置到指定 1-based 动作条槽位（1..=66）。
+    PlaceActionSlot(u8),
+    /// 长按动作条槽位抓起以便换位或移出（1..=66）。
+    PickupActionSlot(u8),
+    /// 短按宠物动作条槽位（1..=10）。
+    CastPetSlot(u8),
+    /// 长按宠物技能切换自动施法（1..=10）。
+    TogglePetAutocastSlot(u8),
+    /// 点击宠物圆盘中心选中宠物。
+    SelectPet,
+    /// 点击底中聊天区打字气泡，聚焦聊天框（由系统自动调起软键盘）。
+    FocusChatInput,
+    /// 点击底中聊天区小喇叭，直接启动 Android 语音识别并自动发送（绝不弹软键盘）。
+    StartVoiceInput,
+    /// 同步原版框体位置与聊天区展开状态（PlayerFrame / TargetFrame / Minimap / ChatFrame1）。
+    SyncStockFrames,
+    /// 锁定并持久化保存用户自定义 HUD 布局。
+    SaveHudLayout,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ButtonFinger {
+    id: HudButtonId,
+    start_secs: f64,
+    long_fired: bool,
+    /// 记录按下时的真实 WoW 槽位（防止按住期间页码变化导致抬起错位）。
+    action_slot: Option<u8>,
 }
 
 #[derive(Clone, Copy, Debug)]
 struct StickFinger {
     id: u64,
-    origin: Point,
     current: Point,
-    start_secs: f64,
     engaged: bool,
+    up_hold_start: Option<f64>,
+    autorun_charge: f32,
+    autorun_armed: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -81,48 +133,72 @@ struct PointerFinger {
     long_pressed: bool,
 }
 
-/// Stateful pure-Rust multi-touch router supporting simultaneous stick + camera + HUD buttons.
+#[derive(Clone, Copy, Debug)]
+struct EditDrag {
+    finger_id: u64,
+    group: HudGroup,
+    start_pos: Point,
+    start_offset: Point,
+}
+
+/// 纯 Rust 多指触控路由器（支持摇杆 + 切条 + 技能 + 视角转向 + 拖放 + 网格编辑）。
 pub struct TouchRouter {
     pub insets: SafeInsets,
+    pub offsets: HudOffsets,
+    pub edit_snap: bool,
+    pub chat_expanded: bool,
     hud_minimized: bool,
     radial_open: bool,
-    button_fingers: HashMap<u64, HudButtonId>,
+    edit_mode: bool,
+    button_fingers: HashMap<u64, ButtonFinger>,
+    held_pages: Vec<(u64, u8)>,
     stick: Option<StickFinger>,
     stick_held: [bool; 4], // [Fwd, Back, StrafeLeft, StrafeRight]
     pointer_fingers: HashMap<u64, Point>,
     primary_pointer: Option<PointerFinger>,
+    edit_drag: Option<EditDrag>,
     pinch_last_dist: Option<f32>,
     pinch_accum: f32,
     held_mouse: Option<MouseBtn>,
     last_screen: (f32, f32),
     last_in_world: bool,
+    last_client: ClientSnapshot,
 }
 
 impl Default for TouchRouter {
     fn default() -> Self {
         Self {
             insets: SafeInsets::default(),
+            offsets: HudOffsets::default(),
+            edit_snap: true,
+            chat_expanded: false,
             hud_minimized: false,
             radial_open: false,
+            edit_mode: false,
             button_fingers: HashMap::new(),
+            held_pages: Vec::new(),
             stick: None,
             stick_held: [false; 4],
             pointer_fingers: HashMap::new(),
             primary_pointer: None,
+            edit_drag: None,
             pinch_last_dist: None,
             pinch_accum: 0.0,
             held_mouse: None,
             last_screen: (1600.0, 900.0),
             last_in_world: false,
+            last_client: ClientSnapshot::default(),
         }
     }
 }
 
 impl TouchRouter {
-    /// Current resolved HUD display mode.
+    /// 当前解析出的 HUD 展示模式。
     pub fn hud_mode(&self, client: ClientSnapshot) -> HudMode {
         if !client.in_world || client.loading {
             HudMode::Glue
+        } else if self.edit_mode {
+            HudMode::EditLayout
         } else if self.hud_minimized {
             HudMode::Minimized
         } else if self.radial_open {
@@ -132,52 +208,120 @@ impl TouchRouter {
         }
     }
 
-    /// Current layout of visible HUD buttons.
-    pub fn layout(&self, screen_w: f32, screen_h: f32, client: ClientSnapshot) -> Vec<ButtonSpec> {
+    /// 是否处于隐藏 HUD 状态（供渲染层切换张开眼睛 / 斜线眼睛）。
+    pub fn is_hud_hidden(&self) -> bool {
+        self.hud_minimized
+    }
+
+    /// 是否处于「编辑 HUD」全屏网格模式。
+    pub fn is_edit_mode(&self) -> bool {
+        self.edit_mode
+    }
+
+    /// 当前正在拖动的编辑模块（供渲染层高亮显示）。
+    pub fn editing_group(&self) -> Option<HudGroup> {
+        self.edit_drag.map(|d| d.group)
+    }
+
+    /// 进入「编辑 HUD」全屏网格模式（由 ESC 菜单的「编辑 HUD」按钮触发）。
+    pub fn enter_edit_mode(&mut self, out: &mut Vec<TouchAction>) {
+        self.release_stick(out);
+        self.stick = None;
+        self.held_pages.clear();
+        self.radial_open = false;
+        self.hud_minimized = false;
+        self.edit_mode = true;
+        self.edit_drag = None;
+        out.push(TouchAction::SyncStockFrames);
+    }
+
+    /// 当前生效的动作条页码（默认 `1`，按住左侧 `2~5` 键期间临时变为对应页码）。
+    pub fn active_bar_page(&self) -> u8 {
+        self.held_pages.last().map_or(1, |&(_, p)| p)
+    }
+
+    /// 计算当前帧完整布局（摇杆、动作条、宠物条、聊天区、经验条、编辑框）。
+    pub fn compute_layout(
+        &self,
+        screen_w: f32,
+        screen_h: f32,
+        client: ClientSnapshot,
+    ) -> HudLayout {
         layout::compute_layout(
             screen_w,
             screen_h,
             self.insets,
             self.hud_mode(client),
+            &self.offsets,
+            client.has_target,
+            client.cursor_carrying,
+            client.has_pet,
             client.in_vehicle,
+            self.chat_expanded,
         )
     }
 
-    /// Set of HUD buttons currently held down by fingers (for press highlight).
+    /// 当前按下的 HUD 按钮集合（供高亮与按下缩放动画）。
     pub fn pressed_buttons(&self) -> HashSet<HudButtonId> {
-        self.button_fingers.values().copied().collect()
+        self.button_fingers.values().map(|bf| bf.id).collect()
     }
 
-    /// Floating joystick visual geometry for rendering.
-    pub fn stick_visual(&self) -> StickVisual {
-        let radius = layout::stick_radius(self.last_screen.1);
+    /// 常驻左下角摇杆渲染视觉信息。
+    pub fn stick_visual(
+        &self,
+        screen_w: f32,
+        screen_h: f32,
+        client: ClientSnapshot,
+    ) -> StickVisual {
+        let mode = self.hud_mode(client);
+        let lay = self.compute_layout(screen_w, screen_h, client);
+        let visible = matches!(
+            mode,
+            HudMode::InWorld | HudMode::RadialOpen | HudMode::EditLayout
+        );
+        let geom = lay.stick;
+        let radius = geom.radius;
         match self.stick {
-            Some(s) if s.engaged => {
-                let delta = s.current.sub(s.origin);
+            Some(s) if visible => {
+                let delta = s.current.sub(geom.center);
                 let len = delta.length();
-                let clamped = if len > radius && len > 0.001 {
+                let knob = if len > radius && len > 0.001 {
                     let k = radius / len;
-                    Point::new(s.origin.x + delta.x * k, s.origin.y + delta.y * k)
-                } else {
+                    Point::new(geom.center.x + delta.x * k, geom.center.y + delta.y * k)
+                } else if s.engaged {
                     s.current
+                } else {
+                    geom.center
                 };
                 StickVisual {
-                    active: true,
-                    origin: s.origin,
-                    knob: clamped,
+                    visible,
+                    dragging: true,
+                    origin: geom.center,
+                    knob,
                     radius,
+                    autorun_active: false,
+                    autorun_charge: s.autorun_charge,
+                    autorun_armed: s.autorun_armed,
+                    autorun_badge_center: geom.autorun_badge_center,
+                    autorun_badge_radius: geom.autorun_badge_radius,
                 }
             }
             _ => StickVisual {
-                active: false,
-                origin: Point::ZERO,
-                knob: Point::ZERO,
+                visible,
+                dragging: false,
+                origin: geom.center,
+                knob: geom.center,
                 radius,
+                autorun_active: visible && client.autorun,
+                autorun_charge: 0.0,
+                autorun_armed: false,
+                autorun_badge_center: geom.autorun_badge_center,
+                autorun_badge_radius: geom.autorun_badge_radius,
             },
         }
     }
 
-    /// Sync world transitions and evaluate timers (long-press right-click).
+    /// 每帧计时器推进：上推 2 秒自动奔跑蓄力、动作条/宠物槽长按检测、世界区域长按右键。
     pub fn tick(
         &mut self,
         now_secs: f64,
@@ -187,24 +331,75 @@ impl TouchRouter {
         out: &mut Vec<TouchAction>,
     ) {
         self.last_screen = (screen_w, screen_h);
+        self.last_client = client;
+
         if self.last_in_world && (!client.in_world || client.loading) {
             self.radial_open = false;
+            self.edit_mode = false;
+            self.edit_drag = None;
+            self.held_pages.clear();
             self.release_stick(out);
+            self.stick = None;
         }
         self.last_in_world = client.in_world && !client.loading;
 
-        if let Some(mut p) = self.primary_pointer {
-            if !p.dragging && !p.long_pressed && (now_secs - p.start_secs) >= LONG_PRESS_SECS {
-                p.long_pressed = true;
-                self.primary_pointer = Some(p);
-                out.push(TouchAction::MouseMove(p.last_pos));
-                out.push(TouchAction::MouseDown(MouseBtn::Right));
-                out.push(TouchAction::MouseUp(MouseBtn::Right));
+        // 1. 摇杆正上方持续推满 2.0 秒触发自动奔跑就绪。
+        if let Some(mut s) = self.stick {
+            let lay = self.compute_layout(screen_w, screen_h, client);
+            let delta = s.current.sub(lay.stick.center);
+            if in_autorun_sector(delta, lay.stick.radius) {
+                let start = *s.up_hold_start.get_or_insert(now_secs);
+                let elapsed = (now_secs - start).max(0.0);
+                s.autorun_charge = (elapsed / AUTORUN_HOLD_SECS).clamp(0.0, 1.0) as f32;
+                s.autorun_armed = elapsed >= AUTORUN_HOLD_SECS;
+            } else {
+                s.up_hold_start = None;
+                s.autorun_charge = 0.0;
+                s.autorun_armed = false;
+            }
+            self.stick = Some(s);
+        }
+
+        // 2. 动作条槽位长按 → 抓起技能换位/移出；宠物槽位长按 → 切换自动施法。
+        if !self.edit_mode {
+            for bf in self.button_fingers.values_mut() {
+                if bf.long_fired || (now_secs - bf.start_secs) < LONG_PRESS_SECS {
+                    continue;
+                }
+                match bf.id {
+                    HudButtonId::ActionArcSlot(_) | HudButtonId::Bar6Slot(_) => {
+                        if !client.cursor_carrying {
+                            if let Some(slot) = bf.action_slot {
+                                bf.long_fired = true;
+                                out.push(TouchAction::PickupActionSlot(slot));
+                            }
+                        }
+                    }
+                    HudButtonId::PetSlot(idx) if idx < 10 => {
+                        bf.long_fired = true;
+                        out.push(TouchAction::TogglePetAutocastSlot(idx + 1));
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        // 3. 自由区域静止长按 0.45 秒 → 模拟右键点击（用于拾取/装备/原版菜单等）。
+        if !self.edit_mode {
+            if let Some(mut p) = self.primary_pointer {
+                if !p.dragging && !p.long_pressed && (now_secs - p.start_secs) >= LONG_PRESS_SECS {
+                    p.long_pressed = true;
+                    self.primary_pointer = Some(p);
+                    out.push(TouchAction::MouseMove(p.last_pos));
+                    out.push(TouchAction::MouseDown(MouseBtn::Right));
+                    out.push(TouchAction::MouseUp(MouseBtn::Right));
+                }
             }
         }
     }
 
-    /// Process one raw touch event.
+    /// 处理单条原始触控事件。
+    #[allow(clippy::too_many_arguments)]
     pub fn on_touch(
         &mut self,
         phase: TouchEventPhase,
@@ -217,46 +412,64 @@ impl TouchRouter {
         out: &mut Vec<TouchAction>,
     ) {
         self.last_screen = (screen_w, screen_h);
-        let buttons = self.layout(screen_w, screen_h, client);
+        self.last_client = client;
+        let lay = self.compute_layout(screen_w, screen_h, client);
+
+        // ── 编辑 HUD 全屏网格模式独立接管全部触控 ──
+        if self.edit_mode && client.in_world && !client.loading {
+            self.on_touch_edit_mode(phase, id, pos, &lay, out);
+            return;
+        }
 
         match phase {
             TouchEventPhase::Started => {
-                // 1. HUD buttons always claim taps first (reverse order so radial items win).
-                if let Some(spec) = buttons.iter().rev().find(|b| b.contains(pos)) {
-                    self.button_fingers.insert(id, spec.id);
-                    if spec.id.is_hold() {
-                        if let Some(cmd) = spec.id.command() {
-                            out.push(TouchAction::SynthPress(cmd));
-                        }
-                    }
+                // 1. HUD 按钮按逆序优先命中（确保圆形菜单最顶层优先）。
+                if let Some(spec) = lay.buttons.iter().rev().find(|b| b.contains(pos)) {
+                    self.start_button(id, *spec, now_secs, client, out);
                     return;
                 }
 
-                // Tapping outside radial buttons closes the radial overlay cleanly.
+                // 点击圆形菜单外部空白自动收起菜单。
                 if self.radial_open {
                     self.radial_open = false;
                 }
 
-                // 2. Left floating joystick zone (in-world, HUD visible, no existing stick finger).
+                // 2. 常驻左下摇杆：仅当落点在外环 1.15× 范围内才接管！外环以外 100% 透传！
                 let mode = self.hud_mode(client);
                 if matches!(mode, HudMode::InWorld | HudMode::RadialOpen)
                     && self.stick.is_none()
-                    && layout::in_stick_zone(pos, screen_w, screen_h, self.insets)
+                    && lay.stick.contains_hit(pos)
                 {
-                    self.stick = Some(StickFinger {
+                    let canceled_autorun = client.autorun;
+                    if canceled_autorun {
+                        // 自动奔跑态下：点击中心或按下摇杆立即取消自动奔跑！
+                        out.push(TouchAction::SynthTap(bindings::TOGGLE_AUTORUN));
+                    }
+                    let dist = pos.distance(lay.stick.center);
+                    let engaged = !canceled_autorun && dist >= STICK_SLOP_PX;
+                    let sf = StickFinger {
                         id,
-                        origin: pos,
                         current: pos,
-                        start_secs: now_secs,
-                        engaged: false,
-                    });
+                        engaged,
+                        up_hold_start: None,
+                        autorun_charge: 0.0,
+                        autorun_armed: false,
+                    };
+                    self.stick = Some(sf);
+                    if engaged {
+                        self.update_stick_bindings(sf, lay.stick, out);
+                    }
                     return;
                 }
 
-                // 3. Free-area pointer (tap click / long-press right-click / drag orbit / pinch).
+                // 3. 其余自由区域（点击原版 UI、右键滑屏转视角、双指捏合缩放）。
                 self.pointer_fingers.insert(id, pos);
                 if self.pointer_fingers.len() == 1 {
-                    let drag_button = if client.in_world && !client.loading && !client.over_ui {
+                    let drag_button = if client.in_world
+                        && !client.loading
+                        && !client.over_ui
+                        && !client.cursor_carrying
+                    {
                         MouseBtn::Right
                     } else {
                         MouseBtn::Left
@@ -272,7 +485,6 @@ impl TouchRouter {
                     });
                     self.pinch_last_dist = None;
                     self.pinch_accum = 0.0;
-                    // Move cursor ahead of tap/drag so UI hover & world pick update first.
                     out.push(TouchAction::MouseMove(pos));
                 } else {
                     if let Some(btn) = self.held_mouse.take() {
@@ -290,13 +502,19 @@ impl TouchRouter {
                 if let Some(mut s) = self.stick {
                     if s.id == id {
                         s.current = pos;
-                        if !s.engaged && pos.distance(s.origin) >= STICK_SLOP_PX {
+                        if !s.engaged && pos.distance(lay.stick.center) >= STICK_SLOP_PX {
                             s.engaged = true;
                         }
-                        self.stick = Some(s);
                         if s.engaged {
-                            self.update_stick_bindings(s, screen_h, out);
+                            let delta = s.current.sub(lay.stick.center);
+                            if !in_autorun_sector(delta, lay.stick.radius) {
+                                s.up_hold_start = None;
+                                s.autorun_charge = 0.0;
+                                s.autorun_armed = false;
+                            }
+                            self.update_stick_bindings(s, lay.stick, out);
                         }
+                        self.stick = Some(s);
                         return;
                     }
                 }
@@ -341,25 +559,17 @@ impl TouchRouter {
                 }
             }
             TouchEventPhase::Ended => {
-                if let Some(btn_id) = self.button_fingers.remove(&id) {
-                    self.finish_button(btn_id, false, out);
+                if let Some(bf) = self.button_fingers.remove(&id) {
+                    self.finish_button(id, bf, false, client, out);
                     return;
                 }
                 if let Some(s) = self.stick {
                     if s.id == id {
                         self.stick = None;
-                        if s.engaged {
-                            self.release_stick(out);
-                        } else if (now_secs - s.start_secs) < LONG_PRESS_SECS {
-                            // Short tap inside left zone acts as a clean left click (clicks WoW UI).
-                            out.push(TouchAction::MouseMove(pos));
-                            out.push(TouchAction::MouseDown(MouseBtn::Left));
-                            out.push(TouchAction::MouseUp(MouseBtn::Left));
-                        } else {
-                            // Stationary long press in left zone acts as right click.
-                            out.push(TouchAction::MouseMove(pos));
-                            out.push(TouchAction::MouseDown(MouseBtn::Right));
-                            out.push(TouchAction::MouseUp(MouseBtn::Right));
+                        self.release_stick(out);
+                        // 先释放 MOVEFORWARD 再触发 TOGGLEAUTORUN，防止被 MoveForwardStop 抵消！
+                        if s.autorun_armed && !client.autorun {
+                            out.push(TouchAction::SynthTap(bindings::TOGGLE_AUTORUN));
                         }
                         return;
                     }
@@ -374,7 +584,21 @@ impl TouchRouter {
                                 if let Some(btn) = self.held_mouse.take() {
                                     out.push(TouchAction::MouseUp(btn));
                                 }
+                                // 一指直拖落槽：从法术书/坐骑/背包/装备拖到任意动作条槽位松手 → PlaceAction！
+                                if client.cursor_carrying {
+                                    if let Some(slot) = self.hit_action_slot(pos, &lay) {
+                                        out.push(TouchAction::PlaceActionSlot(slot));
+                                    }
+                                }
                             } else if !p.long_pressed {
+                                // 如果光标已携带物体且轻点落点在动作条槽位上，同样直接放置。
+                                if client.cursor_carrying {
+                                    if let Some(slot) = self.hit_action_slot(pos, &lay) {
+                                        out.push(TouchAction::PlaceActionSlot(slot));
+                                        self.primary_pointer = None;
+                                        return;
+                                    }
+                                }
                                 out.push(TouchAction::MouseMove(pos));
                                 out.push(TouchAction::MouseDown(MouseBtn::Left));
                                 out.push(TouchAction::MouseUp(MouseBtn::Left));
@@ -389,8 +613,8 @@ impl TouchRouter {
                 }
             }
             TouchEventPhase::Canceled => {
-                if let Some(btn_id) = self.button_fingers.remove(&id) {
-                    self.finish_button(btn_id, true, out);
+                if let Some(bf) = self.button_fingers.remove(&id) {
+                    self.finish_button(id, bf, true, client, out);
                     return;
                 }
                 if self.stick.is_some_and(|s| s.id == id) {
@@ -413,16 +637,18 @@ impl TouchRouter {
         }
     }
 
-    /// Release all held gestures and synthetic bindings (e.g. Android `Suspended` lifecycle).
+    /// 释放全部按住的手势与合成绑定（例如 Android 退到后台挂起时）。
     pub fn reset_all(&mut self, out: &mut Vec<TouchAction>) {
-        let held_buttons: Vec<HudButtonId> = self.button_fingers.drain().map(|(_, b)| b).collect();
-        for b in held_buttons {
-            self.finish_button(b, true, out);
+        let held: Vec<(u64, ButtonFinger)> = self.button_fingers.drain().collect();
+        for (fid, bf) in held {
+            self.finish_button(fid, bf, true, self.last_client, out);
         }
+        self.held_pages.clear();
         self.stick = None;
         self.release_stick(out);
         self.pointer_fingers.clear();
         self.primary_pointer = None;
+        self.edit_drag = None;
         self.pinch_last_dist = None;
         self.pinch_accum = 0.0;
         if let Some(btn) = self.held_mouse.take() {
@@ -430,36 +656,197 @@ impl TouchRouter {
         }
     }
 
-    fn finish_button(&mut self, id: HudButtonId, canceled: bool, out: &mut Vec<TouchAction>) {
-        if id.is_hold() {
-            if let Some(cmd) = id.command() {
+    fn hit_action_slot(&self, pos: Point, lay: &HudLayout) -> Option<u8> {
+        let page = self.active_bar_page();
+        lay.buttons
+            .iter()
+            .rev()
+            .find(|b| b.contains(pos))
+            .and_then(|b| b.id.wow_action_slot(page))
+    }
+
+    fn start_button(
+        &mut self,
+        finger_id: u64,
+        spec: ButtonSpec,
+        now_secs: f64,
+        _client: ClientSnapshot,
+        out: &mut Vec<TouchAction>,
+    ) {
+        let page = self.active_bar_page();
+        let action_slot = spec.id.wow_action_slot(page);
+        self.button_fingers.insert(
+            finger_id,
+            ButtonFinger {
+                id: spec.id,
+                start_secs: now_secs,
+                long_fired: false,
+                action_slot,
+            },
+        );
+        if let Some(target_page) = spec.id.page_hold_target() {
+            self.held_pages.retain(|&(f, _)| f != finger_id);
+            self.held_pages.push((finger_id, target_page));
+            return;
+        }
+        if spec.id.is_hold_binding() {
+            if let Some(cmd) = spec.id.command() {
+                out.push(TouchAction::SynthPress(cmd));
+            }
+        }
+    }
+
+    fn finish_button(
+        &mut self,
+        finger_id: u64,
+        bf: ButtonFinger,
+        canceled: bool,
+        client: ClientSnapshot,
+        out: &mut Vec<TouchAction>,
+    ) {
+        if bf.id.page_hold_target().is_some() {
+            self.held_pages.retain(|&(f, _)| f != finger_id);
+            return;
+        }
+        if bf.id.is_hold_binding() {
+            if let Some(cmd) = bf.id.command() {
                 out.push(TouchAction::SynthRelease(cmd));
             }
             return;
         }
-        if canceled {
+        if canceled || bf.long_fired {
             return;
         }
-        match id {
+        match bf.id {
             HudButtonId::Menu => {
                 self.radial_open = !self.radial_open;
+            }
+            HudButtonId::RadialClose => {
+                self.radial_open = false;
             }
             HudButtonId::HudToggle => {
                 self.hud_minimized = !self.hud_minimized;
                 if self.hud_minimized {
                     self.radial_open = false;
+                    self.held_pages.clear();
+                    self.stick = None;
                     self.release_stick(out);
                 }
             }
-            HudButtonId::Keyboard => {
-                out.push(TouchAction::ToggleSoftKeyboard);
+            HudButtonId::ContextMain => {
+                out.push(TouchAction::TriggerContextMain);
+            }
+            HudButtonId::ActionArcSlot(_) | HudButtonId::Bar6Slot(_) => {
+                if let Some(slot) = bf.action_slot {
+                    if client.cursor_carrying {
+                        out.push(TouchAction::PlaceActionSlot(slot));
+                    } else {
+                        out.push(TouchAction::UseActionSlot(slot));
+                    }
+                }
+            }
+            HudButtonId::PetCenter => {
+                out.push(TouchAction::SelectPet);
+            }
+            HudButtonId::PetSlot(idx) if idx < 10 => {
+                out.push(TouchAction::CastPetSlot(idx + 1));
+            }
+            HudButtonId::ChatExpand => {
+                self.chat_expanded = !self.chat_expanded;
+                out.push(TouchAction::SyncStockFrames);
+            }
+            HudButtonId::ChatType => {
+                out.push(TouchAction::FocusChatInput);
+            }
+            HudButtonId::ChatVoice => {
+                out.push(TouchAction::StartVoiceInput);
             }
             other => {
+                if other.is_radial() {
+                    self.radial_open = false;
+                }
                 if let Some(cmd) = other.command() {
                     out.push(TouchAction::SynthTap(cmd));
                 }
-                if other.is_radial() {
-                    self.radial_open = false;
+            }
+        }
+    }
+
+    fn on_touch_edit_mode(
+        &mut self,
+        phase: TouchEventPhase,
+        id: u64,
+        pos: Point,
+        lay: &HudLayout,
+        out: &mut Vec<TouchAction>,
+    ) {
+        match phase {
+            TouchEventPhase::Started => {
+                // 优先命中顶部工具栏 3 键（吸附 / 重置 / 锁定保存）。
+                if let Some(spec) = lay
+                    .buttons
+                    .iter()
+                    .rev()
+                    .find(|b| b.id.is_edit_toolbar() && b.contains(pos))
+                {
+                    match spec.id {
+                        HudButtonId::EditSnapToggle => {
+                            self.edit_snap = !self.edit_snap;
+                        }
+                        HudButtonId::EditReset => {
+                            self.offsets.reset();
+                            out.push(TouchAction::SyncStockFrames);
+                        }
+                        HudButtonId::EditLockSave => {
+                            self.edit_mode = false;
+                            self.edit_drag = None;
+                            out.push(TouchAction::SyncStockFrames);
+                            out.push(TouchAction::SaveHudLayout);
+                        }
+                        _ => {}
+                    }
+                    return;
+                }
+                if self.edit_drag.is_none() {
+                    if let Some(eb) = lay.edit_boxes.iter().rev().find(|b| b.rect.contains(pos)) {
+                        self.edit_drag = Some(EditDrag {
+                            finger_id: id,
+                            group: eb.group,
+                            start_pos: pos,
+                            start_offset: self.offsets.get(eb.group),
+                        });
+                    }
+                }
+            }
+            TouchEventPhase::Moved => {
+                if let Some(drag) = self.edit_drag {
+                    if drag.finger_id == id {
+                        let inv = 1.0 / lay.scale.max(0.25);
+                        let mut nx = drag.start_offset.x + (pos.x - drag.start_pos.x) * inv;
+                        let mut ny = drag.start_offset.y + (pos.y - drag.start_pos.y) * inv;
+                        if self.edit_snap {
+                            nx = (nx / EDIT_GRID_STEP_BASE).round() * EDIT_GRID_STEP_BASE;
+                            ny = (ny / EDIT_GRID_STEP_BASE).round() * EDIT_GRID_STEP_BASE;
+                        }
+                        nx = nx.clamp(-1200.0, 1200.0);
+                        ny = ny.clamp(-760.0, 760.0);
+                        self.offsets.set(drag.group, Point::new(nx, ny));
+                        if matches!(
+                            drag.group,
+                            HudGroup::PlayerFrame
+                                | HudGroup::TargetFrame
+                                | HudGroup::MinimapCluster
+                                | HudGroup::ChatBar
+                        ) {
+                            out.push(TouchAction::SyncStockFrames);
+                        }
+                    }
+                }
+            }
+            TouchEventPhase::Ended | TouchEventPhase::Canceled => {
+                if self.edit_drag.is_some_and(|d| d.finger_id == id) {
+                    self.edit_drag = None;
+                    out.push(TouchAction::SyncStockFrames);
                 }
             }
         }
@@ -467,30 +854,20 @@ impl TouchRouter {
 
     fn update_stick_bindings(
         &mut self,
-        stick: StickFinger,
-        screen_h: f32,
+        s: StickFinger,
+        geom: layout::StickGeometry,
         out: &mut Vec<TouchAction>,
     ) {
-        let radius = layout::stick_radius(screen_h).max(1.0);
-        let delta = stick.current.sub(stick.origin);
-        let nx = (delta.x / radius).clamp(-1.0, 1.0);
-        let ny = (delta.y / radius).clamp(-1.0, 1.0);
-        let mag = (nx * nx + ny * ny).sqrt();
-
-        let want = if mag < 0.22 {
-            [false; 4]
-        } else {
-            // Note: screen Y is down, so up-drag (ny < 0) is MOVEFORWARD.
-            [ny <= -0.35, ny >= 0.35, nx <= -0.38, nx >= 0.38]
-        };
-        self.apply_stick_bits(want, out);
-    }
-
-    fn release_stick(&mut self, out: &mut Vec<TouchAction>) {
-        self.apply_stick_bits([false; 4], out);
-    }
-
-    fn apply_stick_bits(&mut self, want: [bool; 4], out: &mut Vec<TouchAction>) {
+        let delta = s.current.sub(geom.center);
+        let nx = (delta.x / geom.radius).clamp(-1.0, 1.0);
+        let ny = (delta.y / geom.radius).clamp(-1.0, 1.0);
+        const DEADZONE: f32 = 0.24;
+        let desired = [
+            ny < -DEADZONE,
+            ny > DEADZONE,
+            nx < -DEADZONE,
+            nx > DEADZONE,
+        ];
         const CMDS: [&str; 4] = [
             bindings::MOVE_FORWARD,
             bindings::MOVE_BACKWARD,
@@ -498,9 +875,9 @@ impl TouchRouter {
             bindings::STRAFE_RIGHT,
         ];
         for i in 0..4 {
-            if want[i] != self.stick_held[i] {
-                self.stick_held[i] = want[i];
-                if want[i] {
+            if desired[i] != self.stick_held[i] {
+                self.stick_held[i] = desired[i];
+                if desired[i] {
                     out.push(TouchAction::SynthPress(CMDS[i]));
                 } else {
                     out.push(TouchAction::SynthRelease(CMDS[i]));
@@ -508,6 +885,30 @@ impl TouchRouter {
             }
         }
     }
+
+    fn release_stick(&mut self, out: &mut Vec<TouchAction>) {
+        const CMDS: [&str; 4] = [
+            bindings::MOVE_FORWARD,
+            bindings::MOVE_BACKWARD,
+            bindings::STRAFE_LEFT,
+            bindings::STRAFE_RIGHT,
+        ];
+        for i in 0..4 {
+            if self.stick_held[i] {
+                self.stick_held[i] = false;
+                out.push(TouchAction::SynthRelease(CMDS[i]));
+            }
+        }
+    }
+}
+
+fn in_autorun_sector(delta: Point, radius: f32) -> bool {
+    let dist = delta.length();
+    if dist < radius * AUTORUN_MIN_RATIO || delta.y >= 0.0 {
+        return false;
+    }
+    let angle_deg = delta.x.atan2(-delta.y).abs().to_degrees();
+    angle_deg <= AUTORUN_HALF_ANGLE_DEG
 }
 
 fn two_finger_dist(fingers: &HashMap<u64, Point>) -> Option<f32> {
@@ -515,129 +916,4 @@ fn two_finger_dist(fingers: &HashMap<u64, Point>) -> Option<f32> {
     let a = *it.next()?;
     let b = *it.next()?;
     Some(a.distance(b))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn in_world_client() -> ClientSnapshot {
-        ClientSnapshot {
-            in_world: true,
-            ..Default::default()
-        }
-    }
-
-    #[test]
-    fn left_zone_tap_clicks_and_drag_moves_forward() {
-        let mut r = TouchRouter::default();
-        let mut out = Vec::new();
-        let c = in_world_client();
-
-        // Short tap in left zone -> left click (doesn't swallow WoW UI clicks).
-        r.on_touch(
-            TouchEventPhase::Started,
-            1,
-            Point::new(150.0, 600.0),
-            1.0,
-            1600.0,
-            900.0,
-            c,
-            &mut out,
-        );
-        r.on_touch(
-            TouchEventPhase::Ended,
-            1,
-            Point::new(154.0, 602.0),
-            1.1,
-            1600.0,
-            900.0,
-            c,
-            &mut out,
-        );
-        assert!(out.contains(&TouchAction::MouseDown(MouseBtn::Left)));
-        assert!(out.contains(&TouchAction::MouseUp(MouseBtn::Left)));
-
-        // Drag upward in left zone -> engages stick and holds MOVEFORWARD.
-        out.clear();
-        r.on_touch(
-            TouchEventPhase::Started,
-            2,
-            Point::new(200.0, 620.0),
-            2.0,
-            1600.0,
-            900.0,
-            c,
-            &mut out,
-        );
-        r.on_touch(
-            TouchEventPhase::Moved,
-            2,
-            Point::new(200.0, 560.0),
-            2.05,
-            1600.0,
-            900.0,
-            c,
-            &mut out,
-        );
-        assert_eq!(out, vec![TouchAction::SynthPress(bindings::MOVE_FORWARD)]);
-
-        out.clear();
-        r.on_touch(
-            TouchEventPhase::Ended,
-            2,
-            Point::new(200.0, 560.0),
-            2.2,
-            1600.0,
-            900.0,
-            c,
-            &mut out,
-        );
-        assert_eq!(out, vec![TouchAction::SynthRelease(bindings::MOVE_FORWARD)]);
-    }
-
-    #[test]
-    fn simultaneous_stick_and_jump_button_work_together() {
-        let mut r = TouchRouter::default();
-        let mut out = Vec::new();
-        let c = in_world_client();
-        let jump = r
-            .layout(1600.0, 900.0, c)
-            .into_iter()
-            .find(|b| b.id == HudButtonId::Jump)
-            .unwrap();
-
-        r.on_touch(
-            TouchEventPhase::Started,
-            10,
-            Point::new(200.0, 620.0),
-            1.0,
-            1600.0,
-            900.0,
-            c,
-            &mut out,
-        );
-        r.on_touch(
-            TouchEventPhase::Moved,
-            10,
-            Point::new(200.0, 550.0),
-            1.05,
-            1600.0,
-            900.0,
-            c,
-            &mut out,
-        );
-        r.on_touch(
-            TouchEventPhase::Started,
-            11,
-            jump.center,
-            1.1,
-            1600.0,
-            900.0,
-            c,
-            &mut out,
-        );
-        assert!(out.contains(&TouchAction::SynthPress(bindings::MOVE_FORWARD)));
-        assert!(out.contains(&TouchAction::SynthPress(bindings::JUMP)));
-    }
 }

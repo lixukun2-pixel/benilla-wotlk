@@ -1,13 +1,19 @@
-//! M3 multi-touch bridge connecting Bevy `TouchInput` to `anilla-core::TouchRouter`,
-//! `benilla_app::SynthBindings`, virtual mouse events, and the Android soft keyboard.
+//! 多指触控桥接层：连接 Bevy `TouchInput`、`anilla_core::TouchRouter`、
+//! `benilla_app::{SynthBindings, MobileHudSnapshot, MobileUiQueue}` 与 Android 语音输入。
 //!
-//! - Coexists cleanly with physical Bluetooth/OTG mice & keyboards: emits nothing when untouched.
-//! - Disable via `ANILLA_TOUCH=0` (or legacy `ANILLA_M2_TOUCH=0`) in `benilla-config/android-env.txt`.
+//! - 不干扰外接蓝牙/OTG 键鼠；未触碰时零输出。
+//! - 可在 `benilla-config/android-env.txt` 中设置 `ANILLA_TOUCH=0` 关闭。
 
 use std::collections::VecDeque;
+use std::path::PathBuf;
 
-use anilla_core::{ClientSnapshot, MouseBtn, Point, SafeInsets, TouchAction, TouchEventPhase, TouchRouter};
-use benilla_app::{MobileClientState, SynthBindings};
+use anilla_core::{
+    ClientSnapshot, HudGroup, HudOffsets, MouseBtn, Point, SafeInsets, TouchAction,
+    TouchEventPhase, TouchRouter,
+};
+use benilla_app::{
+    MobileClientState, MobileHudSnapshot, MobileUiQueue, StockFrameLayout, SynthBindings,
+};
 use bevy::input::mouse::{MouseButtonInput, MouseMotion, MouseScrollUnit, MouseWheel};
 use bevy::input::touch::{TouchInput, TouchPhase};
 use bevy::input::ButtonState;
@@ -15,9 +21,9 @@ use bevy::math::DVec2;
 use bevy::prelude::*;
 use bevy::window::{AppLifecycle, CursorMoved, PrimaryWindow};
 
-use crate::ime::SoftKeyboardController;
+use crate::voice;
 
-/// Returns whether the mobile touch bridge & HUD should be enabled for this run.
+/// 判断本次启动是否启用移动端触控 HUD。
 pub(crate) fn touch_enabled() -> bool {
     if std::env::var("ANILLA_TOUCH").as_deref() == Ok("0") {
         return false;
@@ -48,10 +54,14 @@ impl Plugin for TouchPlugin {
                 ..bridge.router.insets
             };
         }
-        app.insert_resource(bridge).add_systems(
-            PreUpdate,
-            drive_touch_bridge.before(bevy::input::InputSystems),
-        );
+        bridge.router.offsets = load_saved_hud_offsets();
+        app.init_resource::<MobileHudSnapshot>()
+            .init_resource::<MobileUiQueue>()
+            .insert_resource(bridge)
+            .add_systems(
+                PreUpdate,
+                drive_touch_bridge.before(bevy::input::InputSystems),
+            );
     }
 }
 
@@ -71,6 +81,58 @@ pub(crate) struct TouchBridge {
     cursor_pos: Option<Vec2>,
     left_held: bool,
     right_held: bool,
+    was_in_world: bool,
+    last_win_size: (f32, f32),
+}
+
+fn hud_layout_file() -> Option<PathBuf> {
+    benilla_app::config_dir().map(|d| d.join("hud-layout.txt"))
+}
+
+fn load_saved_hud_offsets() -> HudOffsets {
+    let Some(path) = hud_layout_file() else {
+        return HudOffsets::default();
+    };
+    match std::fs::read_to_string(&path) {
+        Ok(text) => HudOffsets::deserialize(&text),
+        Err(_) => HudOffsets::default(),
+    }
+}
+
+fn save_hud_offsets(offsets: &HudOffsets) {
+    let Some(path) = hud_layout_file() else {
+        return;
+    };
+    if let Err(err) = std::fs::write(&path, offsets.serialize()) {
+        warn!("anilla-android: failed to save HUD layout {}: {err}", path.display());
+    }
+}
+
+fn build_stock_frame_layout(
+    router: &TouchRouter,
+    win_w: f32,
+    win_h: f32,
+    snap: ClientSnapshot,
+) -> StockFrameLayout {
+    let lay = router.compute_layout(win_w, win_h, snap);
+    let s = lay.scale;
+    let p_off = router.offsets.get_scaled(HudGroup::PlayerFrame, s);
+    let t_off = router.offsets.get_scaled(HudGroup::TargetFrame, s);
+    let m_off = router.offsets.get_scaled(HudGroup::MinimapCluster, s);
+    StockFrameLayout {
+        screen_w: win_w,
+        screen_h: win_h,
+        player_dx: p_off.x,
+        player_dy: p_off.y,
+        target_dx: t_off.x,
+        target_dy: t_off.y,
+        minimap_dx: m_off.x,
+        minimap_dy: m_off.y,
+        chat_x: lay.chat_rect.x,
+        chat_y: lay.chat_rect.y,
+        chat_w: lay.chat_rect.w,
+        chat_h: lay.chat_rect.h,
+    }
 }
 
 fn to_bevy_btn(btn: MouseBtn) -> MouseButton {
@@ -89,12 +151,14 @@ fn to_core_phase(phase: TouchPhase) -> TouchEventPhase {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn drive_touch_bridge(
     mut bridge: ResMut<TouchBridge>,
     time: Res<Time<Real>>,
     mobile: Option<Res<MobileClientState>>,
+    mut hud_snap: Option<ResMut<MobileHudSnapshot>>,
+    mut ui_queue: Option<ResMut<MobileUiQueue>>,
     mut synth: Option<ResMut<SynthBindings>>,
-    mut ime: Option<ResMut<SoftKeyboardController>>,
     mut touches: MessageReader<TouchInput>,
     mut lifecycle: MessageReader<AppLifecycle>,
     mut windows: Query<(Entity, &mut Window), With<PrimaryWindow>>,
@@ -110,6 +174,11 @@ fn drive_touch_bridge(
     let win_h = window.height();
 
     let m = mobile.as_deref().copied().unwrap_or_default();
+    let (has_target, cursor_carrying, has_pet) = hud_snap
+        .as_deref()
+        .map(|s| (s.has_target, s.cursor_carrying, s.has_pet))
+        .unwrap_or((false, false, false));
+
     let snap = ClientSnapshot {
         in_world: m.in_world,
         loading: m.loading,
@@ -117,9 +186,46 @@ fn drive_touch_bridge(
         over_ui: m.over_ui,
         autorun: m.autorun,
         in_vehicle: m.in_vehicle,
+        has_target,
+        cursor_carrying,
+        has_pet,
     };
 
     let mut actions = Vec::new();
+
+    // 1. 消费 ESC 菜单「编辑 HUD」触发请求。
+    if let Some(hs) = hud_snap.as_deref_mut() {
+        if hs.edit_hud_requested {
+            hs.edit_hud_requested = false;
+            bridge.router.enter_edit_mode(&mut actions);
+            if let Some(q) = ui_queue.as_deref_mut() {
+                q.set_edit_mode_visual(true);
+            }
+        }
+    }
+
+    // 2. 消费 Android 语音识别回调文本（直接自动发送到当前聊天频道，绝不弹软键盘）。
+    let voice_lines = voice::drain_results();
+    if !voice_lines.is_empty() {
+        if let Some(q) = ui_queue.as_deref_mut() {
+            for line in voice_lines {
+                q.send_voice_chat(line);
+            }
+        }
+    }
+
+    // 3. 首次进入世界或窗口分辨率变化时自动对齐原版框体（玩家/目标/小地图/底中聊天区）。
+    let live_world = snap.in_world && !snap.loading;
+    let size_changed = (bridge.last_win_size.0 - win_w).abs() > 1.0
+        || (bridge.last_win_size.1 - win_h).abs() > 1.0;
+    if live_world && (!bridge.was_in_world || size_changed) {
+        let stock = build_stock_frame_layout(&bridge.router, win_w, win_h, snap);
+        if let Some(q) = ui_queue.as_deref_mut() {
+            q.sync_stock_frames(stock);
+        }
+    }
+    bridge.was_in_world = live_world;
+    bridge.last_win_size = (win_w, win_h);
 
     for ev in lifecycle.read() {
         if matches!(ev, AppLifecycle::WillSuspend | AppLifecycle::Suspended) {
@@ -132,7 +238,7 @@ fn drive_touch_bridge(
 
     let now = time.elapsed_secs_f64();
 
-    // 1. Feed all raw multi-touch events into the pure-Rust router.
+    // 4. 喂入原始多点触控事件。
     for ev in touches.read() {
         bridge.router.on_touch(
             to_core_phase(ev.phase),
@@ -146,10 +252,11 @@ fn drive_touch_bridge(
         );
     }
 
-    // 2. Run router timers (long-press right-click, world exit cleanup).
+    // 5. 推进路由器计时器（上推 2 秒自动奔跑、动作条/宠物槽长按、自由区长按右键）。
     bridge.router.tick(now, win_w, win_h, snap, &mut actions);
 
-    // 3. Route emitted actions to SynthBindings, IME, or the virtual mouse queue.
+    // 6. 派发动作指令到 SynthBindings / MobileUiQueue / Android 语音 / 虚拟鼠标队列。
+    let mut need_sync_stock = false;
     for act in actions {
         match act {
             TouchAction::SynthPress(cmd) => {
@@ -167,9 +274,57 @@ fn drive_touch_bridge(
                     s.tap(cmd);
                 }
             }
-            TouchAction::ToggleSoftKeyboard => {
-                if let Some(ime) = ime.as_deref_mut() {
-                    ime.request_toggle();
+            TouchAction::TriggerContextMain => {
+                if let Some(q) = ui_queue.as_deref_mut() {
+                    q.trigger_context_main();
+                }
+            }
+            TouchAction::UseActionSlot(slot) => {
+                if let Some(q) = ui_queue.as_deref_mut() {
+                    q.use_action_slot(slot);
+                }
+            }
+            TouchAction::PlaceActionSlot(slot) => {
+                if let Some(q) = ui_queue.as_deref_mut() {
+                    q.place_action_slot(slot);
+                }
+            }
+            TouchAction::PickupActionSlot(slot) => {
+                if let Some(q) = ui_queue.as_deref_mut() {
+                    q.pickup_action_slot(slot);
+                }
+            }
+            TouchAction::CastPetSlot(slot) => {
+                if let Some(q) = ui_queue.as_deref_mut() {
+                    q.cast_pet_slot(slot);
+                }
+            }
+            TouchAction::TogglePetAutocastSlot(slot) => {
+                if let Some(q) = ui_queue.as_deref_mut() {
+                    q.toggle_pet_autocast(slot);
+                }
+            }
+            TouchAction::SelectPet => {
+                if let Some(q) = ui_queue.as_deref_mut() {
+                    q.select_pet();
+                }
+            }
+            TouchAction::FocusChatInput => {
+                if let Some(q) = ui_queue.as_deref_mut() {
+                    q.focus_chat_input();
+                }
+            }
+            TouchAction::StartVoiceInput => {
+                voice::trigger_voice_input();
+            }
+            TouchAction::SyncStockFrames => {
+                need_sync_stock = true;
+            }
+            TouchAction::SaveHudLayout => {
+                save_hud_offsets(&bridge.router.offsets);
+                need_sync_stock = true;
+                if let Some(q) = ui_queue.as_deref_mut() {
+                    q.set_edit_mode_visual(false);
                 }
             }
             TouchAction::MouseMove(p) => {
@@ -190,8 +345,14 @@ fn drive_touch_bridge(
         }
     }
 
-    // 4. Drain queued virtual mouse operations (at most one move or button edge per frame so
-    //    `just_pressed`, `just_released`, and hover updates each get their own frame).
+    if need_sync_stock && live_world {
+        let stock = build_stock_frame_layout(&bridge.router, win_w, win_h, snap);
+        if let Some(q) = ui_queue.as_deref_mut() {
+            q.sync_stock_frames(stock);
+        }
+    }
+
+    // 7. 排空虚拟鼠标操作队列（每帧至多一次移动或一次按键沿，确保 hover / just_pressed 准确）。
     if bridge.queue.is_empty() {
         return;
     }

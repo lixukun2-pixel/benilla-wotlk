@@ -1,12 +1,16 @@
-//! Procedural 2D overlay touch HUD rendered on its own `Camera2d` (order 3, `RenderLayers::from_layers(&[120])`).
+//! 新版 2D 移动端触控 HUD 渲染层（独立 `Camera2d`，`order: 3`，`RenderLayers::from_layers(&[120])`）。
 //!
-//! Draws strictly above `PlayerUiCamera` (order 1) and the dev egui camera (order 2) using
-//! premultiplied alpha compositing so WoW's gamma-decoded UI and 3D world are untouched.
+//! - 所有按钮支持动态加载 3.3.5a 原版 MPQ BLP 图标并圆切镀魔兽暗金/亮蓝立体外框；
+//! - 采用统一组件枚举 `HudElement` + 单一 `Query` 彻底杜绝 Bevy Query 借用冲突；
+//! - 无任何可见元素时自动休眠叠加相机，零额外 GPU 开销。
 
 use std::collections::HashMap;
 
-use anilla_core::{ButtonTone, ClientSnapshot, HudButtonId, HudMode, Point};
-use benilla_app::MobileClientState;
+use anilla_core::{
+    ButtonSpec, ButtonTone, ClientSnapshot, HudButtonId, HudGroup, HudMode, Point, Rect,
+};
+use benilla_app::{MobileClientState, MobileContextKind, MobileHudSnapshot};
+use benilla_assets::AssetSet;
 use bevy::camera::visibility::RenderLayers;
 use bevy::camera::{CameraOutputMode, MsaaWriteback};
 use bevy::prelude::*;
@@ -16,10 +20,9 @@ use bevy::window::PrimaryWindow;
 
 use crate::hud_art;
 use crate::touch::{touch_enabled, TouchBridge};
+use crate::voice;
 
-/// Disjoint render layer dedicated to the mobile touch HUD overlay (well past UI model frames).
 const HUD_RENDER_LAYER: usize = 120;
-/// Above world (0), player UI (1), and dev egui overlay (2).
 const HUD_CAMERA_ORDER: isize = 3;
 
 pub(crate) struct TouchHudPlugin;
@@ -29,7 +32,8 @@ impl Plugin for TouchHudPlugin {
         if !touch_enabled() {
             return;
         }
-        app.add_systems(Startup, spawn_hud)
+        app.init_resource::<HudArtBank>()
+            .add_systems(Startup, spawn_hud)
             .add_systems(Update, sync_hud_visuals);
     }
 }
@@ -37,44 +41,102 @@ impl Plugin for TouchHudPlugin {
 #[derive(Component)]
 struct HudOverlayCamera;
 
-#[derive(Component)]
-struct HudButtonVisual(HudButtonId);
+/// 全部 HUD 2D 精灵实体统一标记（单 Query 驱动，零互斥冲突）。
+#[derive(Component, Clone, Copy, PartialEq, Eq, Debug)]
+enum HudElement {
+    ChatPanel,
+    XpBarBg,
+    XpBarFill,
+    StickRing,
+    StickKnob,
+    StickTopAutoRun,
+    StickTopChargeRing,
+    StickCenterAutoRun,
+    RadialBackdrop,
+    EditGrid,
+    EditBox(HudGroup),
+    Button(HudButtonId),
+}
 
-#[derive(Component)]
-struct StickRingVisual;
+/// 静态程序化纹理库 + 动态 MPQ 原版 BLP 圆切图标缓存。
+#[derive(Resource, Default)]
+struct HudArtBank {
+    white_px: Handle<Image>,
+    chat_panel: Handle<Image>,
+    stick_ring: Handle<Image>,
+    stick_knob: Handle<Image>,
+    autorun_fallback: Handle<Image>,
+    charge_ring: Handle<Image>,
+    radial_backdrop: Handle<Image>,
+    edit_grid: Handle<Image>,
+    edit_box_idle: Handle<Image>,
+    edit_box_active: Handle<Image>,
+    empty_slot: Handle<Image>,
+    empty_slot_drop: Handle<Image>,
+    gear_gold: Handle<Image>,
+    eye_open: Handle<Image>,
+    eye_slash: Handle<Image>,
+    speaker_idle: Handle<Image>,
+    speaker_live: Handle<Image>,
+    chat_bubble: Handle<Image>,
+    chevron_up: Handle<Image>,
+    chevron_down: Handle<Image>,
+    target_enemy: Handle<Image>,
+    target_friend: Handle<Image>,
+    jump_icon: Handle<Image>,
+    static_buttons: HashMap<HudButtonId, Handle<Image>>,
+    /// 缓存键：(归一化 BLP 路径, 是否微菜单裁剪, 边框色调, 激活蓝光) -> 圆切贴图句柄。
+    wow_icons: HashMap<(String, bool, ButtonTone, bool), Option<Handle<Image>>>,
+}
 
-#[derive(Component)]
-struct StickKnobVisual;
-
-fn default_tone(id: HudButtonId) -> ButtonTone {
-    match id {
-        HudButtonId::Jump
-        | HudButtonId::Action1
-        | HudButtonId::Action2
-        | HudButtonId::Action3
-        | HudButtonId::Action4
-        | HudButtonId::Menu
-        | HudButtonId::RadialBag
-        | HudButtonId::RadialQuest => ButtonTone::Gold,
-        HudButtonId::Interact
-        | HudButtonId::Target
-        | HudButtonId::RadialChar
-        | HudButtonId::RadialSpell
-        | HudButtonId::RadialTalent
-        | HudButtonId::RadialLfg => ButtonTone::Steel,
-        HudButtonId::AutoRun | HudButtonId::RadialMap => ButtonTone::Emerald,
-        HudButtonId::VehicleExit | HudButtonId::RadialEsc => ButtonTone::Crimson,
-        HudButtonId::Keyboard | HudButtonId::HudToggle => ButtonTone::Slate,
+impl HudArtBank {
+    /// 加载并缓存任意 3.3.5a MPQ BLP 图标为圆形暗金/亮蓝圆章。
+    fn resolve_wow_icon(
+        &mut self,
+        path: &str,
+        micro_crop: bool,
+        tone: ButtonTone,
+        blue_active: bool,
+        assets: Option<&mut AssetSet>,
+        images: &mut Assets<Image>,
+    ) -> Option<Handle<Image>> {
+        let key_path = path.trim().replace('/', "\\").to_ascii_lowercase();
+        if key_path.is_empty() {
+            return None;
+        }
+        let key = (key_path, micro_crop, tone, blue_active);
+        if let Some(cached) = self.wow_icons.get(&key) {
+            return cached.clone();
+        }
+        let assets = assets?;
+        let uv_crop = if micro_crop {
+            // 3.3.5a UI-MicroButton-*-Up.blp 尺寸 32x64，有效图标位于下半区域。
+            (0.08, 0.36, 0.92, 0.95)
+        } else {
+            (0.06, 0.06, 0.94, 0.94)
+        };
+        let handle = assets.decode_rgba(path).map(|(w, h, rgba)| {
+            images.add(hud_art::compose_wow_icon_medallion(
+                &rgba,
+                w,
+                h,
+                uv_crop,
+                tone,
+                blue_active,
+            ))
+        });
+        self.wow_icons.insert(key, handle.clone());
+        handle
     }
 }
 
-fn spawn_hud(mut commands: Commands, mut images: ResMut<Assets<Image>>) {
-    // Use dynamic `from_layers` (not const `RenderLayers::layer`) because layer 120 exceeds
-    // Bevy's inline 64-layer const storage bound while staying well clear of benilla's 0..=62.
+fn spawn_hud(
+    mut commands: Commands,
+    mut images: ResMut<Assets<Image>>,
+    mut bank: ResMut<HudArtBank>,
+) {
     let layer = RenderLayers::from_layers(&[HUD_RENDER_LAYER]);
 
-    // Match `debug_panel::spawn_egui_camera`: `Msaa::Off` to share the 2D target depth texture
-    // cleanly, transparent clear, and premultiplied blit over the decoded swapchain.
     commands.spawn((
         Name::new("anilla touch-HUD camera"),
         HudOverlayCamera,
@@ -93,74 +155,138 @@ fn spawn_hud(mut commands: Commands, mut images: ResMut<Assets<Image>>) {
         },
     ));
 
-    // Pre-spawn one reusable Sprite per HUD button so runtime frames do zero allocations.
-    for id in HudButtonId::ALL {
-        let tex = images.add(hud_art::make_button_image(id.label(), default_tone(id)));
+    // 生成并缓存全部基础与矢量纹理。
+    bank.white_px = images.add(hud_art::make_white_pixel_image());
+    bank.chat_panel = images.add(hud_art::make_chat_panel_image());
+    bank.stick_ring = images.add(hud_art::make_stick_ring_image());
+    bank.stick_knob = images.add(hud_art::make_stick_knob_image());
+    bank.autorun_fallback = images.add(hud_art::make_autorun_wing_icon_image());
+    bank.charge_ring = images.add(hud_art::make_charge_ring_image());
+    bank.radial_backdrop = images.add(hud_art::make_radial_backdrop_image());
+    bank.edit_grid = images.add(hud_art::make_edit_grid_image());
+    bank.edit_box_idle = images.add(hud_art::make_edit_box_image(false));
+    bank.edit_box_active = images.add(hud_art::make_edit_box_image(true));
+    bank.empty_slot = images.add(hud_art::make_empty_slot_image(false));
+    bank.empty_slot_drop = images.add(hud_art::make_empty_slot_image(true));
+    bank.gear_gold = images.add(hud_art::make_gear_icon_image(ButtonTone::Gold));
+    bank.eye_open = images.add(hud_art::make_eye_icon_image(false));
+    bank.eye_slash = images.add(hud_art::make_eye_icon_image(true));
+    bank.speaker_idle = images.add(hud_art::make_speaker_icon_image(false));
+    bank.speaker_live = images.add(hud_art::make_speaker_icon_image(true));
+    bank.chat_bubble = images.add(hud_art::make_chat_bubble_icon_image());
+    bank.chevron_up = images.add(hud_art::make_chevron_icon_image(false));
+    bank.chevron_down = images.add(hud_art::make_chevron_icon_image(true));
+    bank.target_enemy = images.add(hud_art::make_target_enemy_icon_image());
+    bank.target_friend = images.add(hud_art::make_target_friend_icon_image());
+    bank.jump_icon = images.add(hud_art::make_jump_icon_image());
+
+    let static_specs: [(HudButtonId, &str, ButtonTone); 19] = [
+        (HudButtonId::PageHold2, "2", ButtonTone::Gold),
+        (HudButtonId::PageHold3, "3", ButtonTone::Gold),
+        (HudButtonId::PageHold4, "4", ButtonTone::Gold),
+        (HudButtonId::PageHold5, "5", ButtonTone::Gold),
+        (HudButtonId::VehicleExit, "EXIT", ButtonTone::Crimson),
+        (HudButtonId::RadialChar, "CHR", ButtonTone::Gold),
+        (HudButtonId::RadialSpell, "SPL", ButtonTone::Gold),
+        (HudButtonId::RadialTalent, "TAL", ButtonTone::Steel),
+        (HudButtonId::RadialAchieve, "ACH", ButtonTone::Gold),
+        (HudButtonId::RadialQuest, "QST", ButtonTone::Gold),
+        (HudButtonId::RadialAllBags, "BAG", ButtonTone::Gold),
+        (HudButtonId::RadialSocial, "SOC", ButtonTone::Steel),
+        (HudButtonId::RadialPvp, "PVP", ButtonTone::Steel),
+        (HudButtonId::RadialLfg, "LFG", ButtonTone::Emerald),
+        (HudButtonId::RadialEsc, "ESC", ButtonTone::Crimson),
+        (HudButtonId::RadialClose, "X", ButtonTone::Slate),
+        (HudButtonId::EditSnapToggle, "GRID", ButtonTone::Steel),
+        (HudButtonId::EditReset, "RST", ButtonTone::Slate),
+        (HudButtonId::EditLockSave, "LOCK", ButtonTone::Emerald),
+    ];
+    for (id, lbl, tone) in static_specs {
+        let h = images.add(hud_art::make_button_image(lbl, tone));
+        bank.static_buttons.insert(id, h);
+    }
+
+    let mut spawn_el = |kind: HudElement, img: Handle<Image>, z: f32| {
         commands.spawn((
-            HudButtonVisual(id),
+            kind,
             Sprite {
-                image: tex,
+                image: img,
                 custom_size: Some(Vec2::splat(64.0)),
                 color: Color::WHITE,
                 ..default()
             },
-            Transform::from_xyz(0.0, 0.0, if id.is_radial() { 20.0 } else { 10.0 }),
+            Transform::from_xyz(0.0, 0.0, z),
             Visibility::Hidden,
             layer.clone(),
         ));
+    };
+
+    // 背景与辅助层。
+    spawn_el(HudElement::ChatPanel, bank.chat_panel.clone(), 1.0);
+    spawn_el(HudElement::XpBarBg, bank.white_px.clone(), 2.0);
+    spawn_el(HudElement::XpBarFill, bank.white_px.clone(), 2.5);
+    spawn_el(HudElement::StickRing, bank.stick_ring.clone(), 5.0);
+    spawn_el(HudElement::StickKnob, bank.stick_knob.clone(), 6.0);
+    spawn_el(HudElement::StickTopChargeRing, bank.charge_ring.clone(), 6.8);
+    spawn_el(HudElement::StickTopAutoRun, bank.autorun_fallback.clone(), 7.0);
+    spawn_el(HudElement::StickCenterAutoRun, bank.autorun_fallback.clone(), 7.2);
+    spawn_el(HudElement::RadialBackdrop, bank.radial_backdrop.clone(), 19.0);
+    spawn_el(HudElement::EditGrid, bank.edit_grid.clone(), 28.0);
+    for g in HudGroup::ALL {
+        spawn_el(HudElement::EditBox(g), bank.edit_box_idle.clone(), 29.0);
     }
 
-    // Floating virtual joystick ring + thumb knob.
-    let ring_tex = images.add(hud_art::make_stick_ring_image());
-    commands.spawn((
-        StickRingVisual,
-        Sprite {
-            image: ring_tex,
-            custom_size: Some(Vec2::splat(152.0)),
-            color: Color::WHITE,
-            ..default()
-        },
-        Transform::from_xyz(0.0, 0.0, 5.0),
-        Visibility::Hidden,
-        layer.clone(),
-    ));
-
-    let knob_tex = images.add(hud_art::make_stick_knob_image());
-    commands.spawn((
-        StickKnobVisual,
-        Sprite {
-            image: knob_tex,
-            custom_size: Some(Vec2::splat(64.0)),
-            color: Color::WHITE,
-            ..default()
-        },
-        Transform::from_xyz(0.0, 0.0, 6.0),
-        Visibility::Hidden,
-        layer,
-    ));
+    // 预生成全部 HUD 按钮实体。
+    for id in HudButtonId::all() {
+        let init_img = match id {
+            HudButtonId::Menu => bank.gear_gold.clone(),
+            HudButtonId::HudToggle => bank.eye_open.clone(),
+            HudButtonId::TargetEnemy => bank.target_enemy.clone(),
+            HudButtonId::TargetFriend => bank.target_friend.clone(),
+            HudButtonId::Jump => bank.jump_icon.clone(),
+            HudButtonId::ChatExpand => bank.chevron_up.clone(),
+            HudButtonId::ChatType => bank.chat_bubble.clone(),
+            HudButtonId::ChatVoice => bank.speaker_idle.clone(),
+            _ => bank
+                .static_buttons
+                .get(&id)
+                .cloned()
+                .unwrap_or_else(|| bank.empty_slot.clone()),
+        };
+        let z = if id.is_edit_toolbar() {
+            34.0
+        } else if id.is_radial() {
+            21.0
+        } else if matches!(id, HudButtonId::PetSlot(0 | 1)) {
+            13.0
+        } else if matches!(id, HudButtonId::ContextMain) {
+            11.0
+        } else {
+            10.0
+        };
+        spawn_el(HudElement::Button(id), init_img, z);
+    }
 }
 
 fn screen_to_cam2d(p: Point, win_w: f32, win_h: f32, z: f32) -> Vec3 {
     Vec3::new(p.x - win_w * 0.5, win_h * 0.5 - p.y, z)
 }
 
+fn rect_to_cam2d(r: Rect, win_w: f32, win_h: f32, z: f32) -> Vec3 {
+    screen_to_cam2d(r.center(), win_w, win_h, z)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn sync_hud_visuals(
     bridge: Option<Res<TouchBridge>>,
     mobile: Option<Res<MobileClientState>>,
+    hud_snap: Option<Res<MobileHudSnapshot>>,
+    mut assets: Option<ResMut<AssetSet>>,
+    mut images: ResMut<Assets<Image>>,
+    mut bank: ResMut<HudArtBank>,
     windows: Query<&Window, With<PrimaryWindow>>,
     mut cam_q: Query<&mut Camera, With<HudOverlayCamera>>,
-    mut btn_q: Query<
-        (&HudButtonVisual, &mut Transform, &mut Sprite, &mut Visibility),
-        (Without<StickRingVisual>, Without<StickKnobVisual>),
-    >,
-    mut ring_q: Query<
-        (&mut Transform, &mut Sprite, &mut Visibility),
-        (With<StickRingVisual>, Without<StickKnobVisual>, Without<HudButtonVisual>),
-    >,
-    mut knob_q: Query<
-        (&mut Transform, &mut Sprite, &mut Visibility),
-        (With<StickKnobVisual>, Without<StickRingVisual>, Without<HudButtonVisual>),
-    >,
+    mut elem_q: Query<(&HudElement, &mut Transform, &mut Sprite, &mut Visibility)>,
 ) {
     let (Some(bridge), Ok(win)) = (bridge, windows.single()) else {
         return;
@@ -172,6 +298,7 @@ fn sync_hud_visuals(
     }
 
     let m = mobile.as_deref().copied().unwrap_or_default();
+    let hs = hud_snap.as_deref();
     let snap = ClientSnapshot {
         in_world: m.in_world,
         loading: m.loading,
@@ -179,72 +306,512 @@ fn sync_hud_visuals(
         over_ui: m.over_ui,
         autorun: m.autorun,
         in_vehicle: m.in_vehicle,
+        has_target: hs.is_some_and(|s| s.has_target),
+        cursor_carrying: hs.is_some_and(|s| s.cursor_carrying),
+        has_pet: hs.is_some_and(|s| s.has_pet),
     };
 
     let mode = bridge.router.hud_mode(snap);
-    let specs = bridge.router.layout(w, h, snap);
-    let spec_map: HashMap<HudButtonId, anilla_core::ButtonSpec> =
-        specs.into_iter().map(|s| (s.id, s)).collect();
+    let lay = bridge.router.compute_layout(w, h, snap);
+    let spec_map: HashMap<HudButtonId, ButtonSpec> =
+        lay.buttons.iter().copied().map(|s| (s.id, s)).collect();
+    let edit_map: HashMap<HudGroup, Rect> = lay
+        .edit_boxes
+        .iter()
+        .map(|eb| (eb.group, eb.rect))
+        .collect();
     let pressed = bridge.router.pressed_buttons();
-    let stick = bridge.router.stick_visual();
+    let stick = bridge.router.stick_visual(w, h, snap);
+    let active_page = bridge.router.active_bar_page();
+    let hud_hidden = bridge.router.is_hud_hidden();
+    let is_edit = bridge.router.is_edit_mode();
+    let editing_group = bridge.router.editing_group();
+    let voice_live = voice::is_listening();
+    let show_world_chrome = matches!(
+        mode,
+        HudMode::InWorld | HudMode::RadialOpen | HudMode::EditLayout
+    );
+
+    // 解析自动奔跑飞翼靴原版图标（一次解码后永久缓存）。
+    let autorun_tex = bank
+        .resolve_wow_icon(
+            r"Interface\Icons\Ability_Rogue_Sprint",
+            false,
+            ButtonTone::Crimson,
+            false,
+            assets.as_deref_mut(),
+            &mut images,
+        )
+        .unwrap_or_else(|| bank.autorun_fallback.clone());
 
     let mut any_visible = false;
 
-    for (btn, mut tf, mut sprite, mut vis) in &mut btn_q {
-        if let Some(spec) = spec_map.get(&btn.0) {
-            any_visible = true;
-            *vis = Visibility::Visible;
-            let is_pressed = pressed.contains(&btn.0);
-            let is_lit = (btn.0 == HudButtonId::AutoRun && m.autorun)
-                || (btn.0 == HudButtonId::Menu && mode == HudMode::RadialOpen)
-                || (btn.0 == HudButtonId::Keyboard && m.typing);
+    for (kind, mut tf, mut sprite, mut vis) in &mut elem_q {
+        match *kind {
+            HudElement::ChatPanel => {
+                if show_world_chrome {
+                    any_visible = true;
+                    *vis = Visibility::Visible;
+                    sprite.custom_size = Some(Vec2::new(lay.chat_rect.w, lay.chat_rect.h));
+                    sprite.color = Color::srgba(
+                        1.0,
+                        1.0,
+                        1.0,
+                        if bridge.router.chat_expanded { 0.92 } else { 0.72 },
+                    );
+                    tf.translation = rect_to_cam2d(lay.chat_rect, w, h, 1.0);
+                } else {
+                    *vis = Visibility::Hidden;
+                }
+            }
+            HudElement::XpBarBg => {
+                if show_world_chrome {
+                    any_visible = true;
+                    *vis = Visibility::Visible;
+                    sprite.custom_size = Some(Vec2::new(lay.xp_bar_rect.w, lay.xp_bar_rect.h));
+                    sprite.color = Color::srgba(0.05, 0.06, 0.09, 0.84);
+                    tf.translation = rect_to_cam2d(lay.xp_bar_rect, w, h, 2.0);
+                } else {
+                    *vis = Visibility::Hidden;
+                }
+            }
+            HudElement::XpBarFill => {
+                let ratio = hs.map_or(0.0, |s| s.xp_ratio).clamp(0.0, 1.0);
+                let rested = hs.is_some_and(|s| s.xp_rested);
+                if show_world_chrome && ratio > 0.002 {
+                    any_visible = true;
+                    *vis = Visibility::Visible;
+                    let pad = 2.0 * lay.scale;
+                    let fw = ((lay.xp_bar_rect.w - pad * 2.0) * ratio).max(2.0);
+                    let fh = (lay.xp_bar_rect.h - pad * 2.0).max(2.0);
+                    let fill_rect = Rect::new(
+                        lay.xp_bar_rect.x + pad,
+                        lay.xp_bar_rect.y + pad,
+                        fw,
+                        fh,
+                    );
+                    sprite.custom_size = Some(Vec2::new(fw, fh));
+                    sprite.color = if rested {
+                        Color::srgba(0.24, 0.56, 0.96, 0.94)
+                    } else {
+                        Color::srgba(0.60, 0.24, 0.88, 0.94)
+                    };
+                    tf.translation = rect_to_cam2d(fill_rect, w, h, 2.5);
+                } else {
+                    *vis = Visibility::Hidden;
+                }
+            }
+            HudElement::StickRing => {
+                if stick.visible {
+                    any_visible = true;
+                    *vis = Visibility::Visible;
+                    sprite.custom_size = Some(Vec2::splat(stick.radius * 2.0));
+                    sprite.color = Color::srgba(
+                        1.0,
+                        1.0,
+                        1.0,
+                        if stick.dragging || stick.autorun_active { 0.96 } else { 0.72 },
+                    );
+                    tf.translation = screen_to_cam2d(stick.origin, w, h, 5.0);
+                } else {
+                    *vis = Visibility::Hidden;
+                }
+            }
+            HudElement::StickKnob => {
+                if stick.visible && !stick.autorun_active {
+                    any_visible = true;
+                    *vis = Visibility::Visible;
+                    sprite.custom_size = Some(Vec2::splat(stick.radius * 0.72));
+                    sprite.color = Color::srgba(
+                        1.0,
+                        1.0,
+                        1.0,
+                        if stick.dragging { 0.98 } else { 0.74 },
+                    );
+                    tf.translation = screen_to_cam2d(stick.knob, w, h, 6.0);
+                } else {
+                    *vis = Visibility::Hidden;
+                }
+            }
+            HudElement::StickTopChargeRing => {
+                if stick.visible && stick.dragging && stick.autorun_charge > 0.05 {
+                    any_visible = true;
+                    *vis = Visibility::Visible;
+                    let scale = 1.0 + (1.0 - stick.autorun_charge) * 0.25;
+                    sprite.custom_size =
+                        Some(Vec2::splat(stick.autorun_badge_radius * 2.32 * scale));
+                    sprite.color = Color::srgba(
+                        1.0,
+                        0.92,
+                        0.45,
+                        if stick.autorun_armed {
+                            0.98
+                        } else {
+                            0.25 + 0.60 * stick.autorun_charge
+                        },
+                    );
+                    tf.translation = screen_to_cam2d(stick.autorun_badge_center, w, h, 6.8);
+                } else {
+                    *vis = Visibility::Hidden;
+                }
+            }
+            HudElement::StickTopAutoRun => {
+                if stick.visible && stick.dragging && stick.autorun_charge > 0.08 {
+                    any_visible = true;
+                    *vis = Visibility::Visible;
+                    sprite.image = autorun_tex.clone();
+                    sprite.custom_size = Some(Vec2::splat(stick.autorun_badge_radius * 2.0));
+                    let a = if stick.autorun_armed {
+                        1.0
+                    } else {
+                        0.28 + 0.62 * stick.autorun_charge
+                    };
+                    sprite.color = Color::srgba(1.0, 1.0, 1.0, a);
+                    tf.translation = screen_to_cam2d(stick.autorun_badge_center, w, h, 7.0);
+                } else {
+                    *vis = Visibility::Hidden;
+                }
+            }
+            HudElement::StickCenterAutoRun => {
+                if stick.visible && stick.autorun_active {
+                    any_visible = true;
+                    *vis = Visibility::Visible;
+                    sprite.image = autorun_tex.clone();
+                    sprite.custom_size = Some(Vec2::splat(stick.radius * 0.78));
+                    sprite.color = Color::srgba(1.12, 1.08, 0.96, 0.98);
+                    tf.translation = screen_to_cam2d(stick.origin, w, h, 7.2);
+                } else {
+                    *vis = Visibility::Hidden;
+                }
+            }
+            HudElement::RadialBackdrop => {
+                if mode == HudMode::RadialOpen {
+                    any_visible = true;
+                    *vis = Visibility::Visible;
+                    let diam = 376.0 * lay.scale;
+                    sprite.custom_size = Some(Vec2::splat(diam));
+                    sprite.color = Color::WHITE;
+                    tf.translation = screen_to_cam2d(Point::new(w * 0.5, h * 0.48), w, h, 19.0);
+                } else {
+                    *vis = Visibility::Hidden;
+                }
+            }
+            HudElement::EditGrid => {
+                if is_edit {
+                    any_visible = true;
+                    *vis = Visibility::Visible;
+                    sprite.custom_size = Some(Vec2::new(w, h));
+                    sprite.color = Color::WHITE;
+                    tf.translation = Vec3::new(0.0, 0.0, 28.0);
+                } else {
+                    *vis = Visibility::Hidden;
+                }
+            }
+            HudElement::EditBox(group) => {
+                if is_edit {
+                    if let Some(&r) = edit_map.get(&group) {
+                        any_visible = true;
+                        *vis = Visibility::Visible;
+                        let active = editing_group == Some(group);
+                        sprite.image = if active {
+                            bank.edit_box_active.clone()
+                        } else {
+                            bank.edit_box_idle.clone()
+                        };
+                        sprite.custom_size = Some(Vec2::new(r.w, r.h));
+                        sprite.color = Color::WHITE;
+                        tf.translation = rect_to_cam2d(r, w, h, 29.0);
+                    } else {
+                        *vis = Visibility::Hidden;
+                    }
+                } else {
+                    *vis = Visibility::Hidden;
+                }
+            }
+            HudElement::Button(id) => {
+                let Some(spec) = spec_map.get(&id) else {
+                    *vis = Visibility::Hidden;
+                    continue;
+                };
+                any_visible = true;
+                *vis = Visibility::Visible;
 
-            let scale = if is_pressed { 0.90 } else { 1.0 };
-            let diam = spec.radius * 2.0 * scale;
-            sprite.custom_size = Some(Vec2::splat(diam));
-            sprite.color = if is_pressed {
-                Color::srgba(1.25, 1.25, 1.25, 1.0)
-            } else if is_lit {
-                Color::srgba(1.18, 1.12, 0.85, 0.98)
-            } else {
-                Color::srgba(1.0, 1.0, 1.0, 0.84)
-            };
-            let z = if btn.0.is_radial() { 20.0 } else { 10.0 };
-            tf.translation = screen_to_cam2d(spec.center, w, h, z);
-        } else if *vis != Visibility::Hidden {
-            *vis = Visibility::Hidden;
+                let is_pressed = pressed.contains(&id);
+                let (tex, tint) = resolve_button_visual(
+                    id,
+                    spec,
+                    is_pressed,
+                    active_page,
+                    hud_hidden,
+                    bridge.router.chat_expanded,
+                    bridge.router.edit_snap,
+                    mode,
+                    voice_live,
+                    hs,
+                    &mut bank,
+                    assets.as_deref_mut(),
+                    &mut images,
+                );
+                sprite.image = tex;
+                sprite.color = tint;
+                let scale = if is_pressed { 0.90 } else { 1.0 };
+                sprite.custom_size = Some(Vec2::splat(spec.radius * 2.0 * scale));
+                let z = if id.is_edit_toolbar() {
+                    34.0
+                } else if id.is_radial() {
+                    21.0
+                } else if matches!(id, HudButtonId::PetSlot(0 | 1)) {
+                    13.0
+                } else if matches!(id, HudButtonId::ContextMain) {
+                    11.0
+                } else {
+                    10.0
+                };
+                tf.translation = screen_to_cam2d(spec.center, w, h, z);
+            }
         }
     }
 
-    if stick.active {
-        any_visible = true;
-        if let Ok((mut tf, mut sprite, mut vis)) = ring_q.single_mut() {
-            *vis = Visibility::Visible;
-            sprite.custom_size = Some(Vec2::splat(stick.radius * 2.0));
-            tf.translation = screen_to_cam2d(stick.origin, w, h, 5.0);
-        }
-        if let Ok((mut tf, mut sprite, mut vis)) = knob_q.single_mut() {
-            *vis = Visibility::Visible;
-            sprite.custom_size = Some(Vec2::splat(stick.radius * 0.82));
-            tf.translation = screen_to_cam2d(stick.knob, w, h, 6.0);
-        }
-    } else {
-        if let Ok((_, _, mut vis)) = ring_q.single_mut() {
-            if *vis != Visibility::Hidden {
-                *vis = Visibility::Hidden;
-            }
-        }
-        if let Ok((_, _, mut vis)) = knob_q.single_mut() {
-            if *vis != Visibility::Hidden {
-                *vis = Visibility::Hidden;
-            }
-        }
-    }
-
-    // Sleep the overlay camera when nothing is visible so hidden state costs zero GPU work.
     if let Ok(mut cam) = cam_q.single_mut() {
         if cam.is_active != any_visible {
             cam.is_active = any_visible;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_button_visual(
+    id: HudButtonId,
+    spec: &ButtonSpec,
+    is_pressed: bool,
+    active_page: u8,
+    hud_hidden: bool,
+    chat_expanded: bool,
+    edit_snap: bool,
+    mode: HudMode,
+    voice_live: bool,
+    hs: Option<&MobileHudSnapshot>,
+    bank: &mut HudArtBank,
+    mut assets: Option<&mut AssetSet>,
+    images: &mut Assets<Image>,
+) -> (Handle<Image>, Color) {
+    let mut tint = if is_pressed {
+        Color::srgba(1.22, 1.22, 1.22, 1.0)
+    } else {
+        Color::srgba(1.0, 1.0, 1.0, 0.92)
+    };
+
+    match id {
+        HudButtonId::Menu => {
+            if mode == HudMode::RadialOpen {
+                tint = Color::srgba(1.25, 1.15, 0.80, 1.0);
+            }
+            (bank.gear_gold.clone(), tint)
+        }
+        HudButtonId::HudToggle => {
+            let tex = if hud_hidden {
+                bank.eye_slash.clone()
+            } else {
+                bank.eye_open.clone()
+            };
+            (tex, tint)
+        }
+        HudButtonId::TargetEnemy => (bank.target_enemy.clone(), tint),
+        HudButtonId::TargetFriend => (bank.target_friend.clone(), tint),
+        HudButtonId::Jump => (bank.jump_icon.clone(), tint),
+        HudButtonId::ChatExpand => {
+            let tex = if chat_expanded {
+                bank.chevron_down.clone()
+            } else {
+                bank.chevron_up.clone()
+            };
+            (tex, tint)
+        }
+        HudButtonId::ChatType => (bank.chat_bubble.clone(), tint),
+        HudButtonId::ChatVoice => {
+            let tex = if voice_live {
+                tint = Color::srgba(1.25, 0.92, 0.92, 1.0);
+                bank.speaker_live.clone()
+            } else {
+                bank.speaker_idle.clone()
+            };
+            (tex, tint)
+        }
+        HudButtonId::PageHold2
+        | HudButtonId::PageHold3
+        | HudButtonId::PageHold4
+        | HudButtonId::PageHold5 => {
+            let active = id.page_hold_target() == Some(active_page);
+            if active {
+                tint = Color::srgba(1.30, 1.12, 0.65, 1.0);
+            }
+            let tex = bank
+                .static_buttons
+                .get(&id)
+                .cloned()
+                .unwrap_or_else(|| bank.empty_slot.clone());
+            (tex, tint)
+        }
+        HudButtonId::EditSnapToggle => {
+            tint = if edit_snap {
+                Color::srgba(0.78, 1.12, 1.30, 1.0)
+            } else {
+                Color::srgba(0.65, 0.65, 0.70, 0.82)
+            };
+            let tex = bank
+                .static_buttons
+                .get(&id)
+                .cloned()
+                .unwrap_or_else(|| bank.empty_slot.clone());
+            (tex, tint)
+        }
+        HudButtonId::ContextMain => {
+            let kind = hs.map_or(MobileContextKind::Attack, |s| s.context_kind);
+            let path = match kind {
+                MobileContextKind::Attack => hs
+                    .and_then(|s| s.auto_attack_icon.as_deref())
+                    .unwrap_or(r"Interface\Icons\INV_Sword_04"),
+                MobileContextKind::Loot => r"Interface\Icons\INV_Misc_Bag_08",
+                MobileContextKind::Gear => r"Interface\Cursor\Interact",
+                MobileContextKind::Repair => r"Interface\Cursor\RepairNPC",
+                MobileContextKind::Buy => r"Interface\Cursor\Buy",
+                MobileContextKind::Speak => r"Interface\Cursor\Speak",
+                MobileContextKind::Quest => r"Interface\GossipFrame\AvailableQuestIcon",
+                MobileContextKind::QuestTurnIn => r"Interface\GossipFrame\ActiveQuestIcon",
+                MobileContextKind::Trainer => r"Interface\Cursor\Trainer",
+                MobileContextKind::Taxi => r"Interface\Cursor\Taxi",
+                MobileContextKind::Innkeeper => r"Interface\Cursor\Innkeeper",
+                MobileContextKind::Mail => r"Interface\Cursor\Mail",
+            };
+            let tex = bank
+                .resolve_wow_icon(path, false, ButtonTone::Gold, false, assets.as_deref_mut(), images)
+                .unwrap_or_else(|| bank.gear_gold.clone());
+            (tex, tint)
+        }
+        HudButtonId::ActionArcSlot(_) | HudButtonId::Bar6Slot(_) => {
+            let carrying = hs.is_some_and(|s| s.cursor_carrying);
+            let slot_1based = id.wow_action_slot(active_page).unwrap_or(1) as usize;
+            let slot_data = hs.and_then(|s| s.action_slots.get(slot_1based - 1));
+            if let Some(sd) = slot_data {
+                if let Some(ref tex_path) = sd.texture {
+                    let tex = bank
+                        .resolve_wow_icon(
+                            tex_path,
+                            false,
+                            ButtonTone::Gold,
+                            sd.active,
+                            assets.as_deref_mut(),
+                            images,
+                        )
+                        .unwrap_or_else(|| bank.empty_slot.clone());
+                    if sd.on_cooldown {
+                        tint = Color::srgba(0.45, 0.45, 0.50, 0.88);
+                    } else if !sd.usable {
+                        tint = Color::srgba(0.55, 0.62, 0.82, 0.88);
+                    } else if carrying {
+                        tint = Color::srgba(1.22, 1.15, 0.72, 1.0);
+                    }
+                    return (tex, tint);
+                }
+            }
+            let empty = if carrying {
+                bank.empty_slot_drop.clone()
+            } else {
+                bank.empty_slot.clone()
+            };
+            (empty, Color::srgba(1.0, 1.0, 1.0, if carrying { 0.95 } else { 0.65 }))
+        }
+        HudButtonId::PetCenter => {
+            let icon_path = hs
+                .and_then(|s| s.pet_portrait_icon.as_deref())
+                .unwrap_or(r"Interface\Icons\Ability_Hunter_BeastCall");
+            let tex = bank
+                .resolve_wow_icon(
+                    icon_path,
+                    false,
+                    ButtonTone::Steel,
+                    false,
+                    assets.as_deref_mut(),
+                    images,
+                )
+                .unwrap_or_else(|| bank.empty_slot.clone());
+            (tex, tint)
+        }
+        HudButtonId::PetSlot(idx) => {
+            let ps = hs.and_then(|s| s.pet_slots.get(usize::from(idx)));
+            if let Some(p) = ps {
+                if let Some(ref tex_path) = p.texture {
+                    let tone = if p.autocast_enabled {
+                        ButtonTone::Gold
+                    } else {
+                        spec.tone
+                    };
+                    let tex = bank
+                        .resolve_wow_icon(
+                            tex_path,
+                            false,
+                            tone,
+                            p.active,
+                            assets.as_deref_mut(),
+                            images,
+                        )
+                        .unwrap_or_else(|| bank.empty_slot.clone());
+                    if p.on_cooldown {
+                        tint = Color::srgba(0.45, 0.45, 0.50, 0.88);
+                    } else if !p.usable {
+                        tint = Color::srgba(0.55, 0.58, 0.66, 0.85);
+                    }
+                    return (tex, tint);
+                }
+            }
+            (bank.empty_slot.clone(), Color::srgba(1.0, 1.0, 1.0, 0.55))
+        }
+        // 缩小版 10 项原版图标圆形菜单（原版微型菜单去知识库 9 项 + 打开全部背包）。
+        HudButtonId::RadialChar
+        | HudButtonId::RadialSpell
+        | HudButtonId::RadialTalent
+        | HudButtonId::RadialAchieve
+        | HudButtonId::RadialQuest
+        | HudButtonId::RadialAllBags
+        | HudButtonId::RadialSocial
+        | HudButtonId::RadialPvp
+        | HudButtonId::RadialLfg
+        | HudButtonId::RadialEsc => {
+            let horde = hs.is_some_and(|s| s.faction_horde);
+            let (path, micro_crop) = match id {
+                HudButtonId::RadialChar => (r"Interface\Buttons\UI-MicroButtonCharacter-Up", true),
+                HudButtonId::RadialSpell => (r"Interface\Buttons\UI-MicroButton-Spellbook-Up", true),
+                HudButtonId::RadialTalent => (r"Interface\Buttons\UI-MicroButton-Talents-Up", true),
+                HudButtonId::RadialAchieve => {
+                    (r"Interface\Buttons\UI-MicroButton-Achievement-Up", true)
+                }
+                HudButtonId::RadialQuest => (r"Interface\Buttons\UI-MicroButton-Quest-Up", true),
+                HudButtonId::RadialAllBags => (r"Interface\Buttons\Button-Backpack-Up", false),
+                HudButtonId::RadialSocial => (r"Interface\Buttons\UI-MicroButton-Socials-Up", true),
+                HudButtonId::RadialPvp => {
+                    if horde {
+                        (r"Interface\TargetingFrame\UI-PVP-Horde", false)
+                    } else {
+                        (r"Interface\TargetingFrame\UI-PVP-Alliance", false)
+                    }
+                }
+                HudButtonId::RadialLfg => (r"Interface\Buttons\UI-MicroButton-LFG-Up", true),
+                HudButtonId::RadialEsc => (r"Interface\Buttons\UI-MicroButton-MainMenu-Up", true),
+                _ => ("", false),
+            };
+            let tex = bank
+                .resolve_wow_icon(path, micro_crop, spec.tone, false, assets.as_deref_mut(), images)
+                .or_else(|| bank.static_buttons.get(&id).cloned())
+                .unwrap_or_else(|| bank.empty_slot.clone());
+            (tex, tint)
+        }
+        _ => {
+            let tex = bank
+                .static_buttons
+                .get(&id)
+                .cloned()
+                .unwrap_or_else(|| bank.empty_slot.clone());
+            (tex, tint)
         }
     }
 }

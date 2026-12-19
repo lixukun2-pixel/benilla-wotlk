@@ -7,6 +7,18 @@
     <!-- Short-lived foreground service while briefly backgrounded to prevent 5s OS TCP teardown. -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- Chat voice-to-text speaker button (SpeechRecognizer without opening soft keyboard). -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+
+    <!-- Android 11+ package visibility required for querying system SpeechRecognizer services. -->
+    <queries>
+        <intent>
+            <action android:name="android.speech.RecognitionService" />
+        </intent>
+        <intent>
+            <action android:name="android.speech.action.RECOGNIZE_SPEECH" />
+        </intent>
+    </queries>
 
     <!-- Prefer Vulkan 1.1+ capable hardware (non-fatal if queried on emulators). -->
     <uses-feature
