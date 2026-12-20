@@ -17,8 +17,9 @@
 param(
     [ValidateSet("debug", "release")]
     [string]$BuildType = "debug",
-    [ValidateSet("off", "thin")]
+    [ValidateSet("off", "thin", "fat")]
     [string]$Lto = "off",
+    [string]$RustFlags = "-C target-feature=+lse,+fp16,+dotprod",
     [int]$ApiLevel = 26,
     [switch]$NoStrip,
     [switch]$CheckOnly,
@@ -72,11 +73,15 @@ Write-Host "==> Build type: $BuildType"
 Write-Host "==> NDK:        $NdkDir"
 Write-Host "==> API level:  $ApiLevel"
 Write-Host "==> LTO mode:   $Lto (profile: play)"
+Write-Host "==> Rustflags:  $RustFlags"
 Write-Host "==> Strip .so:  $(-not $NoStrip)"
 Write-Host "==> libc++:     $($LibCxx.FullName)"
 
 # 3. 编译 Rust cdylib
 $env:CARGO_PROFILE_PLAY_LTO = $Lto
+if ($RustFlags) {
+    $env:CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS = $RustFlags
+}
 cargo ndk --target arm64-v8a --platform $ApiLevel --output-dir $JniDir build --package anilla-android --no-default-features --profile play
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 

@@ -97,6 +97,11 @@ if addon.defaults and addon.defaults.profile then
     if type(addon.defaults.profile.minimap) == "table" then
         addon.defaults.profile.minimap.scale = 0.78
     end
+    -- 手机端默认关闭小地图持续边框粒子/旋转动画，减少每帧 2D 重绘开销（仍可在 /dui 手动开启）
+    if type(addon.defaults.profile.modules) == "table"
+        and type(addon.defaults.profile.modules.MinimapDecorations) == "table" then
+        addon.defaults.profile.modules.MinimapDecorations.enabled = false
+    end
 end
 
 -- Safe stubs for stripped desktop subsystems (EditorMode / PositionPresets / UIScale / Refresh*).

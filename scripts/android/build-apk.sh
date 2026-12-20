@@ -5,7 +5,8 @@
 # Optional env vars:
 #   ANDROID_NDK_HOME    Path to Android NDK (auto-detected from ANDROID_HOME/ndk/* if unset)
 #   ANILLA_BUILD_TYPE   Gradle build type: `debug` (default) or `release`
-#   ANILLA_ANDROID_LTO  Rust LTO override for profile `play` (`off` default, or `thin`)
+#   ANILLA_ANDROID_LTO  Rust LTO override for profile `play` (`off` default, or `thin` / `fat`)
+#   ANILLA_ANDROID_RUSTFLAGS Extra rustflags for aarch64-linux-android (default: `-C target-feature=+lse,+fp16,+dotprod`)
 #   ANILLA_STRIP        Set to `0` to keep unstripped `.so` symbols for ndk-stack (default: `1`)
 #   ANILLA_API_LEVEL    Android NDK platform API level (default: 26)
 #   ANILLA_VERSION_CODE Optional Android versionCode override
@@ -26,6 +27,7 @@ fi
 
 API_LEVEL="${ANILLA_API_LEVEL:-26}"
 LTO_MODE="${ANILLA_ANDROID_LTO:-off}"
+ANDROID_RUSTFLAGS="${ANILLA_ANDROID_RUSTFLAGS:--C target-feature=+lse,+fp16,+dotprod}"
 STRIP_SO="${ANILLA_STRIP:-1}"
 JNI_DIR="android/app/src/main/jniLibs"
 
@@ -53,12 +55,14 @@ echo "==> Build type: $BUILD_TYPE"
 echo "==> NDK:        $NDK_DIR"
 echo "==> API level:  $API_LEVEL"
 echo "==> LTO mode:   $LTO_MODE (profile: play)"
+echo "==> Rustflags:  $ANDROID_RUSTFLAGS"
 echo "==> Strip .so:  $STRIP_SO (${LLVM_STRIP:-not found})"
 echo "==> libc++:     $LIBCXX_PATH"
 
 # 3. Compile Rust `cdylib` (`libanilla_android.so`).
 mkdir -p "$JNI_DIR/arm64-v8a"
 CARGO_PROFILE_PLAY_LTO="$LTO_MODE" \
+CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS="$ANDROID_RUSTFLAGS" \
   cargo ndk \
     --target arm64-v8a \
     --platform "$API_LEVEL" \

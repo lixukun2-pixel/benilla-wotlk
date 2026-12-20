@@ -20,7 +20,7 @@ on:
           - debug
           - release
       lto:
-        description: "Rust LTO 模式：auto（debug用off最快，release用thin更小更快）/ off / thin"
+        description: "Rust LTO 模式：auto（debug用off最快，release用thin更小更快）/ off / thin / fat"
         required: true
         default: "auto"
         type: choice
@@ -28,6 +28,7 @@ on:
           - auto
           - "off"
           - thin
+          - fat
   push:
     branches:
       - main

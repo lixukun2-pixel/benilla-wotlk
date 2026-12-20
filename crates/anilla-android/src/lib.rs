@@ -193,14 +193,19 @@ fn apply_mobile_defaults() {
     // Silence noisy Android `bevy_winit` unsupported desktop cursor-position logs by default
     // while still honoring user-provided `RUST_LOG` in `android-env.txt`.
     set_env_default("RUST_LOG", "info,wgpu=error,naga=warn,bevy_winit=off");
-    // Conservative mobile defaults to prevent Adreno/Mali GPU panics (MSAA / shadow maps)
-    // and reduce RAM pressure on busy cities like Dalaran.
+    // Conservative mobile defaults to prevent Adreno/Mali GPU panics (MSAA / shadow maps),
+    // avoid 30 Hz FIFO double-buffer drops (triple buffering), skip redundant mobile Z-fill twins,
+    // and reduce RAM/cache pressure on busy cities like Dalaran.
     set_env_default("WOW_MSAA", "1");
     set_env_default("WOW_EXT_SHADOW", "0");
     set_env_default("WOW_CLUTTER_DENSITY", "0");
     set_env_default("WOW_FARCLIP", "350");
     set_env_default("WOW_RENDER_SCALE", "0.75");
     set_env_default("WOW_TEXTURE_FILTERING", "0");
+    set_env_default("WOW_TRIPLE_BUFFER", "1");
+    set_env_default("WOW_NO_ZFILL", "1");
+    set_env_default("WOW_DISTANT_RIG_LOD", "1");
+    set_env_default("WOW_TEX_MAX_DIM", "512");
 }
 
 #[cfg(target_os = "android")]
@@ -269,8 +274,24 @@ fn apply_saved_mobile_graphics(path: &std::path::Path) {
             }
             "gfx_tex_max_dim" => {
                 if let Ok(d) = val.parse::<u32>() {
-                    if d >= 64 {
+                    if d == 0 || d >= 64 {
                         set_env_default("WOW_TEX_MAX_DIM", &d.to_string());
+                    }
+                }
+            }
+            "gfx_vsync_mode" => {
+                if let Ok(m) = val.parse::<u8>() {
+                    match m {
+                        1 => {
+                            set_env_default("WOW_NOVSYNC", "1");
+                            set_env_default("WOW_TRIPLE_BUFFER", "0");
+                        }
+                        2 => {
+                            set_env_default("WOW_TRIPLE_BUFFER", "0");
+                        }
+                        _ => {
+                            set_env_default("WOW_TRIPLE_BUFFER", "1");
+                        }
                     }
                 }
             }

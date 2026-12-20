@@ -4,7 +4,7 @@
 //! - 采用统一组件枚举 `HudElement` + 单一 `Query` 彻底杜绝 Bevy Query 借用冲突；
 //! - 无任何可见元素时自动休眠叠加相机，零额外 GPU 开销。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use anilla_core::{
     ButtonSpec, ButtonTone, ClientSnapshot, HudButtonId, HudGroup, HudMode, Point, Rect,
@@ -438,6 +438,37 @@ fn set_vis(vis: &mut Visibility, want: Visibility) {
     }
 }
 
+#[derive(Default)]
+struct HudVisualCache {
+    last_key: Option<HudVisualKey>,
+    last_pressed: HashSet<HudButtonId>,
+    scratch: Vec<MobileHudUnderlayQuad>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct HudVisualKey {
+    win_w_bits: u32,
+    win_h_bits: u32,
+    assets_ready: bool,
+    snap_bits: u16,
+    mode: HudMode,
+    active_page: u8,
+    hud_hidden: bool,
+    is_edit: bool,
+    editing_group: Option<HudGroup>,
+    chat_expanded: bool,
+    edit_snap: bool,
+    voice_live: bool,
+    hud_revision: u64,
+    stick_flags: u8,
+    stick_ox: u32,
+    stick_oy: u32,
+    stick_kx: u32,
+    stick_ky: u32,
+    stick_charge_pct: u16,
+    cd_tick: u32,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn sync_hud_visuals(
     bridge: Option<Res<TouchBridge>>,
@@ -450,14 +481,22 @@ fn sync_hud_visuals(
     windows: Query<&Window, With<PrimaryWindow>>,
     mut cam_q: Query<&mut Camera, With<HudOverlayCamera>>,
     mut elem_q: Query<(&HudElement, &mut Transform, &mut Sprite, &mut Visibility)>,
+    mut cache: Local<HudVisualCache>,
 ) {
-    underlay.0.clear();
     let (Some(bridge), Ok(win)) = (bridge, windows.single()) else {
+        if !underlay.0.is_empty() {
+            underlay.0.clear();
+        }
+        cache.last_key = None;
         return;
     };
     let w = win.width();
     let h = win.height();
     if w <= 1.0 || h <= 1.0 {
+        if !underlay.0.is_empty() {
+            underlay.0.clear();
+        }
+        cache.last_key = None;
         return;
     }
 
@@ -477,7 +516,6 @@ fn sync_hud_visuals(
     };
 
     let mode = bridge.router.hud_mode(snap);
-    let lay = bridge.router.compute_layout(w, h, snap);
     let pressed = bridge.router.pressed_buttons();
     let stick = bridge.router.stick_visual(w, h, snap);
     let active_page = bridge.router.active_bar_page();
@@ -489,10 +527,71 @@ fn sync_hud_visuals(
         .and_then(|s| s.action_polled_at)
         .map_or(0.0, |t| t.elapsed().as_secs_f32())
         .clamp(0.0, 2.0);
+
+    // 仅当可见动作条存在进行中的冷却动画时，才按 15Hz 步进刷新扇形转盘与倒计时文字。
+    let has_active_cd = hs.is_some_and(|s| {
+        s.action_slots
+            .iter()
+            .any(|slot| slot.cd_duration > 0.05 && slot.cd_remaining > 0.03)
+    });
+    let cd_tick = if has_active_cd {
+        (elapsed_since_poll * 15.0) as u32
+    } else {
+        0
+    };
+    let snap_bits: u16 = u16::from(snap.in_world)
+        | (u16::from(snap.loading) << 1)
+        | (u16::from(snap.typing) << 2)
+        | (u16::from(snap.over_ui) << 3)
+        | (u16::from(snap.autorun) << 4)
+        | (u16::from(snap.in_vehicle) << 5)
+        | (u16::from(snap.has_target) << 6)
+        | (u16::from(snap.cursor_carrying) << 7)
+        | (u16::from(snap.has_pet) << 8)
+        | (u16::from(snap.in_cinematic) << 9);
+    let stick_flags = u8::from(stick.visible)
+        | (u8::from(stick.dragging) << 1)
+        | (u8::from(stick.autorun_active) << 2)
+        | (u8::from(stick.autorun_armed) << 3);
+    let key = HudVisualKey {
+        win_w_bits: w.to_bits(),
+        win_h_bits: h.to_bits(),
+        assets_ready: assets.is_some(),
+        snap_bits,
+        mode,
+        active_page,
+        hud_hidden,
+        is_edit,
+        editing_group,
+        chat_expanded: bridge.router.chat_expanded,
+        edit_snap: bridge.router.edit_snap,
+        voice_live,
+        hud_revision: hs.map_or(0, |s| s.hud_revision),
+        stick_flags,
+        stick_ox: stick.origin.x.to_bits(),
+        stick_oy: stick.origin.y.to_bits(),
+        stick_kx: stick.knob.x.to_bits(),
+        stick_ky: stick.knob.y.to_bits(),
+        stick_charge_pct: (stick.autorun_charge.clamp(0.0, 1.0) * 100.0) as u16,
+        cd_tick,
+    };
+
+    // 状态指纹与按键集合均未变化且非编辑拖动时，跳过整轮 ~90 个 HUD 实体重算与排序（零分配、不触发 Bevy Changed）。
+    let cache = &mut *cache;
+    if !is_edit && cache.last_key == Some(key) && cache.last_pressed == pressed {
+        return;
+    }
+    cache.last_key = Some(key);
+    cache.last_pressed = pressed;
+    let pressed = &cache.last_pressed;
+    let scratch = &mut cache.scratch;
+
+    let lay = bridge.router.compute_layout(w, h, snap);
     let show_world_chrome = matches!(
         mode,
         HudMode::InWorld | HudMode::RadialOpen | HudMode::EditLayout
     );
+    scratch.clear();
 
     // 解析自动奔跑飞翼靴原版图标（一次解码后永久缓存）。
     let autorun_tex = bank
@@ -515,7 +614,7 @@ fn sync_hud_visuals(
                 set_vis(&mut vis, Visibility::Hidden);
                 if show_world_chrome {
                     push_underlay_rect(
-                        &mut underlay.0,
+                        &mut *scratch,
                         lay.chat_rect,
                         100,
                         bank.chat_panel.clone(),
@@ -532,7 +631,7 @@ fn sync_hud_visuals(
                 set_vis(&mut vis, Visibility::Hidden);
                 if show_world_chrome {
                     push_underlay_rect(
-                        &mut underlay.0,
+                        &mut *scratch,
                         lay.xp_bar_rect,
                         200,
                         bank.xp_bar_bg.clone(),
@@ -560,7 +659,7 @@ fn sync_hud_visuals(
                         Color::srgba(0.60, 0.24, 0.88, 0.94)
                     };
                     push_underlay_rect(
-                        &mut underlay.0,
+                        &mut *scratch,
                         fill_rect,
                         250,
                         bank.white_px.clone(),
@@ -572,7 +671,7 @@ fn sync_hud_visuals(
                 set_vis(&mut vis, Visibility::Hidden);
                 if stick.visible {
                     push_underlay_centered(
-                        &mut underlay.0,
+                        &mut *scratch,
                         stick.origin,
                         Vec2::splat(stick.radius * 2.0),
                         500,
@@ -590,7 +689,7 @@ fn sync_hud_visuals(
                 set_vis(&mut vis, Visibility::Hidden);
                 if stick.visible && !stick.autorun_active {
                     push_underlay_centered(
-                        &mut underlay.0,
+                        &mut *scratch,
                         stick.knob,
                         Vec2::splat(stick.radius * 0.72),
                         600,
@@ -604,7 +703,7 @@ fn sync_hud_visuals(
                 if stick.visible && stick.dragging && stick.autorun_charge > 0.05 {
                     let scale = 1.0 + (1.0 - stick.autorun_charge) * 0.25;
                     push_underlay_centered(
-                        &mut underlay.0,
+                        &mut *scratch,
                         stick.autorun_badge_center,
                         Vec2::splat(stick.autorun_badge_radius * 2.32 * scale),
                         680,
@@ -631,7 +730,7 @@ fn sync_hud_visuals(
                         0.28 + 0.62 * stick.autorun_charge
                     };
                     push_underlay_centered(
-                        &mut underlay.0,
+                        &mut *scratch,
                         stick.autorun_badge_center,
                         Vec2::splat(stick.autorun_badge_radius * 2.0),
                         700,
@@ -644,7 +743,7 @@ fn sync_hud_visuals(
                 set_vis(&mut vis, Visibility::Hidden);
                 if stick.visible && stick.autorun_active {
                     push_underlay_centered(
-                        &mut underlay.0,
+                        &mut *scratch,
                         stick.origin,
                         Vec2::splat(stick.radius * 0.78),
                         720,
@@ -742,7 +841,7 @@ fn sync_hud_visuals(
                     } else {
                         1000
                     };
-                    push_underlay_centered(&mut underlay.0, spec.center, btn_size, z_key, tex, tint);
+                    push_underlay_centered(&mut *scratch, spec.center, btn_size, z_key, tex, tint);
                 }
             }
             HudElement::ActionStateRing(id) => {
@@ -763,7 +862,7 @@ fn sync_hud_visuals(
                     };
                     let scale = if pressed.contains(&id) { 0.90 } else { 1.0 };
                     push_underlay_centered(
-                        &mut underlay.0,
+                        &mut *scratch,
                         spec.center,
                         Vec2::splat(spec.radius * 2.0 * scale),
                         1020,
@@ -789,7 +888,7 @@ fn sync_hud_visuals(
                         - 1;
                     let scale = if pressed.contains(&id) { 0.90 } else { 1.0 };
                     push_underlay_centered(
-                        &mut underlay.0,
+                        &mut *scratch,
                         spec.center,
                         Vec2::splat(spec.radius * 2.0 * scale),
                         1035,
@@ -814,7 +913,7 @@ fn sync_hud_visuals(
                     let img = bank.resolve_cd_label(&label, urgent, &mut images);
                     let scale = if pressed.contains(&id) { 0.90 } else { 1.0 };
                     push_underlay_centered(
-                        &mut underlay.0,
+                        &mut *scratch,
                         spec.center,
                         Vec2::splat(spec.radius * 1.62 * scale),
                         1060,
@@ -827,7 +926,11 @@ fn sync_hud_visuals(
     }
 
     // 按 `(z_key, texture_id)` 稳定排序，使同层同纹理按钮（如多个空技能槽）在 `PlayerUiCamera` 中合批为单次 DrawCall。
-    underlay.0.sort_by_key(|q| (q.z_key, q.texture.id()));
+    scratch.sort_by_key(|q| (q.z_key, q.texture.id()));
+    if underlay.0 != *scratch {
+        underlay.0.clear();
+        underlay.0.extend_from_slice(scratch);
+    }
 
     if let Ok(mut cam) = cam_q.single_mut() {
         if cam.is_active != any_visible {

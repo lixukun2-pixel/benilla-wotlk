@@ -223,11 +223,17 @@ pub(crate) fn frame_latency(vsync: bool, triple_buffer: bool) -> Option<std::num
 }
 
 /// [`frame_latency`] for the primary window's birth, read off `Config.wtf` as
-/// [`boot_window_mode`] is.
+/// [`boot_window_mode`] is. Optional `$WOW_TRIPLE_BUFFER=1` enables triple buffering when
+/// `Config.wtf` has not set `gxTripleBuffer` yet (used by Android defaults to avoid FIFO 30 Hz drops).
 pub(crate) fn boot_frame_latency() -> Option<std::num::NonZero<u32>> {
     let flag = |name| crate::cvars::boot_cvar(name).and_then(|v| v.parse::<f32>().ok());
     let vsync = !novsync_env() && flag("gxVSync").is_none_or(|v| v != 0.0);
-    frame_latency(vsync, flag("gxTripleBuffer").is_some_and(|v| v != 0.0))
+    let env_triple = std::env::var("WOW_TRIPLE_BUFFER").as_deref() == Ok("1");
+    let triple = match flag("gxTripleBuffer") {
+        Some(v) => v != 0.0,
+        None => env_triple,
+    };
+    frame_latency(vsync, triple)
 }
 
 /// The video knobs a CVar write lands on. Defaults read only the environment; `load_config`

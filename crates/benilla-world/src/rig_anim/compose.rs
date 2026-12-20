@@ -274,6 +274,13 @@ pub(super) fn compose_worlds_from(
     }
 }
 
+/// 移动端远距骨骼动画降频开关（`$WOW_DISTANT_RIG_LOD=1`）：
+/// 距相机 >45 码的骨骼按 1/2 帧率（30Hz）、>90 码按 1/3 帧率（20Hz）刷新蒙皮矩阵，大幅减轻主城/团本 CPU 压力。
+fn distant_rig_lod_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("WOW_DISTANT_RIG_LOD").as_deref() == Ok("1"))
+}
+
 /// The world pass: palette rows, anchor re-seats and the seat-frame cascade.
 #[allow(clippy::type_complexity)]
 pub fn finalize_rig_worlds(
@@ -301,11 +308,13 @@ pub fn finalize_rig_worlds(
     mut cascade_buf: Local<ComposedChunk>,
     mut refresh: Local<Vec<Entity>>,
     mut last_cam_basis: Local<Option<(Vec3, Vec3, Vec3)>>,
+    mut frame_seq: Local<u64>,
 ) {
-    let cam_basis = cam
-        .single()
-        .ok()
-        .map(|t| (*t.forward(), *t.right(), *t.up()));
+    *frame_seq = frame_seq.wrapping_add(1);
+    let (cam_pos, cam_basis) = match cam.single() {
+        Ok(t) => (Some(t.translation()), Some((*t.forward(), *t.right(), *t.up()))),
+        Err(_) => (None, None),
+    };
     let cam_turned = *last_cam_basis != cam_basis;
     *last_cam_basis = cam_basis;
     // Refresh a rig that is pose-dirty, whose model frame moved, or that billboards when the
@@ -322,6 +331,33 @@ pub fn finalize_rig_worlds(
             {
                 refresh.push(holder);
             }
+        }
+    }
+    if distant_rig_lod_enabled() && !refresh.is_empty() {
+        if let Some(cam_pos) = cam_pos {
+            let globals = worlds_params.p1();
+            let seq = *frame_seq;
+            refresh.retain(|&holder| {
+                let Ok((_, rig, _, _, rider)) = rigs.get(holder) else {
+                    return false;
+                };
+                // 坐骑骑手或相机旋转时的公告板骨骼始终即时更新。
+                if rider || (rig.has_billboard && cam_turned) {
+                    return true;
+                }
+                let Ok((_, root_g)) = globals.get(rig.joints_root) else {
+                    return true;
+                };
+                let dist_sq = root_g.translation().distance_squared(cam_pos);
+                let stride: u64 = if dist_sq > 90.0 * 90.0 {
+                    3
+                } else if dist_sq > 45.0 * 45.0 {
+                    2
+                } else {
+                    1
+                };
+                stride == 1 || (seq.wrapping_add(u64::from(holder.index_u32()))) % stride == 0
+            });
         }
     }
     if refresh.is_empty() {

@@ -59,6 +59,11 @@ pub(crate) fn sync_zfill_twins(
         ),
     >,
 ) {
+    // 移动端可选跳过半透明 Z-Fill 双遍深度预写（`$WOW_NO_ZFILL=1`），减少 Adreno/Mali 瓦片 GPU 顶点与 DrawCall 开销。
+    static NO_ZFILL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *NO_ZFILL.get_or_init(|| std::env::var("WOW_NO_ZFILL").as_deref() == Ok("1")) {
+        return;
+    }
     for (part, fm, tag, mesh, twin, layers) in &parts {
         let Some(mat) = fm.zfill.as_ref() else {
             continue; // no-z-write, Mod or Mod2x batch: the reference's own twin gate

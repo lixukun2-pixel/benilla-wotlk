@@ -153,6 +153,12 @@ pub struct MobileSettings {
     pub gfx_tex_filter: u8,
     /// 贴图最大边长上限（0 = 原画不限，或 1024 / 512 / 256，重启客户端后生效）。
     pub gfx_tex_max_dim: u32,
+    /// 全屏辉光后处理 `ffxGlow`（false = 关/省 3 个模糊 GPU Pass，true = 开，实时生效）。
+    pub gfx_glow: bool,
+    /// 垂直同步与缓冲策略（0 = 三缓冲防掉半帧，1 = 关/解除垂直同步，2 = 标准双缓冲 VSync，实时生效）。
+    pub gfx_vsync_mode: u8,
+    /// 动态稳帧分辨率（开启后按实时帧耗在 0.50~设定上限之间自动微调 3D 渲染分辨率）。
+    pub gfx_drs: bool,
 }
 
 impl Default for MobileSettings {
@@ -171,7 +177,10 @@ impl Default for MobileSettings {
             gfx_shadow: 0,
             gfx_base_mip: 0,
             gfx_tex_filter: 0,
-            gfx_tex_max_dim: 0,
+            gfx_tex_max_dim: if cfg!(target_os = "android") { 512 } else { 0 },
+            gfx_glow: false,
+            gfx_vsync_mode: 0,
+            gfx_drs: false,
         }
     }
 }
@@ -222,6 +231,12 @@ impl MobileSettings {
                 s.gfx_tex_max_dim = n;
             }
         }
+        if std::env::var("WOW_NOVSYNC").as_deref() == Ok("1") {
+            s.gfx_vsync_mode = 1;
+        }
+        if std::env::var_os("WOW_NO_FFX").is_some() {
+            s.gfx_glow = false;
+        }
         s.clamped()
     }
 
@@ -258,6 +273,7 @@ impl MobileSettings {
         self.gfx_base_mip = self.gfx_base_mip.min(1);
         self.gfx_tex_filter = self.gfx_tex_filter.min(3);
         self.gfx_tex_max_dim = Self::normalize_tex_max_dim(self.gfx_tex_max_dim);
+        self.gfx_vsync_mode = self.gfx_vsync_mode.min(2);
         self
     }
 
@@ -270,13 +286,17 @@ impl MobileSettings {
             || self.gfx_shadow != other.gfx_shadow
             || self.gfx_base_mip != other.gfx_base_mip
             || self.gfx_tex_filter != other.gfx_tex_filter
+            || self.gfx_glow != other.gfx_glow
+            || self.gfx_vsync_mode != other.gfx_vsync_mode
+            || self.gfx_drs != other.gfx_drs
     }
 
     fn serialize(&self) -> String {
         format!(
             "cam_sens_x={:.2}\ncam_sens_y={:.2}\ncam_slop_px={:.0}\ncam_invert_y={}\nperf_overlay={}\n\
              gfx_render_scale={:.2}\ngfx_farclip={:.0}\ngfx_fps_cap={}\ngfx_particle_density={:.1}\n\
-             gfx_clutter={}\ngfx_shadow={}\ngfx_base_mip={}\ngfx_tex_filter={}\ngfx_tex_max_dim={}\n",
+             gfx_clutter={}\ngfx_shadow={}\ngfx_base_mip={}\ngfx_tex_filter={}\ngfx_tex_max_dim={}\n\
+             gfx_glow={}\ngfx_vsync_mode={}\ngfx_drs={}\n",
             self.cam_sens_x,
             self.cam_sens_y,
             self.cam_slop_px,
@@ -291,6 +311,9 @@ impl MobileSettings {
             self.gfx_base_mip,
             self.gfx_tex_filter,
             self.gfx_tex_max_dim,
+            u8::from(self.gfx_glow),
+            self.gfx_vsync_mode,
+            u8::from(self.gfx_drs),
         )
     }
 
@@ -318,6 +341,9 @@ impl MobileSettings {
                 "gfx_base_mip" => s.gfx_base_mip = v.parse().unwrap_or(s.gfx_base_mip),
                 "gfx_tex_filter" => s.gfx_tex_filter = v.parse().unwrap_or(s.gfx_tex_filter),
                 "gfx_tex_max_dim" => s.gfx_tex_max_dim = v.parse().unwrap_or(s.gfx_tex_max_dim),
+                "gfx_glow" => s.gfx_glow = v == "1",
+                "gfx_vsync_mode" => s.gfx_vsync_mode = v.parse().unwrap_or(s.gfx_vsync_mode),
+                "gfx_drs" => s.gfx_drs = v == "1",
                 _ => {}
             }
         }
@@ -398,6 +424,10 @@ pub struct MobileHudSnapshot {
     pub perf_tail: String,
     /// 平台层写入新性能文字后置位，引擎推送到屏幕顶部后清零。
     pub perf_dirty: bool,
+    /// HUD 可见数据版本号（每次动作条/目标/经验/交互状态真实变更时递增，供渲染层做差量缓存）。
+    pub hud_revision: u64,
+    /// 动态稳帧当前实际生效的 3D 渲染分辨率（关闭 DRS 时与 `settings.gfx_render_scale` 一致）。
+    pub drs_active_scale: f32,
     settings_loaded: bool,
     initialized_vm: u64,
     initialized_glue_vm: u64,
@@ -405,6 +435,10 @@ pub struct MobileHudSnapshot {
     last_lua_poll: Option<Instant>,
     last_glue_poll: Option<Instant>,
     last_world_scan: Option<Instant>,
+    last_vsync_mode: Option<u8>,
+    drs_ema_ms: f32,
+    drs_last_frame: Option<Instant>,
+    drs_last_adjust: Option<Instant>,
 }
 
 impl Default for MobileHudSnapshot {
@@ -429,6 +463,8 @@ impl Default for MobileHudSnapshot {
             perf_head: String::new(),
             perf_tail: String::new(),
             perf_dirty: false,
+            hud_revision: 1,
+            drs_active_scale: 0.75,
             settings_loaded: false,
             initialized_vm: 0,
             initialized_glue_vm: 0,
@@ -436,6 +472,10 @@ impl Default for MobileHudSnapshot {
             last_lua_poll: None,
             last_glue_poll: None,
             last_world_scan: None,
+            last_vsync_mode: None,
+            drs_ema_ms: 16.6,
+            drs_last_frame: None,
+            drs_last_adjust: None,
         }
     }
 }
@@ -553,6 +593,9 @@ if not ANILLA_MOBILE_BOOTED then
   ANILLA_GFX_TEX_FILTER = ANILLA_GFX_TEX_FILTER or 0
   ANILLA_GFX_TEX_MAX_DIM = ANILLA_GFX_TEX_MAX_DIM or 0
   ANILLA_GFX_BOOT_TEX_MAX = ANILLA_GFX_BOOT_TEX_MAX or nil
+  ANILLA_GFX_GLOW = ANILLA_GFX_GLOW or false
+  ANILLA_GFX_VSYNC_MODE = ANILLA_GFX_VSYNC_MODE or 0
+  ANILLA_GFX_DRS = ANILLA_GFX_DRS or false
 
   local function safeHide(f)
     if not f then return end
@@ -1024,6 +1067,17 @@ if not ANILLA_MOBILE_BOOTED then
       local lbl = (td == 0 and "原画") or (td .. "px")
       gfxWidgets.texMaxBtn:SetText("贴图上限*：" .. lbl)
     end
+    if gfxWidgets.glowBtn then
+      gfxWidgets.glowBtn:SetText(ANILLA_GFX_GLOW and "全屏辉光：开" or "全屏辉光：关(高帧)")
+    end
+    if gfxWidgets.vsyncBtn then
+      local vm = tonumber(ANILLA_GFX_VSYNC_MODE) or 0
+      local lbl = (vm == 0 and "三缓冲") or (vm == 1 and "关(极速)") or "标准"
+      gfxWidgets.vsyncBtn:SetText("垂直同步：" .. lbl)
+    end
+    if gfxWidgets.drsBtn then
+      gfxWidgets.drsBtn:SetText(ANILLA_GFX_DRS and "动态稳帧：开" or "动态稳帧：关")
+    end
     if gfxWidgets.hintFs then
       local boot = ANILLA_GFX_BOOT_TEX_MAX
       if boot ~= nil and boot ~= (tonumber(ANILLA_GFX_TEX_MAX_DIM) or 0) then
@@ -1046,7 +1100,7 @@ if not ANILLA_MOBILE_BOOTED then
     dlg:SetFrameStrata("DIALOG")
     dlg:SetFrameLevel(122)
     dlg:SetWidth(520)
-    dlg:SetHeight(404)
+    dlg:SetHeight(444)
     dlg:SetPoint("CENTER", UIParent, "CENTER", 0, 12)
     if dlg.EnableMouse then dlg:EnableMouse(true) end
     if dlg.SetBackdrop then
@@ -1068,7 +1122,7 @@ if not ANILLA_MOBILE_BOOTED then
     title:SetText("移动端画质与性能设置")
 
     -- 顶部三档一键预设（省电流畅 / 均衡推荐 / 旗舰高清）
-    local function applyPreset(rs, fc, fps, pt, cl, sh, mip, fl, td)
+    local function applyPreset(rs, fc, fps, pt, cl, sh, mip, fl, td, gl, vm, drs)
       ANILLA_GFX_RENDER_SCALE = rs
       ANILLA_GFX_FARCLIP = fc
       ANILLA_GFX_FPS_CAP = fps
@@ -1078,13 +1132,16 @@ if not ANILLA_MOBILE_BOOTED then
       ANILLA_GFX_BASE_MIP = mip
       ANILLA_GFX_TEX_FILTER = fl
       ANILLA_GFX_TEX_MAX_DIM = td
+      if gl ~= nil then ANILLA_GFX_GLOW = gl end
+      if vm ~= nil then ANILLA_GFX_VSYNC_MODE = vm end
+      if drs ~= nil then ANILLA_GFX_DRS = drs end
       refreshGraphicsDialog()
     end
 
     local presetDefs = {
-      { name = "AnillaGfxPresetLow", label = "省电流畅", x = -158, fn = function() applyPreset(0.60, 250, 30, 0.4, 0, 0, 1, 0, 512) end },
-      { name = "AnillaGfxPresetMid", label = "均衡推荐", x = 0, fn = function() applyPreset(0.75, 350, 60, 0.7, 0, 0, 0, 0, 0) end },
-      { name = "AnillaGfxPresetHigh", label = "旗舰高清", x = 158, fn = function() applyPreset(0.90, 550, 60, 1.0, 1, 0, 0, 2, 0) end },
+      { name = "AnillaGfxPresetLow", label = "省电流畅", x = -158, fn = function() applyPreset(0.60, 250, 45, 0.4, 0, 0, 1, 0, 512, false, 0, true) end },
+      { name = "AnillaGfxPresetMid", label = "均衡高帧", x = 0, fn = function() applyPreset(0.75, 350, 60, 0.7, 0, 0, 0, 0, 512, false, 0, false) end },
+      { name = "AnillaGfxPresetHigh", label = "旗舰高清", x = 158, fn = function() applyPreset(0.85, 500, 60, 1.0, 1, 0, 0, 2, 0, false, 1, false) end },
     }
     for _, p in ipairs(presetDefs) do
       local pb = CreateFrame("Button", p.name, dlg, "UIPanelButtonTemplate")
@@ -1253,6 +1310,15 @@ if not ANILLA_MOBILE_BOOTED then
       elseif cur == 512 then ANILLA_GFX_TEX_MAX_DIM = 256
       else ANILLA_GFX_TEX_MAX_DIM = 0 end
     end)
+    gfxWidgets.glowBtn = makeCycleBtn("AnillaGfxGlowBtn", 1, 3, function()
+      ANILLA_GFX_GLOW = not ANILLA_GFX_GLOW
+    end)
+    gfxWidgets.vsyncBtn = makeCycleBtn("AnillaGfxVsyncBtn", 2, 3, function()
+      ANILLA_GFX_VSYNC_MODE = ((tonumber(ANILLA_GFX_VSYNC_MODE) or 0) + 1) % 3
+    end)
+    gfxWidgets.drsBtn = makeCycleBtn("AnillaGfxDrsBtn", 3, 3, function()
+      ANILLA_GFX_DRS = not ANILLA_GFX_DRS
+    end)
 
     local hintFs = dlg:CreateFontString(nil, "OVERLAY")
     pcall(function() hintFs:SetFont(fontPath, 11, fontFlags) end)
@@ -1265,7 +1331,7 @@ if not ANILLA_MOBILE_BOOTED then
     resetBtn:SetPoint("BOTTOMRIGHT", dlg, "BOTTOM", -12, 18)
     resetBtn:SetText("恢复均衡默认")
     resetBtn:SetScript("OnClick", function()
-      applyPreset(0.75, 350, 60, 0.7, 0, 0, 0, 0, 0)
+      applyPreset(0.75, 350, 60, 0.7, 0, 0, 0, 0, 512, false, 0, false)
     end)
 
     local doneBtn = CreateFrame("Button", "AnillaGfxDoneBtn", dlg, "UIPanelButtonTemplate")
@@ -1283,7 +1349,7 @@ if not ANILLA_MOBILE_BOOTED then
     return dlg
   end
 
-  function ANILLA_SYNC_SETTINGS(sx, sy, slop, inv, perf, rs, fc, fps, pt, cl, sh, mip, fl, td)
+  function ANILLA_SYNC_SETTINGS(sx, sy, slop, inv, perf, rs, fc, fps, pt, cl, sh, mip, fl, td, gl, vm, drs)
     ANILLA_CAM_SENS_X = tonumber(sx) or 1.0
     ANILLA_CAM_SENS_Y = tonumber(sy) or 1.0
     ANILLA_CAM_SLOP = tonumber(slop) or 16
@@ -1303,6 +1369,9 @@ if not ANILLA_MOBILE_BOOTED then
         ANILLA_GFX_BOOT_TEX_MAX = ANILLA_GFX_TEX_MAX_DIM
       end
     end
+    if gl ~= nil then ANILLA_GFX_GLOW = (gl == 1 or gl == true) end
+    if vm ~= nil then ANILLA_GFX_VSYNC_MODE = tonumber(vm) or 0 end
+    if drs ~= nil then ANILLA_GFX_DRS = (drs == 1 or drs == true) end
     refreshPerfUi()
     refreshCameraDialog()
     refreshGraphicsDialog()
@@ -2124,7 +2193,7 @@ if not ANILLA_MOBILE_BOOTED then
     end
 
     out[idx] = string.format(
-      "S|%.2f|%.2f|%d|%d|%d|%.2f|%.0f|%d|%.1f|%d|%d|%d|%d|%d",
+      "S|%.2f|%.2f|%d|%d|%d|%.2f|%.0f|%d|%.1f|%d|%d|%d|%d|%d|%d|%d|%d",
       tonumber(ANILLA_CAM_SENS_X) or 1.0,
       tonumber(ANILLA_CAM_SENS_Y) or 1.0,
       tonumber(ANILLA_CAM_SLOP) or 16,
@@ -2138,7 +2207,10 @@ if not ANILLA_MOBILE_BOOTED then
       tonumber(ANILLA_GFX_SHADOW) or 0,
       tonumber(ANILLA_GFX_BASE_MIP) or 0,
       tonumber(ANILLA_GFX_TEX_FILTER) or 0,
-      tonumber(ANILLA_GFX_TEX_MAX_DIM) or 0
+      tonumber(ANILLA_GFX_TEX_MAX_DIM) or 0,
+      ANILLA_GFX_GLOW and 1 or 0,
+      tonumber(ANILLA_GFX_VSYNC_MODE) or 0,
+      ANILLA_GFX_DRS and 1 or 0
     )
     idx = idx + 1
 
@@ -2756,7 +2828,7 @@ pub(crate) fn drive_mobile_hud_in_dispatch(world: &mut World) {
             .map(|s| s.settings)
         {
             let sync_lua = format!(
-                "if ANILLA_SYNC_SETTINGS then ANILLA_SYNC_SETTINGS({:.2},{:.2},{:.0},{},{},{:.2},{:.0},{},{:.1},{},{},{},{},{}) end",
+                "if ANILLA_SYNC_SETTINGS then ANILLA_SYNC_SETTINGS({:.2},{:.2},{:.0},{},{},{:.2},{:.0},{},{:.1},{},{},{},{},{},{},{},{}) end",
                 settings.cam_sens_x,
                 settings.cam_sens_y,
                 settings.cam_slop_px,
@@ -2771,6 +2843,9 @@ pub(crate) fn drive_mobile_hud_in_dispatch(world: &mut World) {
                 settings.gfx_base_mip,
                 settings.gfx_tex_filter,
                 settings.gfx_tex_max_dim,
+                u8::from(settings.gfx_glow),
+                settings.gfx_vsync_mode,
+                u8::from(settings.gfx_drs),
             );
             let _ = crate::ui_script::safe_world::lend(world, |s| s.run(&sync_lua));
         }
@@ -2788,6 +2863,7 @@ pub(crate) fn drive_mobile_hud_in_dispatch(world: &mut World) {
         .get_resource_mut::<MobileUiQueue>()
         .map(|mut q| std::mem::take(&mut q.ops))
         .unwrap_or_default();
+    let had_ops = !ops.is_empty();
 
     for op in ops {
         match op {
@@ -2918,34 +2994,58 @@ pub(crate) fn drive_mobile_hud_in_dispatch(world: &mut World) {
         .get_resource::<PetBar>()
         .is_some_and(PetBar::has_bar);
     if let Some(mut snap) = world.get_resource_mut::<MobileHudSnapshot>() {
-        snap.has_target = has_target;
-        if ecs_carrying {
-            snap.cursor_carrying = true;
+        let mut changed = false;
+        if snap.has_target != has_target {
+            snap.has_target = has_target;
+            changed = true;
         }
-        snap.has_pet = ecs_has_pet;
+        if ecs_carrying && !snap.cursor_carrying {
+            snap.cursor_carrying = true;
+            changed = true;
+        }
+        if snap.has_pet != ecs_has_pet {
+            snap.has_pet = ecs_has_pet;
+            changed = true;
+        }
+        if changed {
+            snap.hud_revision = snap.hud_revision.wrapping_add(1);
+        }
     }
 
-    // 4. 约每 90ms 扫描一次周围 10 码可交互实体，动态更新整合大圆（尸体拾取/箱子门锣齿轮/NPC类型）。
+    // 4. 约每 110ms 扫描一次周围 10 码可交互实体，动态更新整合大圆（尸体拾取/箱子门锣齿轮/NPC类型）。
     let now = Instant::now();
     let due_scan = world
         .get_resource::<MobileHudSnapshot>()
         .and_then(|s| s.last_world_scan)
-        .is_none_or(|t| now.duration_since(t).as_millis() >= 90);
+        .is_none_or(|t| now.duration_since(t).as_millis() >= 110);
     if due_scan {
         let (target_hostile_alive, ctx_kind, ctx_entity) = scan_nearest_context(world);
         if let Some(mut snap) = world.get_resource_mut::<MobileHudSnapshot>() {
             snap.last_world_scan = Some(now);
+            let changed = snap.target_hostile_alive != target_hostile_alive
+                || snap.context_kind != ctx_kind
+                || snap.context_entity != ctx_entity;
             snap.target_hostile_alive = target_hostile_alive;
             snap.context_kind = ctx_kind;
             snap.context_entity = ctx_entity;
+            if changed {
+                snap.hud_revision = snap.hud_revision.wrapping_add(1);
+            }
         }
     }
 
-    // 5. 约每 125ms 通过 `ANILLA_POLL_HUD()` 刷新 1~66 槽动作条、宠物条、经验条、自动攻击图标与编辑标志。
-    let due_lua = world
-        .get_resource::<MobileHudSnapshot>()
-        .and_then(|s| s.last_lua_poll)
-        .is_none_or(|t| now.duration_since(t).as_millis() >= 125);
+    // 5. 自适应频率通过 `ANILLA_POLL_HUD()` 刷新动作条/宠物条/经验条/设置：
+    //    战斗、选中目标、拖拽中或刚执行点击操作时 125ms 高响应；脱战漫游无目标时降至 220ms 降主线程 Lua 开销。
+    let poll_interval_ms: u128 = if had_ops || has_target || ecs_carrying || ecs_has_pet {
+        125
+    } else {
+        220
+    };
+    let due_lua = had_ops
+        || world
+            .get_resource::<MobileHudSnapshot>()
+            .and_then(|s| s.last_lua_poll)
+            .is_none_or(|t| now.duration_since(t).as_millis() >= poll_interval_ms);
     if due_lua {
         if let Some(mut snap) = world.get_resource_mut::<MobileHudSnapshot>() {
             snap.last_lua_poll = Some(now);
@@ -2959,6 +3059,7 @@ pub(crate) fn drive_mobile_hud_in_dispatch(world: &mut World) {
                 if let Some(mut snap) = world.get_resource_mut::<MobileHudSnapshot>() {
                     snap.action_polled_at = Some(now);
                     gfx_to_apply = parse_poll_payload(&payload, &mut snap, ecs_carrying, ecs_has_pet);
+                    snap.hud_revision = snap.hud_revision.wrapping_add(1);
                 }
                 if let Some(gfx) = gfx_to_apply {
                     apply_mobile_graphics_settings(world, gfx);
@@ -2966,6 +3067,9 @@ pub(crate) fn drive_mobile_hud_in_dispatch(world: &mut World) {
             }
         }
     }
+
+    // 5b. 动态稳帧分辨率（P3 DRS）：开启时根据平滑帧耗每 1.5s 在 [0.50, 玩家设定上限] 间按 5% 步进自动微调。
+    step_dynamic_resolution_scale(world, now);
 
     // 6. 当性能监控开关开启且平台层产生了新一帧采集文字时，推送给屏幕顶上方单行监控条。
     let perf_update = world
@@ -3021,6 +3125,16 @@ fn escape_lua_string(s: &str) -> String {
 
 /// 将移动端「画质与性能」面板配置实时热应用到引擎 CVar 与草丛系统（仅在首次加载或玩家改值时调用）。
 fn apply_mobile_graphics_settings(world: &mut World, s: MobileSettings) {
+    let prev_vsync = world
+        .get_resource::<MobileHudSnapshot>()
+        .and_then(|snap| snap.last_vsync_mode);
+    let vsync_changed = prev_vsync != Some(s.gfx_vsync_mode);
+    let (want_vsync, want_triple) = match s.gfx_vsync_mode {
+        1 => ("0", "0"), // 解除垂直同步（极速）
+        2 => ("1", "0"), // 标准双缓冲 VSync
+        _ => ("1", "1"), // 三缓冲 VSync（防 30Hz 掉半帧）
+    };
+
     let events = if let Some(mut cvars) = world.get_resource_mut::<crate::cvars::Cvars>() {
         cvars.set("renderScale", &format!("{:.2}", s.gfx_render_scale));
         cvars.set("farclip", &format!("{:.0}", s.gfx_farclip));
@@ -3032,6 +3146,11 @@ fn apply_mobile_graphics_settings(world: &mut World, s: MobileSettings) {
         cvars.set("extShadowQuality", &s.gfx_shadow.to_string());
         cvars.set("baseMip", &s.gfx_base_mip.to_string());
         cvars.set("textureFilteringMode", &s.gfx_tex_filter.to_string());
+        cvars.set("ffxGlow", if s.gfx_glow { "1" } else { "0" });
+        if vsync_changed {
+            cvars.set("gxVSync", want_vsync);
+            cvars.set("gxTripleBuffer", want_triple);
+        }
         match s.gfx_clutter {
             0 => {
                 cvars.set("groundEffectDist", "0");
@@ -3052,6 +3171,16 @@ fn apply_mobile_graphics_settings(world: &mut World, s: MobileSettings) {
     for ev in events {
         world.trigger(ev);
     }
+    if vsync_changed {
+        if let Some(mut snap) = world.get_resource_mut::<MobileHudSnapshot>() {
+            snap.last_vsync_mode = Some(s.gfx_vsync_mode);
+        }
+        crate::video::restart_gx_now(world);
+    }
+    if let Some(mut snap) = world.get_resource_mut::<MobileHudSnapshot>() {
+        snap.drs_active_scale = s.gfx_render_scale;
+        snap.drs_last_adjust = Some(Instant::now());
+    }
     // 3.3.5a 的 groundEffectDensity 校验拒绝 < 16，直接按档位同步 ClutterConfig.density，
     // 确保在「关 ↔ 中 ↔ 高」之间反复切换时每次都能立即触发 rescatter_clutter 热生效。
     let target_clutter_density = match s.gfx_clutter {
@@ -3065,7 +3194,7 @@ fn apply_mobile_graphics_settings(world: &mut World, s: MobileSettings) {
         }
     }
     info!(
-        "mobile_hud: applied graphics settings scale={:.2} farclip={:.0} maxFPS={} particle={:.1} clutter={} shadow={} baseMip={} filter={} texMaxDim={}",
+        "mobile_hud: applied graphics settings scale={:.2} farclip={:.0} maxFPS={} particle={:.1} clutter={} shadow={} baseMip={} filter={} texMaxDim={} glow={} vsyncMode={} drs={}",
         s.gfx_render_scale,
         s.gfx_farclip,
         s.gfx_fps_cap,
@@ -3075,7 +3204,68 @@ fn apply_mobile_graphics_settings(world: &mut World, s: MobileSettings) {
         s.gfx_base_mip,
         s.gfx_tex_filter,
         s.gfx_tex_max_dim,
+        s.gfx_glow,
+        s.gfx_vsync_mode,
+        s.gfx_drs,
     );
+}
+
+/// P3 动态稳帧分辨率控制器：开启 `gfx_drs` 时按平滑帧耗每 1.5s 在 `[0.50, gfx_render_scale]` 间按 5% 步进自动微调，
+/// 野外维持高清、主城/团战负载飙升时平滑降分辨率保帧率。
+fn step_dynamic_resolution_scale(world: &mut World, now: Instant) {
+    let next_scale = {
+        let Some(mut snap) = world.get_resource_mut::<MobileHudSnapshot>() else {
+            return;
+        };
+        if let Some(prev) = snap.drs_last_frame.replace(now) {
+            let dt_ms = (now.duration_since(prev).as_secs_f32() * 1000.0).clamp(4.0, 100.0);
+            snap.drs_ema_ms = snap.drs_ema_ms * 0.90 + dt_ms * 0.10;
+        }
+        if !snap.settings.gfx_drs {
+            return;
+        }
+        let ceiling = snap.settings.gfx_render_scale.clamp(0.50, 1.00);
+        let due = snap
+            .drs_last_adjust
+            .is_none_or(|t| now.duration_since(t).as_millis() >= 1500);
+        if !due {
+            return;
+        }
+        snap.drs_last_adjust = Some(now);
+        let target_fps = match snap.settings.gfx_fps_cap {
+            0 => 60.0_f32,
+            cap => cap as f32,
+        };
+        let target_ms = 1000.0 / target_fps.max(30.0);
+        let cur = snap.drs_active_scale.clamp(0.50, ceiling);
+        let wanted = if snap.drs_ema_ms > target_ms * 1.18 {
+            (cur - 0.05).max(0.50)
+        } else if snap.drs_ema_ms < target_ms * 0.84 && cur < ceiling - 0.005 {
+            (cur + 0.05).min(ceiling)
+        } else {
+            cur
+        };
+        let wanted = (wanted * 20.0).round() / 20.0;
+        if (wanted - cur).abs() >= 0.04 {
+            snap.drs_active_scale = wanted;
+            Some((cur, wanted, snap.drs_ema_ms))
+        } else {
+            None
+        }
+    };
+
+    if let Some((old_s, new_s, ema_ms)) = next_scale {
+        let events = if let Some(mut cvars) = world.get_resource_mut::<crate::cvars::Cvars>() {
+            cvars.set("renderScale", &format!("{new_s:.2}"));
+            cvars.take_events()
+        } else {
+            Vec::new()
+        };
+        for ev in events {
+            world.trigger(ev);
+        }
+        info!("mobile_hud: DRS renderScale {old_s:.2} -> {new_s:.2} (ema={ema_ms:.1}ms)");
+    }
 }
 
 fn parse_poll_payload(
@@ -3192,6 +3382,10 @@ fn parse_poll_payload(
                             .map_or(cur.gfx_tex_filter, |v| v.round().max(0.0) as u8),
                         gfx_tex_max_dim: num()
                             .map_or(cur.gfx_tex_max_dim, |v| v.round().max(0.0) as u32),
+                        gfx_glow: num().map_or(cur.gfx_glow, |v| v >= 0.5),
+                        gfx_vsync_mode: num()
+                            .map_or(cur.gfx_vsync_mode, |v| v.round().max(0.0) as u8),
+                        gfx_drs: num().map_or(cur.gfx_drs, |v| v >= 0.5),
                     }
                     .clamped();
                     if snap.settings_loaded && next != snap.settings {
