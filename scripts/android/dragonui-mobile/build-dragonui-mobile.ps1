@@ -341,12 +341,21 @@ if (Test-Path $minimapLuaPath) {
 }
 
 # 5f. 手机端 DragonUI 高频 OnUpdate 降频（姓名板光环转圈 33Hz -> 10Hz，Debuff 轮询 0.15s -> 0.25s，省约 70% Lua 开销）
+#     并禁止姓名板模块拉伸受保护的 WorldFrame（消除战斗中每 0.25s 刷屏 WorldFrame:ClearAllPoints/SetPoint/SetWidth/SetHeight 拦截）
 $npAurasPath = Join-Path $duiRoot "modules\nameplates\features\auras.lua"
 if (Test-Path $npAurasPath) {
     $npaTxt = [System.IO.File]::ReadAllText($npAurasPath)
     $npaTxt = $npaTxt -replace 'local DEBUFF_UPDATE_INTERVAL\s*=\s*0\.15', 'local DEBUFF_UPDATE_INTERVAL = addon.DRWOW_MOBILE and 0.25 or 0.15'
     $npaTxt = $npaTxt -replace 'local SWIPE_UPDATE_INTERVAL\s*=\s*0\.03', 'local SWIPE_UPDATE_INTERVAL = addon.DRWOW_MOBILE and 0.10 or 0.03'
     [System.IO.File]::WriteAllText($npAurasPath, $npaTxt, (New-Object System.Text.UTF8Encoding($false)))
+}
+
+$npLayoutPath = Join-Path $duiRoot "modules\nameplates\pipeline\layout.lua"
+if (Test-Path $npLayoutPath) {
+    $nplTxt = [System.IO.File]::ReadAllText($npLayoutPath)
+    $nplTxt = $nplTxt -replace 'local function RestoreWorldFrameState\(\)\r?\n', "local function RestoreWorldFrameState()`n    if addon.DRWOW_MOBILE then return end`n"
+    $nplTxt = $nplTxt -replace 'function NP\.layout\.UpdateWorldFrameHeight\(shouldExtend\)\r?\n', "function NP.layout.UpdateWorldFrameHeight(shouldExtend)`n    if addon.DRWOW_MOBILE then return end`n"
+    [System.IO.File]::WriteAllText($npLayoutPath, $nplTxt, (New-Object System.Text.UTF8Encoding($false)))
 }
 
 # 6. 静态完整性校验：验证全部 .toc 与 .xml 引用的每一个文件都真实存在
