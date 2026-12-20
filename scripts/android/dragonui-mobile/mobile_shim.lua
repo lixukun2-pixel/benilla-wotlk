@@ -74,6 +74,10 @@ local function applyMobileDefaults(profile)
                 profile.modules[modName].enabled = false
             end
         end
+        -- 移动端禁用 O(N^2) 每帧姓名板推挤堆叠，改由 Rust 原生 vplates 60fps 平滑投影排布，消除副本掉帧
+        if type(profile.modules.nameplates) == "table" then
+            profile.modules.nameplates.retailStackingEnabled = false
+        end
     end
     if type(profile.castbar) == "table" and type(profile.castbar.gcd) == "table" then
         profile.castbar.gcd.enabled = false
@@ -175,12 +179,33 @@ local function ensureRefreshWrapped()
     end
 end
 
+local function throttleLibTalentQuery()
+    if not LibStub then return end
+    local ltq = LibStub("LibTalentQuery-1.0", true)
+    if type(ltq) ~= "table" or ltq._drwowThrottled then return end
+    ltq._drwowThrottled = true
+    local origCheck = ltq.CheckInspectQueue
+    if type(origCheck) == "function" then
+        local lastRun = 0
+        function ltq:CheckInspectQueue(...)
+            -- 战斗中暂停后台天赋观察队列，脱战间隔 >= 2.5s，消除副本组队连环观察导致的 1.3s 冻结
+            if InCombatLockdown and InCombatLockdown() then
+                return
+            end
+            local now = GetTime and GetTime() or 0
+            if (now - lastRun) < 2.5 then
+                return
+            end
+            lastRun = now
+            return origCheck(self, ...)
+        end
+    end
+end
+
 local mobileInitFrame = CreateFrame("Frame")
 mobileInitFrame:RegisterEvent("ADDON_LOADED")
 mobileInitFrame:RegisterEvent("PLAYER_LOGIN")
-mobileInitFrame:RegisterEvent("ADDON_ACTION_BLOCKED")
-mobileInitFrame:RegisterEvent("ADDON_ACTION_FORBIDDEN")
-mobileInitFrame:SetScript("OnEvent", function(_, event, arg1, arg2)
+mobileInitFrame:SetScript("OnEvent", function(_, event, arg1)
     if event == "ADDON_LOADED" and arg1 == "DragonUI" then
         ensureRefreshWrapped()
         if addon.db and addon.db.profile then
@@ -191,15 +216,10 @@ mobileInitFrame:SetScript("OnEvent", function(_, event, arg1, arg2)
         if addon.db and addon.db.profile then
             applyMobileDefaults(addon.db.profile)
         end
+        throttleLibTalentQuery()
+        -- 关闭调试阶段开启的 taintLog，避免战斗中反复写磁盘
         if SetCVar then
-            pcall(SetCVar, "taintLog", "1")
-        end
-    elseif event == "ADDON_ACTION_BLOCKED" or event == "ADDON_ACTION_FORBIDDEN" then
-        if DEFAULT_CHAT_FRAME and DEFAULT_CHAT_FRAME.AddMessage then
-            DEFAULT_CHAT_FRAME:AddMessage(string.format(
-                "|cff99ccff[DRWOW诊断]|r %s: %s -> %s",
-                tostring(event), tostring(arg1), tostring(arg2)
-            ))
+            pcall(SetCVar, "taintLog", "0")
         end
     end
 end)

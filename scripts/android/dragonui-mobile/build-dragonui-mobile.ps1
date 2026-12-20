@@ -358,6 +358,16 @@ if (Test-Path $npLayoutPath) {
     [System.IO.File]::WriteAllText($npLayoutPath, $nplTxt, (New-Object System.Text.UTF8Encoding($false)))
 }
 
+# 5g. 手机端姓名板主循环智能节流（EngineOnUpdate 60Hz -> 20Hz，原生字体/血条隐藏复核 60Hz -> 5Hz；
+#     切目标或新姓名板出现时 0ms 瞬时旁路响应），消除每帧 2.5~8.5ms Lua 开销与 UI 增量缓存击穿
+$npEnginePath = Join-Path $duiRoot "modules\nameplates\pipeline\engine.lua"
+if (Test-Path $npEnginePath) {
+    $npeTxt = [System.IO.File]::ReadAllText($npEnginePath)
+    $npeTxt = $npeTxt -replace 'local function EngineOnUpdate\(_, elapsed\)\r?\n    if not NP\.config\.IsModuleEnabled\(\) or not NP\.module\.applied then return end\r?\n', "local function EngineOnUpdate(_, elapsed)`n    if not NP.config.IsModuleEnabled() or not NP.module.applied then return end`n    if addon.DRWOW_MOBILE then`n        local accum = (NP.module._mobEngineAccum or 0) + elapsed`n        local urgent = (NP.module._deferredTargetResolveFrames and NP.module._deferredTargetResolveFrames > 0)`n            or (NP.WorldGetNumChildren and NP.WorldGetNumChildren(WorldFrame) ~= NP.module.lastChildCount)`n        if not urgent and accum < 0.05 then`n            NP.module._mobEngineAccum = accum`n            return`n        end`n        NP.module._mobEngineAccum = 0`n        elapsed = accum`n    end`n"
+    $npeTxt = $npeTxt -replace '    for _, pd in pairs\(NP\.module\.plates\) do\r?\n        local pl = pd\.plate\r?\n        if pl and pl\.IsShown and pl:IsShown\(\) then\r?\n            NP\.discovery\.ReassertNativeFontChrome\(pd\)\r?\n            -- Reassert native health-bar hide \(cheap SetAlpha or texture-only if bar-compat on\)\.\r?\n            NP\.native_style\.NeutralizeStatusBarVisual\(pd\.healthBar\)\r?\n        end\r?\n    end', "    local doChromeReassert = true`n    if addon.DRWOW_MOBILE then`n        local ca = (NP.module._mobChromeAccum or 0) + elapsed`n        if ca < 0.20 then`n            NP.module._mobChromeAccum = ca`n            doChromeReassert = false`n        else`n            NP.module._mobChromeAccum = 0`n        end`n    end`n    if doChromeReassert then`n        for _, pd in pairs(NP.module.plates) do`n            local pl = pd.plate`n            if pl and pl.IsShown and pl:IsShown() then`n                NP.discovery.ReassertNativeFontChrome(pd)`n                -- Reassert native health-bar hide (cheap SetAlpha or texture-only if bar-compat on).`n                NP.native_style.NeutralizeStatusBarVisual(pd.healthBar)`n            end`n        end`n    end"
+    [System.IO.File]::WriteAllText($npEnginePath, $npeTxt, (New-Object System.Text.UTF8Encoding($false)))
+}
+
 # 6. 静态完整性校验：验证全部 .toc 与 .xml 引用的每一个文件都真实存在
 Write-Host "==> Verifying manifest integrity (zero missing .lua / .xml references)..."
 $missing = New-Object System.Collections.Generic.List[string]

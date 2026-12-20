@@ -12,6 +12,7 @@
 //!   skills 1..4/auto-run/vehicle-exit/3.3.5a radial menu), multi-touch camera steering & pinch
 //!   zoom, Android soft keyboard (IME) bridge, and 4-layer Bluetooth/USB gamepad support.
 
+mod adpf;
 mod gamepad;
 mod hud;
 mod hud_art;
@@ -46,6 +47,7 @@ pub fn main() {
         },
         |app| {
             app.add_plugins((
+                adpf::AdpfPlugin,
                 telemetry::TelemetryPlugin,
                 touch::TouchPlugin,
                 hud::TouchHudPlugin,

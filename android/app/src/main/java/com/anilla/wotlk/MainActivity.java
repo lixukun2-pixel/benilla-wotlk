@@ -7,6 +7,8 @@ import android.content.pm.PackageManager;
 import android.os.BatteryManager;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.PerformanceHintManager;
+import android.os.Process;
 import android.os.SystemClock;
 import android.speech.RecognitionListener;
 import android.speech.RecognizerIntent;
@@ -27,12 +29,16 @@ import androidx.core.view.WindowInsetsControllerCompat;
 
 import com.google.androidgamesdk.GameActivity;
 
+import java.io.BufferedReader;
 import java.io.File;
+import java.io.FileReader;
 import java.io.FileWriter;
 import java.io.IOException;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Date;
+import java.util.LinkedHashSet;
 import java.util.Locale;
 
 public class MainActivity extends GameActivity {
@@ -44,6 +50,9 @@ public class MainActivity extends GameActivity {
     private boolean voiceListening = false;
     private long lastSoftEnterUptimeMs = 0L;
     private boolean softKeyboardWasVisible = false;
+    // 存储为 Object 以避免 API 26–30 ART 类校验器提前解析 API 31 的 PerformanceHintManager.Session
+    private volatile Object adpfSession;
+    private long adpfTargetDurationNs = 16_166_666L;
 
     static {
         // Explicitly load libc++_shared first so Bevy/Oboe/GameActivity symbols resolve on all ROMs.
@@ -150,9 +159,157 @@ public class MainActivity extends GameActivity {
 
     @Override
     protected void onDestroy() {
+        closeAdpfSession();
         destroySpeechRecognizer();
         stopKeepAliveService();
         super.onDestroy();
+    }
+
+    /**
+     * 采集本进程关键游戏线程 TID（调用方 android_main 主线程 + 渲染线程 + Bevy Compute Task Pool），
+     * 注册到 Android 12+ 原生 ADPF PerformanceHintManager，驱动高通 WALT / HyperOS 按帧预算自动提频，
+     * 避免超大核被节能策略锁死在 ~900 MHz。
+     *
+     * @return 成功注册的线程数量；0 表示设备不支持或创建失败。
+     */
+    public int startAdpfSession(long targetDurationNs) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
+            return 0;
+        }
+        try {
+            closeAdpfSession();
+            PerformanceHintManager mgr = getSystemService(PerformanceHintManager.class);
+            if (mgr == null) {
+                return 0;
+            }
+            int[] tids = collectAdpfThreadIds();
+            if (tids.length == 0) {
+                return 0;
+            }
+            long target = Math.max(4_000_000L, Math.min(targetDurationNs, 100_000_000L));
+            adpfTargetDurationNs = target;
+            PerformanceHintManager.Session session = mgr.createHintSession(tids, target);
+            if (session != null) {
+                adpfSession = session;
+                Log.i(TAG, "ADPF hint session started: tids=" + Arrays.toString(tids) + " targetNs=" + target);
+                return tids.length;
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "ADPF hint session unavailable: " + t.getMessage());
+        }
+        return 0;
+    }
+
+    /**
+     * 由 Rust 每帧完成有效 CPU 工作后调用，上报实际帧耗时（纳秒，不含 fps_limit 睡眠）。
+     */
+    public void reportAdpfWorkDuration(long actualDurationNs) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S || actualDurationNs <= 0L) {
+            return;
+        }
+        Object raw = adpfSession;
+        if (raw == null) {
+            return;
+        }
+        try {
+            ((PerformanceHintManager.Session) raw).reportActualWorkDuration(actualDurationNs);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /**
+     * 当玩家在画质面板切换目标帧率上限时，动态同步 ADPF 目标帧时长（纳秒）。
+     */
+    public void updateAdpfTargetDuration(long targetDurationNs) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S || targetDurationNs <= 0L) {
+            return;
+        }
+        Object raw = adpfSession;
+        if (raw == null) {
+            return;
+        }
+        long target = Math.max(4_000_000L, Math.min(targetDurationNs, 100_000_000L));
+        if (target == adpfTargetDurationNs) {
+            return;
+        }
+        try {
+            adpfTargetDurationNs = target;
+            ((PerformanceHintManager.Session) raw).updateTargetWorkDuration(target);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void closeAdpfSession() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
+            return;
+        }
+        Object raw = adpfSession;
+        adpfSession = null;
+        if (raw != null) {
+            try {
+                ((PerformanceHintManager.Session) raw).close();
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    private int[] collectAdpfThreadIds() {
+        LinkedHashSet<Integer> primary = new LinkedHashSet<>();
+        LinkedHashSet<Integer> workers = new LinkedHashSet<>();
+        // 优先登记调用本方法的 Rust 主线程 TID
+        int callerTid = Process.myTid();
+        if (callerTid > 0) {
+            primary.add(callerTid);
+        }
+        File taskDir = new File("/proc/self/task");
+        File[] entries = taskDir.listFiles();
+        if (entries != null) {
+            for (File entry : entries) {
+                int tid;
+                try {
+                    tid = Integer.parseInt(entry.getName());
+                } catch (NumberFormatException ignored) {
+                    continue;
+                }
+                if (tid <= 0) {
+                    continue;
+                }
+                String comm = readFirstLine(new File(entry, "comm"));
+                if (comm == null) {
+                    continue;
+                }
+                if (comm.startsWith("android_main")) {
+                    primary.add(tid);
+                } else if (comm.startsWith("Compute Task")) {
+                    workers.add(tid);
+                }
+            }
+        }
+        ArrayList<Integer> merged = new ArrayList<>(8);
+        for (Integer t : primary) {
+            if (merged.size() >= 8) break;
+            merged.add(t);
+        }
+        for (Integer t : workers) {
+            if (merged.size() >= 8) break;
+            if (!primary.contains(t)) {
+                merged.add(t);
+            }
+        }
+        int[] out = new int[merged.size()];
+        for (int i = 0; i < merged.size(); i++) {
+            out[i] = merged.get(i);
+        }
+        return out;
+    }
+
+    private static String readFirstLine(File file) {
+        try (BufferedReader br = new BufferedReader(new FileReader(file))) {
+            String line = br.readLine();
+            return line != null ? line.trim() : null;
+        } catch (Throwable ignored) {
+            return null;
+        }
     }
 
     /**
