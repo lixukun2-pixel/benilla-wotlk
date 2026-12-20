@@ -181,8 +181,8 @@ $keepActionBarTex = @(
 )
 Get-ChildItem -File (Join-Path $duiRoot "Textures\ActionBars") | Where-Object { $keepActionBarTex -notcontains $_.Name } | Remove-Item -Force
 
-# 白名单清理 Textures/WorldMap（保留被 characterpanel 与 spellbook 复用的 questlog.blp）
-$keepWorldMapTex = @("questlog.blp")
+# 白名单清理 Textures/WorldMap（保留被 characterpanel / spellbook 复用的 questlog.blp，以及被 questdialog / GossipFrame 复用的 questbg-parchment.blp）
+$keepWorldMapTex = @("questlog.blp", "questbg-parchment.blp")
 Get-ChildItem -File (Join-Path $duiRoot "Textures\WorldMap") | Where-Object { $keepWorldMapTex -notcontains $_.Name } | Remove-Item -Force
 
 # 4. 更新全部 .toc 与 .xml 清单，并注入 mobile_shim.lua
