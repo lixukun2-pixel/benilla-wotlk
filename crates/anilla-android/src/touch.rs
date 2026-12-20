@@ -12,8 +12,8 @@ use anilla_core::{
     TouchEventPhase, TouchRouter,
 };
 use benilla_app::{
-    MobileClientState, MobileHudSnapshot, MobileUiQueue, StockFrameLayout, StockUiProbe,
-    SynthBindings,
+    MobileClientState, MobileHudSnapshot, MobileUiQueue, StockBoxInfo, StockFrameLayout,
+    StockUiProbe, SynthBindings,
 };
 use bevy::input::mouse::{MouseButtonInput, MouseMotion, MouseScrollUnit, MouseWheel};
 use bevy::input::touch::{TouchInput, TouchPhase};
@@ -120,23 +120,24 @@ fn build_stock_frame_layout(
     snap: ClientSnapshot,
 ) -> StockFrameLayout {
     let lay = router.compute_layout(win_w, win_h, snap);
-    let s = lay.scale;
-    let p_off = router.offsets.get_scaled(HudGroup::PlayerFrame, s);
-    let t_off = router.offsets.get_scaled(HudGroup::TargetFrame, s);
-    let m_off = router.offsets.get_scaled(HudGroup::MinimapCluster, s);
+    let mut boxes = [StockBoxInfo::default(); HudGroup::COUNT];
+    for g in HudGroup::ALL {
+        let r = lay.group_rect(g);
+        boxes[g.index()] = StockBoxInfo {
+            x: r.x,
+            y: r.y,
+            w: r.w,
+            h: r.h,
+            scale: router.offsets.scale(g),
+        };
+    }
     StockFrameLayout {
         screen_w: win_w,
         screen_h: win_h,
-        player_dx: p_off.x,
-        player_dy: p_off.y,
-        target_dx: t_off.x,
-        target_dy: t_off.y,
-        minimap_dx: m_off.x,
-        minimap_dy: m_off.y,
-        chat_x: lay.chat_rect.x,
-        chat_y: lay.chat_rect.y,
-        chat_w: lay.chat_rect.w,
-        chat_h: lay.chat_rect.h,
+        edit_mode: router.is_edit_mode(),
+        selected_idx: router.selected_edit_group().map(|g| g.index() as u8),
+        edit_snap: router.edit_snap,
+        boxes,
     }
 }
 

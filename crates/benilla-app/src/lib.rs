@@ -256,7 +256,7 @@ pub use char_select::MobileClientState;
 pub use mobile_hud::{
     register_mobile_hud_underlay, MobileActionSlot, MobileContextKind, MobileHudSnapshot,
     MobileHudUnderlay, MobileHudUnderlayQuad, MobilePetSlot, MobileSettings, MobileUiQueue,
-    StockFrameLayout, StockUiProbe,
+    StockBoxInfo, StockFrameLayout, StockUiProbe,
 };
 pub use net::Objects;
 pub use target::Interact;

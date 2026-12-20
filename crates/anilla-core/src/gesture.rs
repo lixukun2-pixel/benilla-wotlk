@@ -141,11 +141,17 @@ struct PointerFinger {
 }
 
 #[derive(Clone, Copy, Debug)]
+enum EditDragKind {
+    Move { start_offset: Point },
+    Resize { start_scale: f32 },
+}
+
+#[derive(Clone, Copy, Debug)]
 struct EditDrag {
     finger_id: u64,
     group: HudGroup,
     start_pos: Point,
-    start_offset: Point,
+    kind: EditDragKind,
 }
 
 /// 纯 Rust 多指触控路由器（支持摇杆 + 切条 + 技能 + 视角转向 + 拖放 + 网格编辑）。
@@ -172,6 +178,7 @@ pub struct TouchRouter {
     pointer_fingers: HashMap<u64, Point>,
     primary_pointer: Option<PointerFinger>,
     edit_drag: Option<EditDrag>,
+    selected_edit_group: Option<HudGroup>,
     pinch_last_dist: Option<f32>,
     pinch_accum: f32,
     held_mouse: Option<MouseBtn>,
@@ -201,6 +208,7 @@ impl Default for TouchRouter {
             pointer_fingers: HashMap::new(),
             primary_pointer: None,
             edit_drag: None,
+            selected_edit_group: None,
             pinch_last_dist: None,
             pinch_accum: 0.0,
             held_mouse: None,
@@ -239,9 +247,20 @@ impl TouchRouter {
         self.edit_mode
     }
 
-    /// 当前正在拖动的编辑模块（供渲染层高亮显示）。
+    /// 当前正在拖动/缩放的编辑模块（供渲染层高亮显示）。
     pub fn editing_group(&self) -> Option<HudGroup> {
         self.edit_drag.map(|d| d.group)
+    }
+
+    /// 编辑模式下当前选中的模块（用于显示右下角缩放手柄与顶部缩放控制条）。
+    pub fn selected_edit_group(&self) -> Option<HudGroup> {
+        if self.edit_mode {
+            self.edit_drag
+                .map(|d| d.group)
+                .or(self.selected_edit_group)
+        } else {
+            None
+        }
     }
 
     /// 进入「编辑 HUD」全屏网格模式（由 ESC 菜单的「编辑 HUD」按钮触发）。
@@ -253,6 +272,9 @@ impl TouchRouter {
         self.hud_minimized = false;
         self.edit_mode = true;
         self.edit_drag = None;
+        if self.selected_edit_group.is_none() {
+            self.selected_edit_group = Some(HudGroup::PlayerFrame);
+        }
         out.push(TouchAction::SyncStockFrames);
     }
 
@@ -388,7 +410,9 @@ impl TouchRouter {
                     continue;
                 }
                 match bf.id {
-                    HudButtonId::ActionArcSlot(_) | HudButtonId::Bar6Slot(_) => {
+                    HudButtonId::ActionArcSlot(_)
+                    | HudButtonId::Bar6Slot(_)
+                    | HudButtonId::ContextMain => {
                         if !client.cursor_carrying {
                             if let Some(slot) = bf.action_slot {
                                 bf.long_fired = true;
@@ -459,12 +483,14 @@ impl TouchRouter {
                     if !blocked_by_stock_ui {
                         return true;
                     }
-                    // 原版面板覆盖在常规 HUD 上时，仅允许放槽（抓起物品时）或右上齿轮/眼睛。
+                    // 原版面板覆盖在常规 HUD 上时，仅允许放槽（抓起物品时，含大圆）或右上齿轮/眼睛。
                     matches!(b.id, HudButtonId::Menu | HudButtonId::HudToggle)
                         || (client.cursor_carrying
                             && matches!(
                                 b.id,
-                                HudButtonId::ActionArcSlot(_) | HudButtonId::Bar6Slot(_)
+                                HudButtonId::ActionArcSlot(_)
+                                    | HudButtonId::Bar6Slot(_)
+                                    | HudButtonId::ContextMain
                             ))
                 }) {
                     self.start_button(id, *spec, now_secs, client, out);
@@ -794,7 +820,11 @@ impl TouchRouter {
                 }
             }
             HudButtonId::ContextMain => {
-                out.push(TouchAction::TriggerContextMain);
+                if client.cursor_carrying {
+                    out.push(TouchAction::PlaceActionSlot(layout::CONTEXT_MAIN_ACTION_SLOT));
+                } else {
+                    out.push(TouchAction::TriggerContextMain);
+                }
             }
             HudButtonId::ActionArcSlot(_) | HudButtonId::Bar6Slot(_) => {
                 if let Some(slot) = bf.action_slot {
@@ -885,7 +915,7 @@ impl TouchRouter {
     ) {
         match phase {
             TouchEventPhase::Started => {
-                // 优先命中顶部工具栏 3 键（吸附 / 重置 / 锁定保存）。
+                // 1. 优先命中顶部工具栏 6 键（吸附 / 缩小 / 放大 / 重置此项 / 全部重置 / 锁定保存）。
                 if let Some(spec) = lay
                     .buttons
                     .iter()
@@ -895,6 +925,25 @@ impl TouchRouter {
                     match spec.id {
                         HudButtonId::EditSnapToggle => {
                             self.edit_snap = !self.edit_snap;
+                            out.push(TouchAction::SyncStockFrames);
+                        }
+                        HudButtonId::EditScaleDown => {
+                            if let Some(g) = self.selected_edit_group {
+                                self.offsets.step_scale(g, -layout::HUD_SCALE_STEP);
+                                out.push(TouchAction::SyncStockFrames);
+                            }
+                        }
+                        HudButtonId::EditScaleUp => {
+                            if let Some(g) = self.selected_edit_group {
+                                self.offsets.step_scale(g, layout::HUD_SCALE_STEP);
+                                out.push(TouchAction::SyncStockFrames);
+                            }
+                        }
+                        HudButtonId::EditResetOne => {
+                            if let Some(g) = self.selected_edit_group {
+                                self.offsets.reset_group(g);
+                                out.push(TouchAction::SyncStockFrames);
+                            }
                         }
                         HudButtonId::EditReset => {
                             self.offsets.reset();
@@ -911,13 +960,42 @@ impl TouchRouter {
                     return;
                 }
                 if self.edit_drag.is_none() {
-                    if let Some(eb) = lay.edit_boxes.iter().rev().find(|b| b.rect.contains(pos)) {
+                    // 2. 优先命中当前选中模块的右下角斜拉缩放手柄。
+                    if let Some(sel) = self.selected_edit_group {
+                        if let Some(eb) = lay
+                            .edit_boxes
+                            .iter()
+                            .find(|b| b.group == sel && b.contains_resize_handle(pos))
+                        {
+                            self.edit_drag = Some(EditDrag {
+                                finger_id: id,
+                                group: eb.group,
+                                start_pos: pos,
+                                kind: EditDragKind::Resize {
+                                    start_scale: self.offsets.scale(eb.group),
+                                },
+                            });
+                            out.push(TouchAction::SyncStockFrames);
+                            return;
+                        }
+                    }
+                    // 3. 命中任意模块包围盒（重叠时优先选面积更小的模块，防止大框吞掉小框）。
+                    if let Some(eb) = lay
+                        .edit_boxes
+                        .iter()
+                        .filter(|b| b.rect.contains(pos))
+                        .min_by(|a, b| a.rect.area().total_cmp(&b.rect.area()))
+                    {
+                        self.selected_edit_group = Some(eb.group);
                         self.edit_drag = Some(EditDrag {
                             finger_id: id,
                             group: eb.group,
                             start_pos: pos,
-                            start_offset: self.offsets.get(eb.group),
+                            kind: EditDragKind::Move {
+                                start_offset: self.offsets.get(eb.group),
+                            },
                         });
+                        out.push(TouchAction::SyncStockFrames);
                     }
                 }
             }
@@ -925,24 +1003,32 @@ impl TouchRouter {
                 if let Some(drag) = self.edit_drag {
                     if drag.finger_id == id {
                         let inv = 1.0 / lay.scale.max(0.25);
-                        let mut nx = drag.start_offset.x + (pos.x - drag.start_pos.x) * inv;
-                        let mut ny = drag.start_offset.y + (pos.y - drag.start_pos.y) * inv;
-                        if self.edit_snap {
-                            nx = (nx / EDIT_GRID_STEP_BASE).round() * EDIT_GRID_STEP_BASE;
-                            ny = (ny / EDIT_GRID_STEP_BASE).round() * EDIT_GRID_STEP_BASE;
+                        match drag.kind {
+                            EditDragKind::Move { start_offset } => {
+                                let mut nx = start_offset.x + (pos.x - drag.start_pos.x) * inv;
+                                let mut ny = start_offset.y + (pos.y - drag.start_pos.y) * inv;
+                                if self.edit_snap {
+                                    nx = (nx / EDIT_GRID_STEP_BASE).round() * EDIT_GRID_STEP_BASE;
+                                    ny = (ny / EDIT_GRID_STEP_BASE).round() * EDIT_GRID_STEP_BASE;
+                                }
+                                nx = nx.clamp(-1400.0, 1400.0);
+                                ny = ny.clamp(-850.0, 850.0);
+                                self.offsets.set(drag.group, Point::new(nx, ny));
+                            }
+                            EditDragKind::Resize { start_scale } => {
+                                let delta_diag =
+                                    ((pos.x - drag.start_pos.x) + (pos.y - drag.start_pos.y))
+                                        * inv
+                                        / 260.0;
+                                let mut next = start_scale + delta_diag;
+                                if self.edit_snap {
+                                    next = (next / layout::HUD_SCALE_STEP).round()
+                                        * layout::HUD_SCALE_STEP;
+                                }
+                                self.offsets.set_scale(drag.group, next);
+                            }
                         }
-                        nx = nx.clamp(-1200.0, 1200.0);
-                        ny = ny.clamp(-760.0, 760.0);
-                        self.offsets.set(drag.group, Point::new(nx, ny));
-                        if matches!(
-                            drag.group,
-                            HudGroup::PlayerFrame
-                                | HudGroup::TargetFrame
-                                | HudGroup::MinimapCluster
-                                | HudGroup::ChatBar
-                        ) {
-                            out.push(TouchAction::SyncStockFrames);
-                        }
+                        out.push(TouchAction::SyncStockFrames);
                     }
                 }
             }

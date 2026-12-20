@@ -380,6 +380,36 @@ if (Test-Path $npNativeStylePath) {
     [System.IO.File]::WriteAllText($npNativeStylePath, $npnTxt, (New-Object System.Text.UTF8Encoding($false)))
 }
 
+# 5i. 放行 DRWOW「编辑 HUD」对队伍框体、玩家施法条、增益 Buff、减益 Debuff 的位置移动与独立缩放：
+#     仅当新客户端暴露 ANILLA_APPLY_STOCK_LAYOUT 时解除 DragonUI 桌面锚点强锁（完全兼容旧版 APK），
+#     并将缩放倍率与全局 ANILLA_HUD_SCALES 实时联动，避免施法/获得 Buff 时重置回原位。
+$partyLuaPath = Join-Path $duiRoot "modules\unitframes\party.lua"
+if (Test-Path $partyLuaPath) {
+    $ptTxt = [System.IO.File]::ReadAllText($partyLuaPath)
+    $ptTxt = $ptTxt -replace 'local function ApplyWidgetPosition\(\)\r?\n    if not PartyFrames\.anchor then', "local function ApplyWidgetPosition()`n    if addon.DRWOW_MOBILE and ANILLA_APPLY_STOCK_LAYOUT then return end`n    if not PartyFrames.anchor then"
+    [System.IO.File]::WriteAllText($partyLuaPath, $ptTxt, (New-Object System.Text.UTF8Encoding($false)))
+}
+
+$castbarLuaPath = Join-Path $duiRoot "modules\castbar.lua"
+if (Test-Path $castbarLuaPath) {
+    $cbTxt = [System.IO.File]::ReadAllText($castbarLuaPath)
+    $cbTxt = $cbTxt -replace 'local function ApplyWidgetPosition\(\)\r?\n    if not CastbarModule\.anchor then', "local function ApplyWidgetPosition()`n    if addon.DRWOW_MOBILE and ANILLA_APPLY_STOCK_LAYOUT then return end`n    if not CastbarModule.anchor then"
+    $cbTxt = $cbTxt -replace 'frames\.container:SetScale\(cfg\.scale or 1\)', 'local mobCastScale = (addon.DRWOW_MOBILE and unitType == "player" and ANILLA_HUD_SCALES and ANILLA_HUD_SCALES.castbar) or 1; frames.container:SetScale((cfg.scale or 1) * mobCastScale)'
+    [System.IO.File]::WriteAllText($castbarLuaPath, $cbTxt, (New-Object System.Text.UTF8Encoding($false)))
+}
+
+$buffLuaPath = Join-Path $duiRoot "modules\buff_frame.lua"
+if (Test-Path $buffLuaPath) {
+    $bfTxt = [System.IO.File]::ReadAllText($buffLuaPath)
+    $bfTxt = $bfTxt -replace 'function BuffFrameModule:UpdatePosition\(\)\r?\n    if not dragonUIBuffFrame then return end', "function BuffFrameModule:UpdatePosition()`n    if addon.DRWOW_MOBILE and ANILLA_APPLY_STOCK_LAYOUT then return end`n    if not dragonUIBuffFrame then return end"
+    $bfTxt = $bfTxt -replace 'local function GetBuffScale\(\)\r?\n    local cfg = GetBuffsConfig\(\)\r?\n    local scale = cfg and tonumber\(cfg\.buff_scale\)\r?\n    if not scale or scale <= 0 then\r?\n        return 1\r?\n    end\r?\n    return scale\r?\nend', "local function GetBuffScale()`n    local cfg = GetBuffsConfig()`n    local scale = cfg and tonumber(cfg.buff_scale)`n    if not scale or scale <= 0 then`n        scale = 1`n    end`n    local mob = (addon.DRWOW_MOBILE and ANILLA_HUD_SCALES and ANILLA_HUD_SCALES.buffs) or 1`n    return scale * mob`nend"
+    $bfTxt = $bfTxt -replace 'local function GetDebuffScale\(\)\r?\n    local cfg = GetBuffsConfig\(\)\r?\n    local scale = cfg and tonumber\(cfg\.debuff_scale\)\r?\n    if not scale or scale <= 0 then\r?\n        return 1\r?\n    end\r?\n    return scale\r?\nend', "local function GetDebuffScale()`n    local cfg = GetBuffsConfig()`n    local scale = cfg and tonumber(cfg.debuff_scale)`n    if not scale or scale <= 0 then`n        scale = 1`n    end`n    local mob = (addon.DRWOW_MOBILE and ANILLA_HUD_SCALES and ANILLA_HUD_SCALES.debuffs) or 1`n    return scale * mob`nend"
+    $bfTxt = $bfTxt -replace 'local function ApplyAuraScales\(\)\r?\n', "local function ApplyAuraScales()`n"
+    $bfTxt = $bfTxt -replace 'BuffFrameModule\._FixDebuffPositions = FixDebuffPositions', "BuffFrameModule._FixDebuffPositions = FixDebuffPositions`n    _G.DragonUI_OnMobileBuffLayout = ApplyAuraScales`n    _G.DragonUI_OnMobileDebuffLayout = function() ApplyAuraScales(); if FixDebuffPositions then FixDebuffPositions() end end"
+    $bfTxt = $bfTxt -replace '        if IsDebuffFrameDetached\(\) then\r?\n            local w = addon\.db\.profile\.widgets\.debuffs\r?\n            dragonUIDebuffFrame:ClearAllPoints\(\)\r?\n            dragonUIDebuffFrame:SetPoint\(w\.anchor or "TOPRIGHT", UIParent, w\.anchor or "TOPRIGHT",\r?\n                w\.posX or -270, w\.posY or -75\)\r?\n        else', "        if addon.DRWOW_MOBILE and ANILLA_APPLY_STOCK_LAYOUT then`n            -- 手机端由 DRWOW 编辑 HUD 独立定位 DragonUI_Debuffs，保留锚点不复位`n        elseif IsDebuffFrameDetached() then`n            local w = addon.db.profile.widgets.debuffs`n            dragonUIDebuffFrame:ClearAllPoints()`n            dragonUIDebuffFrame:SetPoint(w.anchor or `"TOPRIGHT`", UIParent, w.anchor or `"TOPRIGHT`",`n                w.posX or -270, w.posY or -75)`n        else"
+    [System.IO.File]::WriteAllText($buffLuaPath, $bfTxt, (New-Object System.Text.UTF8Encoding($false)))
+}
+
 # 6. 静态完整性校验：验证全部 .toc 与 .xml 引用的每一个文件都真实存在
 Write-Host "==> Verifying manifest integrity (zero missing .lua / .xml references)..."
 $missing = New-Object System.Collections.Generic.List[string]

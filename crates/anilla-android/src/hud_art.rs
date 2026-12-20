@@ -599,14 +599,14 @@ pub(crate) fn make_edit_grid_image() -> Image {
     rgba_image(w, h, pixels)
 }
 
-/// 生成「编辑 HUD」单个模块的发光青蓝虚线拖动框纹理。
+/// 生成「编辑 HUD」单个模块的发光边框纹理（低填充透明度，确保内部中文占位名称清晰锐利）。
 pub(crate) fn make_edit_box_image(active: bool) -> Image {
     let size = 128u32;
     let mut pixels = vec![0u8; (size * size * 4) as usize];
     let (r, g, b, fill_a, border_a) = if active {
-        (0.99, 0.84, 0.26, 0.24, 0.95)
+        (0.99, 0.84, 0.26, 0.14, 0.96)
     } else {
-        (0.24, 0.76, 0.98, 0.14, 0.82)
+        (0.24, 0.76, 0.98, 0.06, 0.84)
     };
     for y in 0..size {
         for x in 0..size {
@@ -619,6 +619,22 @@ pub(crate) fn make_edit_box_image(active: bool) -> Image {
             }
         }
     }
+    rgba_image(size, size, pixels)
+}
+
+/// 生成编辑 HUD 选中框右下角的亮金色圆形斜拉缩放手柄纹理（内置 ↘ 双向箭头）。
+pub(crate) fn make_resize_handle_image() -> Image {
+    let size = 64u32;
+    let mut pixels = vec![0u8; (size * size * 4) as usize];
+    let c = (size as f32) * 0.5;
+    draw_disc(&mut pixels, size, c, c, c - 2.0, 0.06, 0.05, 0.04, 0.96);
+    draw_disc(&mut pixels, size, c, c, c - 5.0, 0.98, 0.80, 0.24, 0.98);
+    // 深色对角双向缩放箭头（↖ ↘）。
+    draw_segment(&mut pixels, size, 20.0, 20.0, 44.0, 44.0, 2.6, 0.08, 0.06, 0.04, 0.96);
+    draw_segment(&mut pixels, size, 20.0, 20.0, 30.0, 20.0, 2.4, 0.08, 0.06, 0.04, 0.96);
+    draw_segment(&mut pixels, size, 20.0, 20.0, 20.0, 30.0, 2.4, 0.08, 0.06, 0.04, 0.96);
+    draw_segment(&mut pixels, size, 44.0, 44.0, 34.0, 44.0, 2.4, 0.08, 0.06, 0.04, 0.96);
+    draw_segment(&mut pixels, size, 44.0, 44.0, 44.0, 34.0, 2.4, 0.08, 0.06, 0.04, 0.96);
     rgba_image(size, size, pixels)
 }
 
@@ -1034,6 +1050,8 @@ pub(crate) fn make_status_ring_image(r: f32, g: f32, b: f32) -> Image {
 fn glyph_5x7(c: char) -> [u8; 7] {
     match c.to_ascii_uppercase() {
         '.' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x0C, 0x0C],
+        '-' => [0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00],
+        '+' => [0x00, 0x04, 0x04, 0x1F, 0x04, 0x04, 0x00],
         '0' => [0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E],
         '1' => [0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E],
         '2' => [0x0E, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1F],

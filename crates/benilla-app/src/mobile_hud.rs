@@ -381,21 +381,27 @@ pub struct MobilePetSlot {
     pub on_cooldown: bool,
 }
 
-/// 同步原版 WoW 框体位置与聊天区尺寸的参数包（以 900p 基准逻辑像素表示）。
+/// 单个 HUD 模块同步到 Lua 的屏幕逻辑像素矩形与缩放倍率。
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct StockBoxInfo {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    pub scale: f32,
+}
+
+/// 同步原版/DragonUI/插件框体位置、缩放及编辑模式 15 模块中文占位标牌的参数包。
+///
+/// `boxes` 数组下标与 `anilla_core::HudGroup::index()` 一一对应（共 15 项）。
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct StockFrameLayout {
     pub screen_w: f32,
     pub screen_h: f32,
-    pub player_dx: f32,
-    pub player_dy: f32,
-    pub target_dx: f32,
-    pub target_dy: f32,
-    pub minimap_dx: f32,
-    pub minimap_dy: f32,
-    pub chat_x: f32,
-    pub chat_y: f32,
-    pub chat_w: f32,
-    pub chat_h: f32,
+    pub edit_mode: bool,
+    pub selected_idx: Option<u8>,
+    pub edit_snap: bool,
+    pub boxes: [StockBoxInfo; 15],
 }
 
 /// 每帧/周期同步给 `anilla-android` 触控 HUD 的只读客户端快照。
@@ -455,7 +461,7 @@ impl Default for MobileHudSnapshot {
             auto_attack_icon: None,
             xp_ratio: 0.0,
             xp_rested: false,
-            action_slots: vec![MobileActionSlot::default(); 66],
+            action_slots: vec![MobileActionSlot::default(); 67],
             pet_slots: vec![MobilePetSlot::default(); 10],
             pet_portrait_icon: None,
             action_polled_at: None,
@@ -1502,7 +1508,7 @@ if not ANILLA_MOBILE_BOOTED then
 
   -- 4. 原版框体偏移、底中聊天区强锁定、古铜风格聊天输入栏与右侧任务栏避让
   --    全部采用差量检测（ensurePoint / 尺寸缓存），未偏移时零 ClearAllPoints/SetPoint 写入，彻底消除 UI 全量重建掉帧。
-  local lastStockArgs = nil
+  local lastStockLayout = nil
   local applyingStock = false
   local lastAlignCheckAt = 0
   local chatChromeCleaned = false
@@ -1559,6 +1565,68 @@ if not ANILLA_MOBILE_BOOTED then
     return changed
   end
 
+  ANILLA_HUD_SCALES = ANILLA_HUD_SCALES or {
+    player = 1.0, target = 1.0, minimap = 1.0,
+    party = 1.0, raid = 1.0, castbar = 1.0, buffs = 1.0, debuffs = 1.0,
+  }
+
+  local function getBaseScale(frame)
+    if not frame then return 1.0 end
+    if not frame.__anillaBaseScale then
+      local cur = frame.GetScale and frame:GetScale() or 1.0
+      if not cur or cur < 0.1 then cur = 1.0 end
+      frame.__anillaBaseScale = cur
+    end
+    return frame.__anillaBaseScale
+  end
+
+  local function ensureScale(frame, targetScale)
+    if not frame or not frame.SetScale or not targetScale or targetScale < 0.1 then return false end
+    local cur = frame.GetScale and frame:GetScale() or 1.0
+    if math.abs(cur - targetScale) < 0.005 then return false end
+    frame:SetScale(targetScale)
+    return true
+  end
+
+  local function clampHudScale(v)
+    v = tonumber(v) or 1.0
+    if v < 0.60 then return 0.60 end
+    if v > 1.60 then return 1.60 end
+    return v
+  end
+
+  local function ensureDebuffAnchor()
+    if ANILLA_DEBUFF_ANCHOR then return ANILLA_DEBUFF_ANCHOR end
+    local f = CreateFrame("Frame", "ANILLA_DEBUFF_ANCHOR", UIParent)
+    f:SetSize(32, 32)
+    f:EnableMouse(false)
+    f:Show()
+    ANILLA_DEBUFF_ANCHOR = f
+    return f
+  end
+
+  local function positionStockDebuffs(scale)
+    if DragonUI_Debuffs then return end
+    local anchor = ANILLA_DEBUFF_ANCHOR
+    if not anchor then return end
+    local eff = clampHudScale(scale)
+    for i = 1, 16 do
+      local db = _G["DebuffButton" .. i]
+      if db then
+        ensureScale(db, getBaseScale(db) * eff)
+        if i == 1 then
+          ensurePoint(db, "TOPRIGHT", anchor, "TOPRIGHT", 0, 0)
+        elseif i == 9 then
+          local ref = _G["DebuffButton1"]
+          if ref then ensurePoint(db, "TOPRIGHT", ref, "BOTTOMRIGHT", 0, -14) end
+        else
+          local prev = _G["DebuffButton" .. (i - 1)]
+          if prev then ensurePoint(db, "RIGHT", prev, "LEFT", -6, 0) end
+        end
+      end
+    end
+  end
+
   local function positionWatchFrame()
     pcall(function()
       if WatchFrame and MinimapCluster then
@@ -1568,38 +1636,206 @@ if not ANILLA_MOBILE_BOOTED then
   end
 
   local function positionUnitFramesFromCache(uiW, uiH)
-    if not lastStockArgs or not UIParent then return end
-    local sw, sh, px, py, tx, ty, mx, my =
-      lastStockArgs[1], lastStockArgs[2], lastStockArgs[3], lastStockArgs[4],
-      lastStockArgs[5], lastStockArgs[6], lastStockArgs[7], lastStockArgs[8]
-    if not sh or sh <= 1 then return end
+    if not lastStockLayout or not UIParent then return end
+    local sw = lastStockLayout.sw
+    local sh = lastStockLayout.sh
+    local boxes = lastStockLayout.boxes
+    if not sh or sh <= 1 or not boxes then return end
     if not uiW or not uiH then
       uiW, uiH = readUiSize()
     end
     local sx = uiW / sw
     local sy = uiH / sh
-    local hudS = math.max(0.55, math.min(1.35, sh / 900.0))
 
-    -- 每个原版框体独立 pcall 保护，确保任一框体异常绝不影响其余框体移动
-    pcall(function()
-      if PlayerFrame then
-        pinUserPlaced(PlayerFrame)
-        -- 补偿 PlayerFrame 左侧约 16 单位透明边距，使其可见头像与编辑 HUD 大框精确重合
-        ensurePoint(PlayerFrame, "TOPLEFT", UIParent, "TOPLEFT", (14.0 * hudS + px) * sx - 16, -(8.0 * hudS + py) * sy + 8)
-      end
-    end)
-    pcall(function()
-      if TargetFrame then
-        pinUserPlaced(TargetFrame)
-        ensurePoint(TargetFrame, "TOPLEFT", UIParent, "TOPLEFT", (266.0 * hudS + tx) * sx - 6, -(8.0 * hudS + ty) * sy + 8)
-      end
-    end)
-    pcall(function()
-      if MinimapCluster then
-        pinUserPlaced(MinimapCluster)
-        ensurePoint(MinimapCluster, "TOPRIGHT", UIParent, "TOPRIGHT", mx * sx, -my * sy)
-      end
-    end)
+    -- 索引映射（1-based）：7=玩家 8=目标 9=小地图 11=队伍 12=团队 13=施法条 14=增益 15=减益
+    -- 7. 玩家框体
+    local bp = boxes[7]
+    if bp then
+      local sc = clampHudScale(bp[5])
+      ANILLA_HUD_SCALES.player = sc
+      pcall(function()
+        if PlayerFrame then
+          pinUserPlaced(PlayerFrame)
+          local eff = getBaseScale(PlayerFrame) * sc
+          ensureScale(PlayerFrame, eff)
+          ensurePoint(PlayerFrame, "TOPLEFT", UIParent, "TOPLEFT", (bp[1] * sx) / eff - 16, (-bp[2] * sy) / eff + 8)
+        end
+      end)
+    end
+
+    -- 8. 目标框体
+    local bt = boxes[8]
+    if bt then
+      local sc = clampHudScale(bt[5])
+      ANILLA_HUD_SCALES.target = sc
+      pcall(function()
+        if TargetFrame then
+          pinUserPlaced(TargetFrame)
+          local eff = getBaseScale(TargetFrame) * sc
+          ensureScale(TargetFrame, eff)
+          ensurePoint(TargetFrame, "TOPLEFT", UIParent, "TOPLEFT", (bt[1] * sx) / eff - 6, (-bt[2] * sy) / eff + 8)
+        end
+      end)
+    end
+
+    -- 9. 小地图（已与菜单/眼睛独立，支持独立移动与缩放）
+    local bm = boxes[9]
+    if bm then
+      local sc = clampHudScale(bm[5])
+      ANILLA_HUD_SCALES.minimap = sc
+      pcall(function()
+        if MinimapCluster then
+          pinUserPlaced(MinimapCluster)
+          local eff = getBaseScale(MinimapCluster) * sc
+          ensureScale(MinimapCluster, eff)
+          local rxUi = (bm[1] + bm[3] - sw) * sx
+          local ryUi = -bm[2] * sy
+          ensurePoint(MinimapCluster, "TOPRIGHT", UIParent, "TOPRIGHT", rxUi / eff, ryUi / eff)
+        end
+      end)
+    end
+
+    -- 11. 队伍框体（兼容 DragonUI_PartyFrames 与原版 PartyMemberFrame1~4）
+    local bparty = boxes[11]
+    if bparty then
+      local sc = clampHudScale(bparty[5])
+      ANILLA_HUD_SCALES.party = sc
+      pcall(function()
+        local ux = bparty[1] * sx
+        local uy = -bparty[2] * sy
+        if DragonUI_PartyFrames then
+          pinUserPlaced(DragonUI_PartyFrames)
+          local asc = DragonUI_PartyFrames.GetScale and DragonUI_PartyFrames:GetScale() or 1.0
+          if asc < 0.1 then asc = 1.0 end
+          ensurePoint(DragonUI_PartyFrames, "TOPLEFT", UIParent, "TOPLEFT", ux / asc, uy / asc)
+          for i = 1, 4 do
+            local pm = _G["PartyMemberFrame" .. i]
+            if pm then
+              local eff = getBaseScale(pm) * sc
+              ensureScale(pm, eff)
+            end
+          end
+          if DragonUI_OnMobilePartyLayout then pcall(DragonUI_OnMobilePartyLayout, sc) end
+        else
+          local pm1 = _G["PartyMemberFrame1"]
+          if pm1 then
+            pinUserPlaced(pm1)
+            local eff = getBaseScale(pm1) * sc
+            ensureScale(pm1, eff)
+            ensurePoint(pm1, "TOPLEFT", UIParent, "TOPLEFT", ux / eff, uy / eff)
+          end
+          for i = 2, 4 do
+            local pm = _G["PartyMemberFrame" .. i]
+            if pm then
+              ensureScale(pm, getBaseScale(pm) * sc)
+            end
+          end
+        end
+      end)
+    end
+
+    -- 12. 团队框体（优先智能接管 GridLayoutFrame，其次 CompactRaidFrameContainer / 原版 RaidPullout1）
+    local braid = boxes[12]
+    if braid then
+      local sc = clampHudScale(braid[5])
+      ANILLA_HUD_SCALES.raid = sc
+      pcall(function()
+        local ux = braid[1] * sx
+        local uy = -braid[2] * sy
+        local rf = GridLayoutFrame or CompactRaidFrameContainer or RaidPullout1
+        if rf then
+          pinUserPlaced(rf)
+          local eff = getBaseScale(rf) * sc
+          ensureScale(rf, eff)
+          ensurePoint(rf, "TOPLEFT", UIParent, "TOPLEFT", ux / eff, uy / eff)
+        end
+      end)
+    end
+
+    -- 13. 施法条（兼容 DragonUI 玩家施法条与原版 CastingBarFrame）
+    local bcast = boxes[13]
+    if bcast then
+      local sc = clampHudScale(bcast[5])
+      ANILLA_HUD_SCALES.castbar = sc
+      pcall(function()
+        local cxUi = (bcast[1] + bcast[3] * 0.5) * sx
+        local cyUi = -(bcast[2] + bcast[4] * 0.5) * sy
+        if DragonUI_PlayerCastbar then
+          pinUserPlaced(DragonUI_PlayerCastbar)
+          local asc = DragonUI_PlayerCastbar.GetScale and DragonUI_PlayerCastbar:GetScale() or 1.0
+          if asc < 0.1 then asc = 1.0 end
+          ensurePoint(DragonUI_PlayerCastbar, "CENTER", UIParent, "TOPLEFT", cxUi / asc, cyUi / asc)
+          if DragonUIPlayerCastbarContainer then
+            local eff = getBaseScale(DragonUIPlayerCastbarContainer) * sc
+            ensureScale(DragonUIPlayerCastbarContainer, eff)
+            ensurePoint(DragonUIPlayerCastbarContainer, "CENTER", DragonUI_PlayerCastbar, "CENTER", 0, 0)
+          end
+        elseif CastingBarFrame then
+          pinUserPlaced(CastingBarFrame)
+          local eff = getBaseScale(CastingBarFrame) * sc
+          ensureScale(CastingBarFrame, eff)
+          ensurePoint(CastingBarFrame, "CENTER", UIParent, "TOPLEFT", cxUi / eff, cyUi / eff)
+        end
+      end)
+    end
+
+    -- 14. 增益 Buff（兼容 DragonUI_Buff 与原版 BuffFrame）
+    local bbuff = boxes[14]
+    if bbuff then
+      local sc = clampHudScale(bbuff[5])
+      ANILLA_HUD_SCALES.buffs = sc
+      pcall(function()
+        local rxUi = (bbuff[1] + bbuff[3] - sw) * sx
+        local ryUi = -bbuff[2] * sy
+        if DragonUI_Buff then
+          pinUserPlaced(DragonUI_Buff)
+          local asc = DragonUI_Buff.GetScale and DragonUI_Buff:GetScale() or 1.0
+          if asc < 0.1 then asc = 1.0 end
+          ensurePoint(DragonUI_Buff, "TOPRIGHT", UIParent, "TOPRIGHT", rxUi / asc, ryUi / asc)
+          if DragonUI_OnMobileBuffLayout then
+            pcall(DragonUI_OnMobileBuffLayout, sc)
+          elseif BuffFrame then
+            ensureScale(BuffFrame, getBaseScale(BuffFrame) * sc)
+          end
+        elseif BuffFrame then
+          pinUserPlaced(BuffFrame)
+          local eff = getBaseScale(BuffFrame) * sc
+          ensureScale(BuffFrame, eff)
+          ensurePoint(BuffFrame, "TOPRIGHT", UIParent, "TOPRIGHT", rxUi / eff, ryUi / eff)
+        end
+      end)
+    end
+
+    -- 15. 减益 Debuff（兼容 DragonUI_Debuffs 与原版独立 DebuffButton 锚点）
+    local bdeb = boxes[15]
+    if bdeb then
+      local sc = clampHudScale(bdeb[5])
+      ANILLA_HUD_SCALES.debuffs = sc
+      pcall(function()
+        local rxUi = (bdeb[1] + bdeb[3] - sw) * sx
+        local ryUi = -bdeb[2] * sy
+        if DragonUI_Debuffs then
+          pinUserPlaced(DragonUI_Debuffs)
+          local asc = DragonUI_Debuffs.GetScale and DragonUI_Debuffs:GetScale() or 1.0
+          if asc < 0.1 then asc = 1.0 end
+          ensurePoint(DragonUI_Debuffs, "TOPRIGHT", UIParent, "TOPRIGHT", rxUi / asc, ryUi / asc)
+          if DragonUI_OnMobileDebuffLayout then
+            pcall(DragonUI_OnMobileDebuffLayout, sc)
+          else
+            for i = 1, 16 do
+              local db = _G["DebuffButton" .. i]
+              if db then
+                ensureScale(db, getBaseScale(db) * sc)
+              end
+            end
+          end
+        else
+          local anc = ensureDebuffAnchor()
+          ensurePoint(anc, "TOPRIGHT", UIParent, "TOPRIGHT", rxUi, ryUi)
+          positionStockDebuffs(sc)
+        end
+      end)
+    end
   end
 
   -- 彻底隐藏 3.3.5a 原版灰色聊天输入框边框贴图与 [英] 语言切换按钮，避免弹出原生丑灰条或遮挡发送键
@@ -1768,9 +2004,11 @@ if not ANILLA_MOBILE_BOOTED then
   end
 
   local function positionChatFrameFromCache(uiW, uiH, force)
-    if not lastStockArgs or not UIParent then return end
-    local sw, sh, cx, cy, cw, ch =
-      lastStockArgs[1], lastStockArgs[2], lastStockArgs[9], lastStockArgs[10], lastStockArgs[11], lastStockArgs[12]
+    if not lastStockLayout or not lastStockLayout.boxes or not UIParent then return end
+    local sw, sh = lastStockLayout.sw, lastStockLayout.sh
+    local bc = lastStockLayout.boxes[5]
+    if not bc then return end
+    local cx, cy, cw, ch = bc[1], bc[2], bc[3], bc[4]
     if not sh or sh <= 1 then return end
     if not uiW or not uiH then
       uiW, uiH = readUiSize()
@@ -1832,35 +2070,255 @@ if not ANILLA_MOBILE_BOOTED then
     end)
   end
 
-  function ANILLA_APPLY_STOCK_OFFSETS(sw, sh, px, py, tx, ty, mx, my, cx, cy, cw, ch)
+  -- 聊天区与全部 15 模块编辑态中文名称占位层
+  local HUD_GROUP_NAMES = {
+    "摇杆与切条",
+    "快捷栏 3×2",
+    "右侧动作区",
+    "宠物动作条",
+    "聊天区",
+    "底边经验条",
+    "玩家框体",
+    "目标框体",
+    "小地图",
+    "菜单与眼睛",
+    "队伍框体",
+    "团队框体",
+    "施法条",
+    "增益 Buff",
+    "减益 Debuff",
+  }
+
+  local function isHudGroupPresent(idx)
+    if idx == 4 then
+      return (HasPetUI and HasPetUI()) and true or false
+    elseif idx == 8 then
+      return (UnitExists and UnitExists("target")) and true or false
+    elseif idx == 11 then
+      return (GetNumPartyMembers and GetNumPartyMembers() > 0) and true or false
+    elseif idx == 12 then
+      return ((GetNumRaidMembers and GetNumRaidMembers() > 0)
+        or (GridLayoutFrame and GridLayoutFrame:IsShown())
+        or (CompactRaidFrameContainer and CompactRaidFrameContainer:IsShown())
+        or (RaidPullout1 and RaidPullout1:IsShown())) and true or false
+    elseif idx == 13 then
+      return ((UnitCastingInfo and UnitCastingInfo("player"))
+        or (UnitChannelInfo and UnitChannelInfo("player"))
+        or (DragonUIPlayerCastbarContainer and DragonUIPlayerCastbarContainer:IsShown())
+        or (CastingBarFrame and CastingBarFrame:IsShown())) and true or false
+    elseif idx == 14 then
+      return ((BuffButton1 and BuffButton1:IsShown())
+        or (TempEnchant1 and TempEnchant1:IsShown())) and true or false
+    elseif idx == 15 then
+      return (DebuffButton1 and DebuffButton1:IsShown()) and true or false
+    end
+    return true
+  end
+
+  local editOverlay = nil
+  local function ensureEditOverlay()
+    if editOverlay then return editOverlay end
+    local ov = CreateFrame("Frame", "ANILLA_EDIT_OVERLAY", UIParent)
+    ov:SetAllPoints(UIParent)
+    ov:SetFrameStrata("FULLSCREEN_DIALOG")
+    ov:SetFrameLevel(40)
+    ov:EnableMouse(false)
+
+    local banner = CreateFrame("Frame", nil, ov)
+    banner:SetSize(460, 26)
+    banner:EnableMouse(false)
+    local bbg = banner:CreateTexture(nil, "BACKGROUND")
+    bbg:SetAllPoints(banner)
+    bbg:SetTexture(0.05, 0.08, 0.14, 0.88)
+    local fontPath = getHudFont()
+    local btxt = banner:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+    pcall(function() btxt:SetFont(fontPath, 13, "OUTLINE") end)
+    btxt:SetPoint("CENTER", banner, "CENTER", 0, 0)
+    btxt:SetJustifyH("CENTER")
+    banner.text = btxt
+    ov.banner = banner
+
+    ov.items = {}
+    for i = 1, 15 do
+      local item = CreateFrame("Frame", nil, ov)
+      item:EnableMouse(false)
+      local bg = item:CreateTexture(nil, "BACKGROUND")
+      bg:SetAllPoints(item)
+      bg:SetTexture(0.08, 0.07, 0.16, 0.68)
+      item.bg = bg
+
+      local centerTitle = item:CreateFontString(nil, "OVERLAY", "GameFontNormalLarge")
+      pcall(function() centerTitle:SetFont(fontPath, 15, "OUTLINE") end)
+      centerTitle:SetPoint("CENTER", item, "CENTER", 0, 5)
+      centerTitle:SetJustifyH("CENTER")
+      item.centerTitle = centerTitle
+
+      local centerSub = item:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+      pcall(function() centerSub:SetFont(fontPath, 11, "OUTLINE") end)
+      centerSub:SetPoint("TOP", centerTitle, "BOTTOM", 0, -2)
+      centerSub:SetJustifyH("CENTER")
+      item.centerSub = centerSub
+
+      local tagBg = item:CreateTexture(nil, "ARTWORK")
+      tagBg:SetPoint("TOPLEFT", item, "TOPLEFT", 2, -2)
+      tagBg:SetSize(110, 16)
+      tagBg:SetTexture(0.04, 0.06, 0.10, 0.80)
+      item.tagBg = tagBg
+
+      local tagText = item:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+      pcall(function() tagText:SetFont(fontPath, 11, "OUTLINE") end)
+      tagText:SetPoint("LEFT", tagBg, "LEFT", 4, 0)
+      tagText:SetJustifyH("LEFT")
+      item.tagText = tagText
+
+      ov.items[i] = item
+    end
+
+    ov:Hide()
+    editOverlay = ov
+    return ov
+  end
+
+  local function updateEditOverlay(uiW, uiH)
+    if not lastStockLayout or not lastStockLayout.editMode then
+      if editOverlay then editOverlay:Hide() end
+      return
+    end
+    pcall(function()
+      local ov = ensureEditOverlay()
+      ov:Show()
+      local sw = lastStockLayout.sw
+      local sh = lastStockLayout.sh
+      local boxes = lastStockLayout.boxes
+      local sel = lastStockLayout.selIdx or 0
+      local snapOn = lastStockLayout.snapOn and true or false
+      if not sh or sh <= 1 or not boxes then return end
+      local sx = uiW / sw
+      local sy = uiH / sh
+      local hudS = math.max(0.55, math.min(1.65, sh / 900.0))
+
+      -- 顶部工具栏正下方状态胶囊（清晰显示当前选中模块、缩放百分比与吸附开关）
+      local selName = HUD_GROUP_NAMES[sel] or "未选中"
+      local selPct = (sel >= 1 and sel <= 15 and boxes[sel]) and math.floor(clampHudScale(boxes[sel][5]) * 100 + 0.5) or 100
+      ov.banner:ClearAllPoints()
+      ov.banner:SetPoint("TOP", UIParent, "TOP", 0, -(74.0 * hudS * sy))
+      ov.banner.text:SetText(string.format(
+        "|cffffd24d选中：%s (%d%%)|r   |cff94d2ff吸附：%s|r   |cffd6d6d6拖动移位 · 点-/+或拉右下角缩放|r",
+        selName, selPct, snapOn and "开" or "关"
+      ))
+      local bw = math.max(360, (ov.banner.text:GetStringWidth() or 360) + 28)
+      ov.banner:SetWidth(bw)
+
+      for i = 1, 15 do
+        local b = boxes[i]
+        local item = ov.items[i]
+        if b and item then
+          local wUi = math.max(24, b[3] * sx)
+          local hUi = math.max(18, b[4] * sy)
+          item:ClearAllPoints()
+          item:SetPoint("TOPLEFT", UIParent, "TOPLEFT", b[1] * sx, -b[2] * sy)
+          item:SetSize(wUi, hUi)
+          item:Show()
+
+          local name = HUD_GROUP_NAMES[i] or ("HUD " .. i)
+          local pct = math.floor(clampHudScale(b[5]) * 100 + 0.5)
+          local isSel = (i == sel)
+          local present = isHudGroupPresent(i)
+
+          if not present then
+            -- 游戏当前未出现该 HUD：半透明占位底 + 居中写入大号中文名称
+            if isSel then
+              item.bg:SetTexture(0.24, 0.17, 0.05, 0.72)
+              item.centerTitle:SetTextColor(1.0, 0.88, 0.36, 1.0)
+            else
+              item.bg:SetTexture(0.08, 0.07, 0.16, 0.72)
+              item.centerTitle:SetTextColor(0.95, 0.88, 0.62, 1.0)
+            end
+            item.bg:Show()
+            item.tagBg:Hide()
+            item.tagText:Hide()
+            item.centerTitle:Show()
+            item.centerTitle:ClearAllPoints()
+            if hUi >= 42 then
+              item.centerTitle:SetPoint("CENTER", item, "CENTER", 0, 7)
+              item.centerTitle:SetText(name)
+              item.centerSub:SetText(string.format("未显示 · %d%%", pct))
+              item.centerSub:SetTextColor(0.75, 0.82, 0.94, 0.95)
+              item.centerSub:Show()
+            else
+              item.centerTitle:SetPoint("CENTER", item, "CENTER", 0, 0)
+              item.centerTitle:SetText(string.format("%s (%d%%)", name, pct))
+              item.centerSub:Hide()
+            end
+          else
+            -- 游戏当前已显示该 HUD：不遮挡真实界面，左上角贴小标牌
+            item.bg:Hide()
+            item.centerTitle:Hide()
+            item.centerSub:Hide()
+            item.tagBg:Show()
+            item.tagText:Show()
+            item.tagText:SetText(string.format("%s %d%%", name, pct))
+            if isSel then
+              item.tagText:SetTextColor(1.0, 0.86, 0.32, 1.0)
+              item.tagBg:SetTexture(0.22, 0.15, 0.04, 0.86)
+            else
+              item.tagText:SetTextColor(0.78, 0.92, 1.0, 0.96)
+              item.tagBg:SetTexture(0.04, 0.06, 0.10, 0.80)
+            end
+            local tw = math.min(wUi - 4, math.max(52, (item.tagText:GetStringWidth() or 60) + 10))
+            item.tagBg:SetWidth(math.max(20, tw))
+          end
+        end
+      end
+    end)
+  end
+
+  function ANILLA_APPLY_STOCK_LAYOUT(sw, sh, editMode, selIdx, snapOn, boxes)
     if applyingStock then return end
     applyingStock = true
-    lastStockArgs = { sw, sh, px, py, tx, ty, mx, my, cx, cy, cw, ch }
+    ANILLA_EDIT_MODE = editMode and true or false
+    lastStockLayout = {
+      sw = sw,
+      sh = sh,
+      editMode = ANILLA_EDIT_MODE,
+      selIdx = selIdx or 0,
+      snapOn = snapOn and true or false,
+      boxes = boxes,
+    }
     -- 仅在全部修改之前读取一次 UIParent 尺寸，避免中途触发同步 settle(lua) 布局求解
     local uiW, uiH = readUiSize()
     positionUnitFramesFromCache(uiW, uiH)
     positionWatchFrame()
     positionChatFrameFromCache(uiW, uiH, true)
+    updateEditOverlay(uiW, uiH)
     applyingStock = false
   end
 
-  -- 挂钩原版布局重算、聊天激活与 TargetFrame 显隐，确保目标框体、聊天框与古铜输入栏绝不被重置
+  -- 挂钩原版布局重算、聊天激活、Debuff 重排与框体显隐，确保自定义位置与缩放绝不被重置
   if hooksecurefunc then
     local function reapplyManaged()
-      if applyingStock or not lastStockArgs then return end
+      if applyingStock or not lastStockLayout then return end
       applyingStock = true
       local uiW, uiH = readUiSize()
       positionUnitFramesFromCache(uiW, uiH)
       positionChatFrameFromCache(uiW, uiH, false)
       positionWatchFrame()
+      if ANILLA_EDIT_MODE then
+        updateEditOverlay(uiW, uiH)
+      end
       applyingStock = false
     end
     local function keepCustomChatEditArt()
       stripStockEditBoxArt(ChatFrame1EditBox or ChatFrameEditBox)
     end
+    local function keepCustomDebuffs()
+      if applyingStock then return end
+      positionStockDebuffs(ANILLA_HUD_SCALES and ANILLA_HUD_SCALES.debuffs or 1.0)
+    end
     pcall(hooksecurefunc, "FCF_DockUpdate", reapplyManaged)
     pcall(hooksecurefunc, "FCF_UpdateDockPosition", reapplyManaged)
     pcall(hooksecurefunc, "UIParent_ManageFramePositions", reapplyManaged)
+    pcall(hooksecurefunc, "DebuffButton_UpdateAnchors", keepCustomDebuffs)
     pcall(hooksecurefunc, "ChatEdit_UpdateHeader", keepCustomChatEditArt)
     pcall(hooksecurefunc, "ChatEdit_ActivateChat", keepCustomChatEditArt)
   end
@@ -1868,17 +2326,6 @@ if not ANILLA_MOBILE_BOOTED then
     TargetFrame.__anillaPosHook = true
     TargetFrame:HookScript("OnShow", function()
       positionUnitFramesFromCache()
-    end)
-    TargetFrame:HookScript("OnHide", function(self)
-      if ANILLA_EDIT_MODE and not self.__anillaReShowing then
-        self.__anillaReShowing = true
-        pcall(function()
-          self:Show()
-          self:SetAlpha(0.88)
-          positionUnitFramesFromCache()
-        end)
-        self.__anillaReShowing = nil
-      end
     end)
   end
 
@@ -1991,48 +2438,16 @@ if not ANILLA_MOBILE_BOOTED then
     end)
   end
 
-  -- 编辑态临时展示目标框体（无目标时也可清晰预览并 1:1 实时拖动调整位置），退出编辑自动复原
+  -- 编辑态显隐切换：由 ANILLA_EDIT_OVERLAY 统一为全部 15 个模块绘制高清中文名称与占位框
   function ANILLA_SET_EDIT_MODE(editing)
     ANILLA_EDIT_MODE = editing and true or false
-    pcall(function()
-      if not TargetFrame then return end
-      pinUserPlaced(TargetFrame)
-      if editing then
-        if not TargetFrame:IsShown() then
-          TargetFrame.__anillaEditPreview = true
-          TargetFrame:Show()
-          TargetFrame:SetAlpha(0.88)
-          if TargetFrameTextureFrameName then
-            TargetFrameTextureFrameName:SetText("目标框体")
-          end
-          if TargetFrameTextureFrameLevelText then
-            TargetFrameTextureFrameLevelText:SetText("80")
-          end
-          if TargetFrameHealthBar then
-            TargetFrameHealthBar:SetMinMaxValues(0, 100)
-            TargetFrameHealthBar:SetValue(100)
-          end
-          if TargetFrameManaBar then
-            TargetFrameManaBar:SetMinMaxValues(0, 100)
-            TargetFrameManaBar:SetValue(100)
-          end
-        end
-        positionUnitFramesFromCache()
-      else
-        if TargetFrame.__anillaEditPreview then
-          TargetFrame.__anillaEditPreview = nil
-          TargetFrame:SetAlpha(1.0)
-          if UnitExists and UnitExists("target") then
-            if TargetFrame_Update then
-              pcall(TargetFrame_Update, TargetFrame)
-            end
-          else
-            TargetFrame:Hide()
-          end
-        end
-        positionUnitFramesFromCache()
-      end
-    end)
+    if lastStockLayout then
+      lastStockLayout.editMode = ANILLA_EDIT_MODE
+      local uiW, uiH = readUiSize()
+      updateEditOverlay(uiW, uiH)
+    elseif not ANILLA_EDIT_MODE and editOverlay then
+      editOverlay:Hide()
+    end
   end
 
   -- 5. 无软键盘语音转文字直接发送到当前活跃聊天频道
@@ -2100,7 +2515,7 @@ if not ANILLA_MOBILE_BOOTED then
 
   -- 低频巡检（每秒 1 次，且全量走 ensurePoint 差量检测）：未偏离时零布局写入，彻底避免 UI 重建掉帧
   local function keepChatAndWatchAligned()
-    if applyingStock or not lastStockArgs then return end
+    if applyingStock or not lastStockLayout then return end
     local now = GetTime and GetTime() or 0
     if now > 0 and (now - lastAlignCheckAt) < 1.0 then
       return
@@ -2111,6 +2526,9 @@ if not ANILLA_MOBILE_BOOTED then
     positionUnitFramesFromCache(uiW, uiH)
     positionChatFrameFromCache(uiW, uiH, false)
     positionWatchFrame()
+    if ANILLA_EDIT_MODE then
+      updateEditOverlay(uiW, uiH)
+    end
     applyingStock = false
   end
 
@@ -2156,7 +2574,7 @@ if not ANILLA_MOBILE_BOOTED then
     local now = GetTime and GetTime() or 0
     local idx = 2
     local hasTarget = UnitExists and UnitExists("target") and true or false
-    for slot = 1, 66 do
+    for slot = 1, 67 do
       local tex = GetActionTexture and GetActionTexture(slot) or nil
       if tex and tex ~= "" then
         local usable, noMana = nil, nil
@@ -2913,10 +3331,15 @@ pub(crate) fn drive_mobile_hud_in_dispatch(world: &mut World) {
                         continue;
                     }
                 }
-                // 默认/战斗态：触发玩家自动攻击（猎人优先尝试自动射击，其余职业走 AttackTarget）。
+                // 默认/战斗态：若大圆专属槽位 67 已拖入技能/物品/宏则优先施放；空槽则兜底回退默认自动攻击。
                 let _ = crate::ui_script::safe_world::lend(world, |s| {
                     s.run(
                         r#"pcall(function()
+                            local hasCustom = (HasAction and HasAction(67)) or (GetActionTexture and GetActionTexture(67) ~= nil)
+                            if hasCustom and UseAction then
+                                UseAction(67)
+                                return
+                            end
                             local _, cls = UnitClass("player")
                             if cls == "HUNTER" and CastSpellByName and UnitExists("target") and UnitCanAttack("player", "target") then
                                 CastSpellByName("Auto Shot")
@@ -3091,20 +3514,29 @@ pub(crate) fn drive_mobile_hud_in_dispatch(world: &mut World) {
 }
 
 fn apply_stock_frames_lua(world: &mut World, lay: StockFrameLayout) {
+    let mut boxes_lua = String::with_capacity(512);
+    boxes_lua.push('{');
+    for (i, b) in lay.boxes.iter().enumerate() {
+        if i > 0 {
+            boxes_lua.push(',');
+        }
+        use std::fmt::Write;
+        let _ = write!(
+            boxes_lua,
+            "{{{:.1},{:.1},{:.1},{:.1},{:.2}}}",
+            b.x, b.y, b.w, b.h, b.scale
+        );
+    }
+    boxes_lua.push('}');
+    let sel_1based = lay.selected_idx.map_or(0u8, |idx| idx.saturating_add(1));
     let code = format!(
-        "if ANILLA_APPLY_STOCK_OFFSETS then ANILLA_APPLY_STOCK_OFFSETS({:.1},{:.1},{:.1},{:.1},{:.1},{:.1},{:.1},{:.1},{:.1},{:.1},{:.1},{:.1}) end",
+        "if ANILLA_APPLY_STOCK_LAYOUT then ANILLA_APPLY_STOCK_LAYOUT({:.1},{:.1},{},{},{},{}) end",
         lay.screen_w,
         lay.screen_h,
-        lay.player_dx,
-        lay.player_dy,
-        lay.target_dx,
-        lay.target_dy,
-        lay.minimap_dx,
-        lay.minimap_dy,
-        lay.chat_x,
-        lay.chat_y,
-        lay.chat_w,
-        lay.chat_h,
+        if lay.edit_mode { "true" } else { "false" },
+        sel_1based,
+        if lay.edit_snap { "true" } else { "false" },
+        boxes_lua,
     );
     let _ = crate::ui_script::safe_world::lend(world, |s| s.run(&code));
 }
@@ -3275,8 +3707,8 @@ fn parse_poll_payload(
     ecs_has_pet: bool,
 ) -> Option<MobileSettings> {
     let mut gfx_updated: Option<MobileSettings> = None;
-    if snap.action_slots.len() != 66 {
-        snap.action_slots.resize(66, MobileActionSlot::default());
+    if snap.action_slots.len() != 67 {
+        snap.action_slots.resize(67, MobileActionSlot::default());
     }
     if snap.pet_slots.len() != 10 {
         snap.pet_slots.resize(10, MobilePetSlot::default());
@@ -3317,7 +3749,7 @@ fn parse_poll_payload(
                 let Some(slot_idx) = parts.next().and_then(|v| v.parse::<usize>().ok()) else {
                     continue;
                 };
-                if !(1..=66).contains(&slot_idx) {
+                if !(1..=67).contains(&slot_idx) {
                     continue;
                 }
                 let tex = parts.next().unwrap_or_default();
