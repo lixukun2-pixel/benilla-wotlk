@@ -572,10 +572,12 @@ pub(super) fn install_in_game(lua: &Lua) -> mlua::Result<()> {
 const REG_KIND_METAS: &str = "__benilla_frame_meta_by_kind";
 
 /// The metatable a frame of `kind` wears, built once per kind and cached in [`REG_KIND_METAS`].
-/// Its `__index` is a table, so a method lookup never leaves `luaV_gettable` for Rust. The kind's
-/// method tables are linked, not merged, in the reference's probe order, each class's lookup
-/// tail-calling its base's (`CheckButton`, `Button`, `Frame`): a later write to a table shows
-/// through, and a plain Frame never reaches `StatusBar`'s methods, so `frame.SetValue` stays nil.
+/// Its `__index` is a flat table containing every method on the class chain (`Frame` → bases →
+/// own), matching the 3.3.5a client where `pairs(getmetatable(frame).__index)` enumerates
+/// inherited `Region`/`Frame` methods directly (relied on by addons such as Details!, AceGUI and
+/// ElvUI). A fallback metatable still links to the base chain so later writes to a base table
+/// show through, and a plain `Frame` never reaches `StatusBar`'s methods (`frame.SetValue` stays
+/// nil).
 fn frame_meta_for(lua: &Lua, kind: Option<FrameKind>) -> mlua::Result<Table> {
     frame_meta_chain(lua, kind_method_registries(kind))
 }
@@ -587,18 +589,37 @@ fn frame_meta_chain(lua: &Lua, chain: &[&'static str]) -> mlua::Result<Table> {
     if let Value::Table(meta) = metas.raw_get::<Value>(key)? {
         return Ok(meta);
     }
-    // Link `own -> base -> ... -> Frame`; relinking a base several kinds share is idempotent.
+    // Plain `Frame` uses `REG_FRAME_METHODS` directly; subclasses build a flat `__index` table
+    // copying `Frame -> bases -> own` (leaving the per-class registry tables untouched for
+    // `surface::widget_method_census`), with a fallback link to the base chain for dynamic writes.
     let frame_methods: Table = lua.named_registry_value(REG_FRAME_METHODS)?;
-    let mut below = frame_methods.clone();
-    for reg in chain.iter().rev() {
-        let own: Table = lua.named_registry_value(reg)?;
-        let link = lua.create_table()?;
-        link.set("__index", below)?;
-        own.set_metatable(Some(link))?;
-        below = own;
-    }
+    let index = if chain.is_empty() {
+        frame_methods
+    } else {
+        let merged = lua.create_table()?;
+        for pair in frame_methods.pairs::<Value, Value>() {
+            let (k, v) = pair?;
+            merged.raw_set(k, v)?;
+        }
+        let mut below = frame_methods;
+        for reg in chain.iter().rev() {
+            let own: Table = lua.named_registry_value(reg)?;
+            for pair in own.pairs::<Value, Value>() {
+                let (k, v) = pair?;
+                merged.raw_set(k, v)?;
+            }
+            let link = lua.create_table()?;
+            link.set("__index", below)?;
+            own.set_metatable(Some(link))?;
+            below = own;
+        }
+        let fallback = lua.create_table()?;
+        fallback.set("__index", below)?;
+        merged.set_metatable(Some(fallback))?;
+        merged
+    };
     let meta = lua.create_table()?;
-    meta.set("__index", below)?;
+    meta.set("__index", index)?;
     metas.raw_set(key, meta.clone())?;
     Ok(meta)
 }
@@ -867,5 +888,34 @@ mod fullscreen_scale_tests {
             let err = s.run(call).unwrap_err().to_string();
             assert!(err.contains(needle), "{call}: {err}");
         }
+    }
+
+    #[test]
+    fn subclass_index_table_is_flat_for_pairs_enumeration() {
+        let s = UiScript::new().unwrap();
+        let ok = s
+            .eval::<bool>(
+                r#"
+                local function raw_keys(widget)
+                    local out = {}
+                    for k in pairs(getmetatable(widget).__index) do
+                        out[k] = true
+                    end
+                    return out
+                end
+                local btn = raw_keys(CreateFrame("Button"))
+                local chk = raw_keys(CreateFrame("CheckButton"))
+                local sld = raw_keys(CreateFrame("Slider"))
+                local frm = raw_keys(CreateFrame("Frame"))
+                return btn.SetAllPoints and btn.SetAlpha and btn.SetBackdrop
+                    and btn.CreateTexture and btn.GetName and btn.SetNormalTexture
+                    and not btn.SetValue
+                    and chk.SetChecked and chk.SetNormalTexture and chk.SetAllPoints
+                    and sld.SetOrientation and sld.SetAllPoints and sld.CreateTexture
+                    and frm.SetAllPoints and not frm.SetNormalTexture and not frm.SetValue
+                "#,
+            )
+            .unwrap();
+        assert!(ok);
     }
 }
