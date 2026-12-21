@@ -182,10 +182,17 @@ fn drive_touch_bridge(
     let win_h = window.height();
 
     let m = mobile.as_deref().copied().unwrap_or_default();
-    let (has_target, cursor_carrying, has_pet) = hud_snap
+    let (has_target, cursor_carrying, has_pet, modal_panel_open) = hud_snap
         .as_deref()
-        .map(|s| (s.has_target, s.cursor_carrying, s.has_pet))
-        .unwrap_or((false, false, false));
+        .map(|s| {
+            (
+                s.has_target,
+                s.cursor_carrying,
+                s.has_pet,
+                s.modal_panel_open,
+            )
+        })
+        .unwrap_or((false, false, false, false));
 
     let snap = ClientSnapshot {
         in_world: m.in_world,
@@ -198,6 +205,9 @@ fn drive_touch_bridge(
         cursor_carrying,
         has_pet,
         in_cinematic: m.in_cinematic,
+        modal_panel_open,
+        ui_scrollable: false,
+        ui_direct_drag: false,
     };
 
     let mut actions = Vec::new();
@@ -251,11 +261,15 @@ fn drive_touch_bridge(
 
     let now = time.elapsed_secs_f64();
 
-    // 4. 喂入原始多点触控事件（TouchPhase::Started 实时零延迟检测落点是否命中原版打开面板）。
+    // 4. 喂入原始多点触控事件（TouchPhase::Started 实时零延迟检测落点是否命中原版打开面板/滚轮区/滑条）。
     for ev in touches.read() {
         let mut ev_snap = snap;
         if ev.phase == TouchPhase::Started {
-            ev_snap.over_ui = ui_probe.hits_panel(ev.position.x, ev.position.y, win_h);
+            let (over_ui, scrollable, direct_drag) =
+                ui_probe.probe_touch(ev.position.x, ev.position.y, win_h);
+            ev_snap.over_ui = over_ui;
+            ev_snap.ui_scrollable = scrollable;
+            ev_snap.ui_direct_drag = direct_drag;
         }
         bridge.router.on_touch(
             to_core_phase(ev.phase),

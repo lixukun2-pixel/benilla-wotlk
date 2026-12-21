@@ -18,6 +18,14 @@ const STICK_SLOP_PX: f32 = 10.0;
 const POINTER_DRAG_SLOP_PX: f32 = 16.0;
 /// 在原版 UI 面板（法术书、背包、角色面板等）上启动左键拖拽的灵敏阈值（原版 OnDragStart 为 4px）。
 const UI_PANEL_DRAG_SLOP_PX: f32 = 6.0;
+/// 可滚动列表/面板内启动单指滑屏滚动的纵向阈值。
+const UI_SCROLL_SLOP_PX: f32 = 10.0;
+/// 每滑动多少逻辑像素触发 1 次 `MouseWheel` 步进（兼顾丝滑跟手与 3.3.5a ScrollFrame 步长）。
+const UI_SCROLL_STEP_PX: f32 = 22.0;
+/// 松手触发惯性滚动的最低初速度（逻辑像素/秒）。
+const UI_INERTIA_MIN_START_VEL: f32 = 140.0;
+/// 惯性滚动停止速度阈值（逻辑像素/秒）。
+const UI_INERTIA_STOP_VEL: f32 = 45.0;
 const LONG_PRESS_SECS: f64 = 0.45;
 const AUTORUN_HOLD_SECS: f64 = 2.0;
 const AUTORUN_MIN_RATIO: f32 = 0.75;
@@ -54,6 +62,12 @@ pub struct ClientSnapshot {
     pub cursor_carrying: bool,
     pub has_pet: bool,
     pub in_cinematic: bool,
+    /// 当前是否打开了全屏/模态手游面板（背包/人物/商人/任务日志等），自动退让战斗 HUD。
+    pub modal_panel_open: bool,
+    /// 触摸起始点是否位于可接收滚轮滚动的 UI 区域（`ScrollFrame` / `OnMouseWheel`）。
+    pub ui_scrollable: bool,
+    /// 触摸起始点是否位于滑条、输入框或 3D 旋转模型上（必须直通左键拖动，禁止被滑屏劫持）。
+    pub ui_direct_drag: bool,
 }
 
 /// 常驻左下角摇杆渲染视觉状态。
@@ -135,9 +149,15 @@ struct PointerFinger {
     start_pos: Point,
     last_pos: Point,
     start_secs: f64,
+    last_move_secs: f64,
     dragging: bool,
     drag_button: MouseBtn,
     long_pressed: bool,
+    scrollable: bool,
+    direct_drag: bool,
+    scrolling: bool,
+    scroll_accum: f32,
+    scroll_vel_y: f32,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -181,6 +201,10 @@ pub struct TouchRouter {
     selected_edit_group: Option<HudGroup>,
     pinch_last_dist: Option<f32>,
     pinch_accum: f32,
+    inertia_vel_y: f32,
+    inertia_accum: f32,
+    inertia_pos: Point,
+    inertia_last_secs: f64,
     held_mouse: Option<MouseBtn>,
     last_screen: (f32, f32),
     last_in_world: bool,
@@ -211,6 +235,10 @@ impl Default for TouchRouter {
             selected_edit_group: None,
             pinch_last_dist: None,
             pinch_accum: 0.0,
+            inertia_vel_y: 0.0,
+            inertia_accum: 0.0,
+            inertia_pos: Point::ZERO,
+            inertia_last_secs: 0.0,
             held_mouse: None,
             last_screen: (1600.0, 900.0),
             last_in_world: false,
@@ -232,6 +260,8 @@ impl TouchRouter {
             HudMode::Minimized
         } else if self.radial_open {
             HudMode::RadialOpen
+        } else if client.modal_panel_open && !client.cursor_carrying {
+            HudMode::PanelYield
         } else {
             HudMode::InWorld
         }
@@ -429,15 +459,47 @@ impl TouchRouter {
             }
         }
 
-        // 3. 自由区域静止长按 0.45 秒 → 模拟右键点击（用于拾取/装备/原版菜单等）。
+        // 3. 自由区域静止长按 0.45 秒 → 模拟右键点击（滑动滚动态不触发右键）。
         if !self.edit_mode {
             if let Some(mut p) = self.primary_pointer {
-                if !p.dragging && !p.long_pressed && (now_secs - p.start_secs) >= LONG_PRESS_SECS {
+                if !p.dragging
+                    && !p.scrolling
+                    && !p.long_pressed
+                    && (now_secs - p.start_secs) >= LONG_PRESS_SECS
+                {
                     p.long_pressed = true;
                     self.primary_pointer = Some(p);
                     out.push(TouchAction::MouseMove(p.last_pos));
                     out.push(TouchAction::MouseDown(MouseBtn::Right));
                     out.push(TouchAction::MouseUp(MouseBtn::Right));
+                }
+            }
+        }
+
+        // 4. UI 列表单指滑屏抬手惯性减速滚轮推进。
+        if self.inertia_vel_y.abs() >= UI_INERTIA_STOP_VEL {
+            if self.primary_pointer.is_some() || !client.in_world || client.loading {
+                self.inertia_vel_y = 0.0;
+                self.inertia_accum = 0.0;
+            } else {
+                let dt = (now_secs - self.inertia_last_secs).clamp(0.0, 0.05) as f32;
+                self.inertia_last_secs = now_secs;
+                if dt > 0.0 {
+                    self.inertia_accum += self.inertia_vel_y * dt;
+                    let mut steps = 0i32;
+                    while self.inertia_accum.abs() >= UI_SCROLL_STEP_PX && steps < 6 {
+                        let s = self.inertia_accum.signum();
+                        self.inertia_accum -= s * UI_SCROLL_STEP_PX;
+                        out.push(TouchAction::MouseMove(self.inertia_pos));
+                        out.push(TouchAction::MouseWheel(s));
+                        steps += 1;
+                    }
+                    let decay = 0.90_f32.powf((dt / 0.016).clamp(0.0, 4.0));
+                    self.inertia_vel_y *= decay;
+                    if self.inertia_vel_y.abs() < UI_INERTIA_STOP_VEL {
+                        self.inertia_vel_y = 0.0;
+                        self.inertia_accum = 0.0;
+                    }
                 }
             }
         }
@@ -468,12 +530,19 @@ impl TouchRouter {
 
         match phase {
             TouchEventPhase::Started => {
+                // 新触摸按下立即中止正在滑行的列表惯性滚动。
+                self.inertia_vel_y = 0.0;
+                self.inertia_accum = 0.0;
+
                 let mode = self.hud_mode(client);
                 // 若当前触摸点落在打开的 3.3.5a 原版 UI 面板（如角色/法术书/背包/大地图/ESC）上：
                 // 视觉上原版面板盖在常规 HUD 之上，触控也应由原版面板优先接管（仅当光标正抓着技能/物品
                 // 准备放到动作条槽位，或右上齿轮/眼睛、或圆形菜单/编辑模式处于顶层时例外）。
                 let blocked_by_stock_ui = client.over_ui
-                    && matches!(mode, HudMode::InWorld | HudMode::Minimized);
+                    && matches!(
+                        mode,
+                        HudMode::InWorld | HudMode::Minimized | HudMode::PanelYield
+                    );
 
                 // 1. HUD 按钮按逆序优先命中（确保圆形菜单最顶层优先）。
                 if let Some(spec) = lay.buttons.iter().rev().find(|b| {
@@ -542,14 +611,24 @@ impl TouchRouter {
                     } else {
                         MouseBtn::Left
                     };
+                    let scrollable = client.over_ui
+                        && client.ui_scrollable
+                        && !client.ui_direct_drag
+                        && !client.cursor_carrying;
                     self.primary_pointer = Some(PointerFinger {
                         id,
                         start_pos: pos,
                         last_pos: pos,
                         start_secs: now_secs,
+                        last_move_secs: now_secs,
                         dragging: false,
                         drag_button,
                         long_pressed: false,
+                        scrollable,
+                        direct_drag: client.ui_direct_drag,
+                        scrolling: false,
+                        scroll_accum: 0.0,
+                        scroll_vel_y: 0.0,
                     });
                     self.pinch_last_dist = None;
                     self.pinch_accum = 0.0;
@@ -603,32 +682,67 @@ impl TouchRouter {
                     } else if let Some(mut p) = self.primary_pointer {
                         if p.id == id {
                             let delta = pos.sub(p.last_pos);
+                            let dt = (now_secs - p.last_move_secs).max(0.004) as f32;
                             p.last_pos = pos;
-                            let drag_slop = if p.drag_button == MouseBtn::Right {
-                                self.cam_slop_px.clamp(4.0, 48.0)
-                            } else {
-                                UI_PANEL_DRAG_SLOP_PX
-                            };
-                            if !p.dragging
-                                && !p.long_pressed
-                                && pos.distance(p.start_pos) >= drag_slop
-                            {
-                                p.dragging = true;
-                                out.push(TouchAction::MouseMove(p.start_pos));
-                                out.push(TouchAction::MouseDown(p.drag_button));
-                                self.held_mouse = Some(p.drag_button);
+                            p.last_move_secs = now_secs;
+
+                            // 优先判定可滚动 UI 的单指纵向滑屏滚动（不发送 MouseDown(Left)，彻底杜绝误点误抓）。
+                            if !p.dragging && !p.scrolling && !p.long_pressed && p.scrollable {
+                                let total = pos.sub(p.start_pos);
+                                if total.length() >= UI_SCROLL_SLOP_PX
+                                    && total.y.abs() >= total.x.abs() * 0.75
+                                {
+                                    p.scrolling = true;
+                                    p.scroll_accum = total.y;
+                                    p.scroll_vel_y = delta.y / dt;
+                                    out.push(TouchAction::MouseMove(p.start_pos));
+                                }
                             }
-                            if p.dragging {
-                                if p.drag_button == MouseBtn::Left {
-                                    out.push(TouchAction::MouseMove(pos));
-                                } else if delta.x != 0.0 || delta.y != 0.0 {
-                                    let sx = self.cam_sens_x.clamp(0.2, 3.0);
-                                    let sy = self.cam_sens_y.clamp(0.2, 3.0)
-                                        * if self.cam_invert_y { -1.0 } else { 1.0 };
-                                    out.push(TouchAction::MouseMotion(Point::new(
-                                        delta.x * sx,
-                                        delta.y * sy,
-                                    )));
+
+                            if p.scrolling {
+                                if delta.y != 0.0 {
+                                    p.scroll_accum += delta.y;
+                                    let inst_v = (delta.y / dt).clamp(-3200.0, 3200.0);
+                                    p.scroll_vel_y = p.scroll_vel_y * 0.55 + inst_v * 0.45;
+                                }
+                                let mut emitted = 0i32;
+                                while p.scroll_accum.abs() >= UI_SCROLL_STEP_PX && emitted < 8 {
+                                    let step = p.scroll_accum.signum();
+                                    p.scroll_accum -= step * UI_SCROLL_STEP_PX;
+                                    out.push(TouchAction::MouseWheel(step));
+                                    emitted += 1;
+                                }
+                            } else {
+                                let drag_slop = if p.drag_button == MouseBtn::Right {
+                                    self.cam_slop_px.clamp(4.0, 48.0)
+                                } else if p.direct_drag {
+                                    UI_PANEL_DRAG_SLOP_PX
+                                } else if p.scrollable {
+                                    UI_SCROLL_SLOP_PX
+                                } else {
+                                    UI_PANEL_DRAG_SLOP_PX
+                                };
+                                if !p.dragging
+                                    && !p.long_pressed
+                                    && pos.distance(p.start_pos) >= drag_slop
+                                {
+                                    p.dragging = true;
+                                    out.push(TouchAction::MouseMove(p.start_pos));
+                                    out.push(TouchAction::MouseDown(p.drag_button));
+                                    self.held_mouse = Some(p.drag_button);
+                                }
+                                if p.dragging {
+                                    if p.drag_button == MouseBtn::Left {
+                                        out.push(TouchAction::MouseMove(pos));
+                                    } else if delta.x != 0.0 || delta.y != 0.0 {
+                                        let sx = self.cam_sens_x.clamp(0.2, 3.0);
+                                        let sy = self.cam_sens_y.clamp(0.2, 3.0)
+                                            * if self.cam_invert_y { -1.0 } else { 1.0 };
+                                        out.push(TouchAction::MouseMotion(Point::new(
+                                            delta.x * sx,
+                                            delta.y * sy,
+                                        )));
+                                    }
                                 }
                             }
                             self.primary_pointer = Some(p);
@@ -655,7 +769,17 @@ impl TouchRouter {
                 if self.pointer_fingers.remove(&id).is_some() {
                     if let Some(p) = self.primary_pointer {
                         if p.id == id {
-                            if p.dragging {
+                            if p.scrolling {
+                                // 单指滑屏抬手：绝不发左键点击；若末速度足够则衔接平滑惯性滚动。
+                                if p.scroll_vel_y.abs() >= UI_INERTIA_MIN_START_VEL
+                                    && (now_secs - p.last_move_secs) <= 0.12
+                                {
+                                    self.inertia_vel_y = p.scroll_vel_y.clamp(-2400.0, 2400.0);
+                                    self.inertia_accum = 0.0;
+                                    self.inertia_pos = p.start_pos;
+                                    self.inertia_last_secs = now_secs;
+                                }
+                            } else if p.dragging {
                                 // 一指直拖落槽：从法术书/坐骑/背包/装备拖到任意动作条槽位松手 → 先放槽再延后释放左键，
                                 // 避免 `MouseUp(Left)` 先落到 3D 地形导致原版 UI 清空光标！
                                 let placed_slot = if client.cursor_carrying {
@@ -737,6 +861,8 @@ impl TouchRouter {
         self.edit_drag = None;
         self.pinch_last_dist = None;
         self.pinch_accum = 0.0;
+        self.inertia_vel_y = 0.0;
+        self.inertia_accum = 0.0;
         if let Some(btn) = self.held_mouse.take() {
             out.push(TouchAction::MouseUp(btn));
         }
@@ -1105,4 +1231,68 @@ fn two_finger_dist(fingers: &HashMap<u64, Point>) -> Option<f32> {
     let a = *it.next()?;
     let b = *it.next()?;
     Some(a.distance(b))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn world_snap() -> ClientSnapshot {
+        ClientSnapshot {
+            in_world: true,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn touch_scroll_vertical_emits_wheel_and_inertia_without_click() {
+        let mut r = TouchRouter::default();
+        let mut out = Vec::new();
+        let mut snap = world_snap();
+        snap.over_ui = true;
+        snap.ui_scrollable = true;
+
+        r.on_touch(TouchEventPhase::Started, 1, Point::new(800.0, 500.0), 1.00, 1600.0, 900.0, snap, &mut out);
+        r.on_touch(TouchEventPhase::Moved, 1, Point::new(800.0, 440.0), 1.05, 1600.0, 900.0, snap, &mut out);
+        r.on_touch(TouchEventPhase::Ended, 1, Point::new(800.0, 440.0), 1.06, 1600.0, 900.0, snap, &mut out);
+
+        assert!(out.iter().any(|a| matches!(a, TouchAction::MouseWheel(d) if *d < 0.0)));
+        assert!(!out.iter().any(|a| matches!(a, TouchAction::MouseDown(_) | TouchAction::MouseUp(_))));
+
+        out.clear();
+        r.tick(1.09, 1600.0, 900.0, snap, &mut out);
+        assert!(out.iter().any(|a| matches!(a, TouchAction::MouseWheel(d) if *d < 0.0)));
+    }
+
+    #[test]
+    fn direct_drag_slider_is_not_hijacked_by_scroll() {
+        let mut r = TouchRouter::default();
+        let mut out = Vec::new();
+        let mut snap = world_snap();
+        snap.over_ui = true;
+        snap.ui_scrollable = true;
+        snap.ui_direct_drag = true;
+
+        r.on_touch(TouchEventPhase::Started, 2, Point::new(800.0, 500.0), 2.00, 1600.0, 900.0, snap, &mut out);
+        r.on_touch(TouchEventPhase::Moved, 2, Point::new(800.0, 440.0), 2.05, 1600.0, 900.0, snap, &mut out);
+
+        assert!(out.iter().any(|a| matches!(a, TouchAction::MouseDown(MouseBtn::Left))));
+        assert!(!out.iter().any(|a| matches!(a, TouchAction::MouseWheel(_))));
+    }
+
+    #[test]
+    fn modal_panel_yields_hud_until_cursor_carries_item() {
+        let r = TouchRouter::default();
+        let mut snap = world_snap();
+        snap.modal_panel_open = true;
+        assert_eq!(r.hud_mode(snap), HudMode::PanelYield);
+        let lay = r.compute_layout(1600.0, 900.0, snap);
+        assert_eq!(lay.buttons.len(), 2);
+        assert!(lay.buttons.iter().all(|b| matches!(b.id, HudButtonId::Menu | HudButtonId::HudToggle)));
+
+        snap.cursor_carrying = true;
+        assert_eq!(r.hud_mode(snap), HudMode::InWorld);
+        let lay_drag = r.compute_layout(1600.0, 900.0, snap);
+        assert!(lay_drag.buttons.iter().any(|b| matches!(b.id, HudButtonId::ActionArcSlot(_))));
+    }
 }

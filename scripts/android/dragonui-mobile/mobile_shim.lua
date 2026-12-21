@@ -35,6 +35,19 @@ local STRIPPED_MODULES = {
     swingtimer = true,
     addonmanager = true,
     bags_skin = true,
+    -- DRWOW P0 纯原生手游面板接管模块（与原生 02~06 零双窗冲突）
+    bagster = true,
+    bagsort = true,
+    bags_usability = true,
+    bags_newitems = true,
+    altmoney = true,
+    characterpanel = true,
+    inspectframe = true,
+    dressupframe = true,
+    merchant = true,
+    loot_skin = true,
+    lootroll = true,
+    questdialog = true,
 }
 
 addon.DRWOW_MOBILE = true
@@ -154,6 +167,15 @@ local STUB_REFRESH_FNS = {
     "RefreshPersonalResource",
     "RefreshSwingTimer",
     "RefreshBagsSkin",
+    "RefreshBagster",
+    "RefreshBagsSort",
+    "RefreshCharacterPanel",
+    "RefreshInspectFrame",
+    "RefreshDressUpFrame",
+    "RefreshMerchant",
+    "RefreshLootSkin",
+    "RefreshLootRoll",
+    "RefreshQuestDialog",
     "RefreshAddonManager",
 }
 for _, fnName in ipairs(STUB_REFRESH_FNS) do

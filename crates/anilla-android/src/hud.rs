@@ -534,6 +534,9 @@ fn sync_hud_visuals(
         cursor_carrying: hs.is_some_and(|s| s.cursor_carrying),
         has_pet: hs.is_some_and(|s| s.has_pet),
         in_cinematic: m.in_cinematic,
+        modal_panel_open: hs.is_some_and(|s| s.modal_panel_open),
+        ui_scrollable: false,
+        ui_direct_drag: false,
     };
 
     let mode = bridge.router.hud_mode(snap);
@@ -570,7 +573,8 @@ fn sync_hud_visuals(
         | (u16::from(snap.has_target) << 6)
         | (u16::from(snap.cursor_carrying) << 7)
         | (u16::from(snap.has_pet) << 8)
-        | (u16::from(snap.in_cinematic) << 9);
+        | (u16::from(snap.in_cinematic) << 9)
+        | (u16::from(snap.modal_panel_open) << 10);
     let stick_flags = u8::from(stick.visible)
         | (u8::from(stick.dragging) << 1)
         | (u8::from(stick.autorun_active) << 2)

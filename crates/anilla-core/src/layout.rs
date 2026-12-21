@@ -121,6 +121,8 @@ pub enum HudMode {
     RadialOpen,
     /// 点击眼睛隐藏全部触控 HUD，仅保留贴边斜线眼睛键一键恢复。
     Minimized,
+    /// 打开手游大面板（背包/人物/商人/任务等）且未拖放物品时：自动隐藏战斗 HUD 防遮挡，仅保留右侧贴边菜单与眼睛键。
+    PanelYield,
     /// 新建角色片头过场动画或全屏电影播放中：禁用常规 HUD，仅在右上角显示一颗 ESC 跳过键。
     Cinematic,
     /// ESC 菜单「编辑 HUD」触发的全屏网格自由拖动与缩放模式。
@@ -931,6 +933,33 @@ pub fn compute_layout(
             center: eye_center,
             radius: corner_r,
             tone: ButtonTone::Crimson,
+        });
+        return HudLayout {
+            scale: s,
+            stick,
+            chat_rect,
+            xp_bar_rect,
+            minimap_hit_center,
+            minimap_hit_radius,
+            group_rects,
+            buttons,
+            edit_boxes,
+        };
+    }
+
+    // ── 大面板退让态：自动隐藏摇杆/动作条/宠物环/底中聊天框，仅留贴边菜单与眼睛 ──
+    if mode == HudMode::PanelYield {
+        buttons.push(ButtonSpec {
+            id: HudButtonId::Menu,
+            center: menu_center,
+            radius: corner_r,
+            tone: ButtonTone::Gold,
+        });
+        buttons.push(ButtonSpec {
+            id: HudButtonId::HudToggle,
+            center: eye_center,
+            radius: corner_r,
+            tone: ButtonTone::Slate,
         });
         return HudLayout {
             scale: s,

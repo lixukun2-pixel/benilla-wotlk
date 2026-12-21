@@ -72,17 +72,20 @@ pub struct StockUiProbe<'w> {
 impl StockUiProbe<'_> {
     /// 查询窗口逻辑坐标 `(x, y)`（y-down）是否命中除 `WorldFrame` 外的任意原版可见 UI 框体。
     pub fn hits_panel(&self, x: f32, y: f32, win_h: f32) -> bool {
+        self.probe_touch(x, y, win_h).0
+    }
+
+    /// 零延迟移动端触控联合探测：返回 `(over_ui, scrollable, direct_drag)`。
+    pub fn probe_touch(&self, x: f32, y: f32, win_h: f32) -> (bool, bool, bool) {
         let Some(script) = self.script.as_deref() else {
-            return false;
+            return (false, false, false);
         };
         if win_h <= 1.0 {
-            return false;
+            return (false, false, false);
         }
         let seam = crate::ui_script::seam_scale(win_h);
         let (ux, uy) = (x / seam, (win_h - y) / seam);
-        script
-            .hit_test(ux, uy)
-            .is_some_and(|id| !script.is_world_frame(id))
+        script.touch_probe(ux, uy)
     }
 }
 
@@ -411,6 +414,7 @@ pub struct MobileHudSnapshot {
     pub target_hostile_alive: bool,
     pub cursor_carrying: bool,
     pub has_pet: bool,
+    pub modal_panel_open: bool,
     pub faction_horde: bool,
     pub edit_hud_requested: bool,
     pub context_kind: MobileContextKind,
@@ -454,6 +458,7 @@ impl Default for MobileHudSnapshot {
             target_hostile_alive: false,
             cursor_carrying: false,
             has_pet: false,
+            modal_panel_open: false,
             faction_horde: false,
             edit_hud_requested: false,
             context_kind: MobileContextKind::Attack,
@@ -2333,7 +2338,9 @@ if not ANILLA_MOBILE_BOOTED then
   function ANILLA_OPEN_RADIAL_PANEL(idx)
     pcall(function()
       if idx == 0 then
-        if ToggleCharacter then
+        if AnillaUI and AnillaUI.ToggleCharacter then
+          AnillaUI.ToggleCharacter("PaperDollFrame")
+        elseif ToggleCharacter then
           ToggleCharacter("PaperDollFrame")
         elseif ToggleFrame and CharacterFrame then
           ToggleFrame(CharacterFrame)
@@ -2365,7 +2372,9 @@ if not ANILLA_MOBILE_BOOTED then
           if fn then fn(AchievementMicroButton) end
         end
       elseif idx == 4 then
-        if ToggleFrame and QuestLogFrame then
+        if AnillaUI and AnillaUI.ToggleQuestLog then
+          AnillaUI.ToggleQuestLog()
+        elseif ToggleFrame and QuestLogFrame then
           ToggleFrame(QuestLogFrame)
         elseif ToggleQuestLog then
           ToggleQuestLog()
@@ -2374,24 +2383,28 @@ if not ANILLA_MOBILE_BOOTED then
           if fn then fn(QuestLogMicroButton) end
         end
       elseif idx == 5 then
-        local anyOpen = false
-        for i = 1, 13 do
-          local cf = _G["ContainerFrame" .. i]
-          if cf and cf:IsShown() then anyOpen = true; break end
-        end
-        if anyOpen then
-          if CloseAllBags then
-            CloseAllBags()
-          else
-            for b = 0, 4 do if CloseBag then CloseBag(b) end end
-          end
+        if AnillaUI and AnillaUI.ToggleBags then
+          AnillaUI.ToggleBags()
         else
-          if OpenAllBags then
-            OpenAllBags(true)
-          elseif ToggleBackpack then
-            ToggleBackpack()
+          local anyOpen = false
+          for i = 1, 13 do
+            local cf = _G["ContainerFrame" .. i]
+            if cf and cf:IsShown() then anyOpen = true; break end
+          end
+          if anyOpen then
+            if CloseAllBags then
+              CloseAllBags()
+            else
+              for b = 0, 4 do if CloseBag then CloseBag(b) end end
+            end
           else
-            for b = 0, 4 do if OpenBag then OpenBag(b) end end
+            if OpenAllBags then
+              OpenAllBags(true)
+            elseif ToggleBackpack then
+              ToggleBackpack()
+            else
+              for b = 0, 4 do if OpenBag then OpenBag(b) end end
+            end
           end
         end
       elseif idx == 6 then
@@ -2561,14 +2574,16 @@ if not ANILLA_MOBILE_BOOTED then
       atkTex = "Interface\\Icons\\INV_Sword_04"
     end
 
+    local modalOpen = (ANILLA_HAS_MODAL_PANEL and ANILLA_HAS_MODAL_PANEL()) and 1 or 0
     out[1] = string.format(
-      "H|%d|%d|%.4f|%d|%d|%s",
+      "H|%d|%d|%.4f|%d|%d|%s|%d",
       (faction == "Horde") and 1 or 0,
       carrying and 1 or 0,
       xp / xpMax,
       rested,
       editReq,
-      atkTex
+      atkTex,
+      modalOpen
     )
 
     local now = GetTime and GetTime() or 0
@@ -3202,6 +3217,7 @@ pub(crate) fn drive_mobile_hud_in_dispatch(world: &mut World) {
             snap.has_target = false;
             snap.cursor_carrying = false;
             snap.has_pet = false;
+            snap.modal_panel_open = false;
             snap.edit_hud_requested = false;
             snap.context_kind = MobileContextKind::Attack;
             snap.context_entity = None;
@@ -3237,9 +3253,16 @@ pub(crate) fn drive_mobile_hud_in_dispatch(world: &mut World) {
             crate::ui_script::safe_world::lend(world, |s| s.run(MOBILE_INIT_LUA))
         {
             warn!("mobile_hud init lua failed: {e}");
-        } else if let Some(mut snap) = world.get_resource_mut::<MobileHudSnapshot>() {
-            snap.initialized_vm = vm_session;
-            snap.perf_dirty = snap.settings.perf_overlay;
+        } else {
+            for &(mod_name, src) in crate::mobile_ui::MOBILE_P0_UI_MODULES {
+                if let Some(Err(e)) = crate::ui_script::safe_world::lend(world, |s| s.run(src)) {
+                    warn!("mobile_ui {mod_name} init lua failed: {e}");
+                }
+            }
+            if let Some(mut snap) = world.get_resource_mut::<MobileHudSnapshot>() {
+                snap.initialized_vm = vm_session;
+                snap.perf_dirty = snap.settings.perf_overlay;
+            }
         }
         if let Some(settings) = world
             .get_resource::<MobileHudSnapshot>()
@@ -3744,6 +3767,7 @@ fn parse_poll_payload(
                 if let Some(tex) = parts.next().filter(|s| !s.is_empty()) {
                     snap.auto_attack_icon = Some(tex.to_string());
                 }
+                snap.modal_panel_open = parts.next() == Some("1");
             }
             "A" => {
                 let Some(slot_idx) = parts.next().and_then(|v| v.parse::<usize>().ok()) else {

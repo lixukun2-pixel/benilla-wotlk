@@ -322,6 +322,63 @@ impl UiScript {
         self.model_ref().frame_to_id.get(&hit).copied()
     }
 
+    /// Single-pass mobile touch probe at UI coordinates `(x, y)` (y-up):
+    /// returns `(over_ui, scrollable, direct_drag)`.
+    /// - `over_ui`: pointer hits any visible UI frame other than `WorldFrame`.
+    /// - `scrollable`: pointer sits over a non-`WorldFrame` frame with mouse-wheel enabled whose
+    ///   ancestor chain carries an `OnMouseWheel` script (e.g. `ScrollFrame` / `ScrollingMessageFrame`).
+    /// - `direct_drag`: hit frame is a `Slider`, `EditBox`, `ColorSelect`, or 3D `Model` where
+    ///   finger dragging must translate directly to left-button drag instead of scrolling.
+    pub fn touch_probe(&self, x: f32, y: f32) -> (bool, bool, bool) {
+        use crate::widget::FrameKind;
+        let hit_fh = self.hit_test_frame(x, y);
+        let wheel_id = self.hit_test_wheel(x, y);
+        let model = self.model_ref();
+        let mut over_ui = false;
+        let mut direct_drag = false;
+        if let Some(fh) = hit_fh {
+            if let Some(id) = model.frame_to_id.get(&fh).copied() {
+                if !self.is_world_frame(id) {
+                    over_ui = true;
+                    if let Some(frame) = model.arena.frame(fh) {
+                        direct_drag = matches!(
+                            frame.kind,
+                            FrameKind::Slider
+                                | FrameKind::EditBox
+                                | FrameKind::Model
+                                | FrameKind::PlayerModel
+                                | FrameKind::DressUpModel
+                                | FrameKind::TabardModel
+                                | FrameKind::ColorSelect
+                        );
+                    }
+                }
+            }
+        }
+        let mut scrollable = false;
+        if let Some(id) = wheel_id {
+            if !self.is_world_frame(id) {
+                if let Some(mut h) = model.id_to_frame.get(&id).copied() {
+                    loop {
+                        if model
+                            .scripts
+                            .get(&h)
+                            .is_some_and(|s| s.contains("OnMouseWheel"))
+                        {
+                            scrollable = true;
+                            break;
+                        }
+                        let Some(parent) = model.arena.frame(h).and_then(|f| f.parent) else {
+                            break;
+                        };
+                        h = parent;
+                    }
+                }
+            }
+        }
+        (over_ui, scrollable, direct_drag)
+    }
+
     /// The name of the frame [`Self::hit_test`] captures at `(x, y)`, for tests and probes.
     pub fn hit_test_name(&self, x: f32, y: f32) -> Option<String> {
         let id = self.hit_test(x, y)?;

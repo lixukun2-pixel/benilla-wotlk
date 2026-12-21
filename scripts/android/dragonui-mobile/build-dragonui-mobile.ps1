@@ -147,6 +147,18 @@ $removePaths = @(
     "DragonUI\modules\addonmanager.lua",
     "DragonUI\modules\addonmanager_icons.lua",
     "DragonUI\modules\bags_skin.lua",
+    # 已被 DRWOW 纯原生 P0 手游面板全面接管的冲突窗口模块（保留 characterpanel 供未改造的 mail/taxi 复用公共 chrome 辅助，仅在 mobile_shim 中禁启）
+    "DragonUI\modules\bagster",
+    "DragonUI\modules\bagsort.lua",
+    "DragonUI\modules\bags_usability.lua",
+    "DragonUI\modules\bags_newitems.lua",
+    "DragonUI\modules\altmoney.lua",
+    "DragonUI\modules\merchant",
+    "DragonUI\modules\loot_skin.lua",
+    "DragonUI\modules\lootroll.lua",
+    "DragonUI\modules\questdialog.lua",
+    "DragonUI\modules\inspectframe.lua",
+    "DragonUI\modules\dressupframe.lua",
     # 整目录安全删除的无用贴图
     "DragonUI\Textures\Micromenu",
     "DragonUI\Textures\XP",
@@ -158,6 +170,7 @@ $removePaths = @(
     "DragonUI_Options\panel\tab_additionalbars.lua",
     "DragonUI_Options\panel\tab_xprepbars.lua",
     "DragonUI_Options\panel\tab_micromenu.lua",
+    "DragonUI_Options\panel\tab_bags.lua",
     "DragonUI_Options\panel\tab_chat.lua"
 )
 foreach ($rel in $removePaths) {
@@ -229,6 +242,17 @@ Filter-ManifestLines -FilePath (Join-Path $duiRoot "modules\modules.xml") -DropR
     'file="editor_mode\.lua"',
     'file="chatmods\.lua"',
     'file="bags_skin\.lua"',
+    'file="bags_usability\.lua"',
+    'file="bags_newitems\.lua"',
+    'file="bagster\\bagster\.xml"',
+    'file="bagsort\.lua"',
+    'file="altmoney\.lua"',
+    'file="merchant\\merchant\.xml"',
+    'file="loot_skin\.lua"',
+    'file="lootroll\.lua"',
+    'file="questdialog\.lua"',
+    'file="inspectframe\.lua"',
+    'file="dressupframe\.lua"',
     'file="worldmap\\worldmap\.xml"',
     'file="versioncheck_signature\.lua"',
     'file="versioncheck\.lua"',
@@ -255,6 +279,7 @@ Filter-ManifestLines -FilePath (Join-Path $optRoot "DragonUI_Options.toc") -Drop
     'panel\\tab_additionalbars\.lua',
     'panel\\tab_xprepbars\.lua',
     'panel\\tab_micromenu\.lua',
+    'panel\\tab_bags\.lua',
     'panel\\tab_chat\.lua'
 )
 

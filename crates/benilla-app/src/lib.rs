@@ -87,6 +87,7 @@ mod locale_names;
 mod login;
 mod minimap;
 pub mod mobile_hud;
+mod mobile_ui;
 mod model_frame;
 mod nameplates;
 mod names;
