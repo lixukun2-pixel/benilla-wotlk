@@ -7,7 +7,7 @@
 //!   切条右侧 3×2 常驻第 6 条前 6 格（槽 61~66）；
 //! - 独立「菜单/眼睛」模块贴屏幕右边缘，点击齿轮弹出缩小版 10 项原版图标圆形菜单；
 //! - 底中紧凑聊天区（带展开/收起、打字气泡、无软键盘语音小喇叭）与圆形 10 格宠物动作条；
-//! - ESC「编辑 HUD」全屏网格编辑：支持全部 15 个模块（含玩家/目标/队伍/团队/施法条/小地图/增益/减益/菜单眼睛等）
+//! - ESC「编辑 HUD」全屏网格编辑：支持全部 16 个模块（含玩家/目标/队伍/团队/施法条/小地图/增益/减益/菜单眼睛/AOE 取消等）
 //!   自由拖动、60%~160% 独立缩放、未出现 HUD 中文占位标注与持久化保存。
 
 use std::f32::consts::PI;
@@ -129,7 +129,7 @@ pub enum HudMode {
     EditLayout,
 }
 
-/// 可在「编辑 HUD」模式下独立拖动、调节大小并持久化保存的全部 15 个模块分组。
+/// 可在「编辑 HUD」模式下独立拖动、调节大小并持久化保存的全部 16 个模块分组。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum HudGroup {
     Joystick,
@@ -147,10 +147,11 @@ pub enum HudGroup {
     CastBar,
     BuffFrame,
     DebuffFrame,
+    AoeCancel,
 }
 
 impl HudGroup {
-    pub const COUNT: usize = 15;
+    pub const COUNT: usize = 16;
 
     pub const ALL: [Self; Self::COUNT] = [
         Self::Joystick,
@@ -168,6 +169,7 @@ impl HudGroup {
         Self::CastBar,
         Self::BuffFrame,
         Self::DebuffFrame,
+        Self::AoeCancel,
     ];
 
     pub const fn key(self) -> &'static str {
@@ -187,6 +189,7 @@ impl HudGroup {
             Self::CastBar => "castbar",
             Self::BuffFrame => "buffs",
             Self::DebuffFrame => "debuffs",
+            Self::AoeCancel => "aoe_cancel",
         }
     }
 
@@ -207,6 +210,7 @@ impl HudGroup {
             Self::CastBar => "施法条",
             Self::BuffFrame => "增益 Buff",
             Self::DebuffFrame => "减益 Debuff",
+            Self::AoeCancel => "AOE 取消",
         }
     }
 
@@ -227,6 +231,7 @@ impl HudGroup {
             Self::CastBar => 12,
             Self::BuffFrame => 13,
             Self::DebuffFrame => 14,
+            Self::AoeCancel => 15,
         }
     }
 
@@ -247,6 +252,7 @@ impl HudGroup {
             "castbar" => Some(Self::CastBar),
             "buffs" => Some(Self::BuffFrame),
             "debuffs" => Some(Self::DebuffFrame),
+            "aoe_cancel" => Some(Self::AoeCancel),
             _ => None,
         }
     }
@@ -268,7 +274,7 @@ impl HudGroup {
     }
 }
 
-/// 15 个 HUD 模块的用户自定义偏移（900p 基准逻辑像素）与独立缩放倍率（0.60~1.60）。
+/// 16 个 HUD 模块的用户自定义偏移（900p 基准逻辑像素）与独立缩放倍率（0.60~1.60）。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct HudOffsets {
     pub deltas: [Point; HudGroup::COUNT],
@@ -439,6 +445,9 @@ pub enum HudButtonId {
 
     // ── 片头过场动画专用右上角 ESC 跳过键（仅片头动画内显示，进游戏后隐藏） ──
     CinematicEsc,
+
+    // ── AOE 地面滑动瞄准专用红色取消圆叉（仅 AOE 瞄准态或编辑 HUD 预览时显示） ──
+    AoeCancel,
 }
 
 impl HudButtonId {
@@ -487,6 +496,7 @@ impl HudButtonId {
         v.push(Self::EditReset);
         v.push(Self::EditLockSave);
         v.push(Self::CinematicEsc);
+        v.push(Self::AoeCancel);
         v
     }
 
@@ -646,7 +656,10 @@ pub struct HudLayout {
     pub xp_bar_rect: Rect,
     pub minimap_hit_center: Point,
     pub minimap_hit_radius: f32,
-    /// 全部 15 个模块的当前逻辑像素包围盒（单一事实来源，编辑态与正常游玩态完全一致）。
+    /// AOE 滑动瞄准红色取消圆叉当前中心与半径（受「编辑 HUD」自定义拖放与缩放控制）。
+    pub aoe_cancel_center: Point,
+    pub aoe_cancel_radius: f32,
+    /// 全部 16 个模块的当前逻辑像素包围盒（单一事实来源，编辑态与正常游玩态完全一致）。
     pub group_rects: [Rect; HudGroup::COUNT],
     pub buttons: Vec<ButtonSpec>,
     pub edit_boxes: Vec<EditBoxSpec>,
@@ -668,7 +681,7 @@ pub fn stick_radius(screen_h: f32) -> f32 {
     102.0 * hud_scale(screen_h)
 }
 
-/// 计算当前帧全部 15 个 HUD 模块的几何、按钮、摇杆、聊天区、经验条及编辑框。
+/// 计算当前帧全部 16 个 HUD 模块的几何、按钮、摇杆、聊天区、经验条及编辑框。
 #[allow(clippy::too_many_arguments)]
 pub fn compute_layout(
     screen_w: f32,
@@ -681,6 +694,7 @@ pub fn compute_layout(
     has_pet: bool,
     in_vehicle: bool,
     chat_expanded: bool,
+    aoe_aiming: bool,
 ) -> HudLayout {
     let s = hud_scale(screen_h);
     let mut buttons = Vec::with_capacity(64);
@@ -887,6 +901,24 @@ pub fn compute_layout(
         debuff_h,
     );
 
+    // ── 16. AOE 滑动瞄准红色取消圆叉（默认位于右上偏中：小地图左下方、动作条弧线上方，支持编辑 HUD 移位与缩放） ──
+    let aoe_off = offsets.get_scaled(HudGroup::AoeCancel, s);
+    let aoe_s = s * offsets.scale(HudGroup::AoeCancel);
+    let aoe_cancel_radius = 35.0 * aoe_s;
+    let aoe_cancel_center = Point::new(
+        (screen_w - insets.right - 258.0 * s + aoe_off.x)
+            .clamp(aoe_cancel_radius + 10.0, (screen_w - aoe_cancel_radius - 10.0).max(aoe_cancel_radius + 10.0)),
+        (insets.top + 228.0 * s + aoe_off.y)
+            .clamp(aoe_cancel_radius + 10.0, (screen_h - aoe_cancel_radius - 10.0).max(aoe_cancel_radius + 10.0)),
+    );
+    let aoe_box_half = aoe_cancel_radius * 1.32;
+    group_rects[HudGroup::AoeCancel.index()] = Rect::new(
+        aoe_cancel_center.x - aoe_box_half,
+        aoe_cancel_center.y - aoe_box_half,
+        aoe_box_half * 2.0,
+        aoe_box_half * 2.0,
+    );
+
     if screen_w <= 1.0 || screen_h <= 1.0 || mode == HudMode::Glue {
         return HudLayout {
             scale: s,
@@ -895,6 +927,8 @@ pub fn compute_layout(
             xp_bar_rect,
             minimap_hit_center,
             minimap_hit_radius,
+            aoe_cancel_center,
+            aoe_cancel_radius,
             group_rects,
             buttons,
             edit_boxes,
@@ -920,6 +954,8 @@ pub fn compute_layout(
             xp_bar_rect,
             minimap_hit_center,
             minimap_hit_radius,
+            aoe_cancel_center,
+            aoe_cancel_radius,
             group_rects,
             buttons,
             edit_boxes,
@@ -941,6 +977,8 @@ pub fn compute_layout(
             xp_bar_rect,
             minimap_hit_center,
             minimap_hit_radius,
+            aoe_cancel_center,
+            aoe_cancel_radius,
             group_rects,
             buttons,
             edit_boxes,
@@ -968,6 +1006,8 @@ pub fn compute_layout(
             xp_bar_rect,
             minimap_hit_center,
             minimap_hit_radius,
+            aoe_cancel_center,
+            aoe_cancel_radius,
             group_rects,
             buttons,
             edit_boxes,
@@ -1065,8 +1105,8 @@ pub fn compute_layout(
         });
     }
 
-    // 双层同心弧 12 格动作条（仅在选中目标、光标抓起拖放物、或编辑 HUD 模式时显示）
-    if has_target || cursor_carrying || is_edit {
+    // 双层同心弧 12 格动作条（在选中目标、光标抓起拖放物、AOE 瞄准中或编辑 HUD 模式时显示）
+    if has_target || cursor_carrying || is_edit || aoe_aiming {
         let inner_r = 142.0 * cbs;
         let inner_slot_r = 31.0 * cbs;
         let inner_angles: [f32; 4] = [192.0, 222.0, 252.0, 282.0];
@@ -1207,7 +1247,17 @@ pub fn compute_layout(
         }
     }
 
-    // 编辑 HUD 模式：顶部工具栏 6 键 + 全部 15 个模块拖动与缩放包围盒
+    // AOE 滑动瞄准专用红色取消圆叉（仅 AOE 瞄准态或编辑 HUD 预览时显示）
+    if aoe_aiming || is_edit {
+        buttons.push(ButtonSpec {
+            id: HudButtonId::AoeCancel,
+            center: aoe_cancel_center,
+            radius: aoe_cancel_radius,
+            tone: ButtonTone::Crimson,
+        });
+    }
+
+    // 编辑 HUD 模式：顶部工具栏 6 键 + 全部 16 个模块拖动与缩放包围盒
     if is_edit {
         let bar_y = insets.top + 38.0 * s;
         let cx = screen_w * 0.5;
@@ -1248,6 +1298,8 @@ pub fn compute_layout(
         xp_bar_rect,
         minimap_hit_center,
         minimap_hit_radius,
+        aoe_cancel_center,
+        aoe_cancel_radius,
         group_rects,
         buttons,
         edit_boxes,

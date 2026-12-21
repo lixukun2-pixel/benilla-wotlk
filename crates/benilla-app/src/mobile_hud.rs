@@ -123,6 +123,8 @@ pub struct MobileActionSlot {
     pub no_mana: bool,
     /// 当前目标超出该技能射程（`IsActionInRange == 0`）。
     pub out_of_range: bool,
+    /// 该槽位绑定的技能/物品是否属于地面位置指向性 AOE（支持按住直接滑动瞄准释放）。
+    pub is_ground_aoe: bool,
 }
 
 /// 移动端可持久化设置（`benilla-config/mobile-settings.txt`，由 ESC 菜单修改）。
@@ -399,6 +401,8 @@ pub struct MobilePetSlot {
     pub autocast_enabled: bool,
     pub usable: bool,
     pub on_cooldown: bool,
+    /// 该宠物技能是否属于地面位置指向性 AOE（如水元素冰冻术）。
+    pub is_ground_aoe: bool,
 }
 
 /// 单个 HUD 模块同步到 Lua 的屏幕逻辑像素矩形与缩放倍率。
@@ -413,7 +417,7 @@ pub struct StockBoxInfo {
 
 /// 同步原版/DragonUI/插件框体位置、缩放及编辑模式 15 模块中文占位标牌的参数包。
 ///
-/// `boxes` 数组下标与 `anilla_core::HudGroup::index()` 一一对应（共 15 项）。
+/// `boxes` 数组下标与 `anilla_core::HudGroup::index()` 一一对应（共 16 项）。
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct StockFrameLayout {
     pub screen_w: f32,
@@ -421,7 +425,7 @@ pub struct StockFrameLayout {
     pub edit_mode: bool,
     pub selected_idx: Option<u8>,
     pub edit_snap: bool,
-    pub boxes: [StockBoxInfo; 15],
+    pub boxes: [StockBoxInfo; 16],
 }
 
 /// 每帧/周期同步给 `anilla-android` 触控 HUD 的只读客户端快照。
@@ -434,6 +438,18 @@ pub struct MobileHudSnapshot {
     pub modal_panel_open: bool,
     /// 当前是否打开了背包/银行/摧毁确认弹窗等不应因光标携物而弹出战斗 HUD 的面板。
     pub suppress_hud_carry: bool,
+    /// 当前引擎是否正处于地面位置指向性 AOE 瞄准模式（`SpellTargeting` 含 `Location`）。
+    pub ground_targeting_active: bool,
+    /// 当前正在地面瞄准的法术 ID。
+    pub ground_targeting_spell: Option<u32>,
+    /// 当前 AOE 地面落点是否超出最大施法射程（`ReticleCell::OutOfRange`）。
+    pub ground_targeting_out_of_range: bool,
+    /// 移动端手指是否正在拖屏滑动瞄准 AOE（驱动穿透虚化 UI 射线与超距大红圈）。
+    pub aoe_aim_dragging: bool,
+    /// 移动端手指当前是否悬停在红色取消圆叉上（为 true 时立即隐藏 3D 地面法阵）。
+    pub aoe_aim_cancel_hover: bool,
+    /// 移动端当前手指换算防遮挡上移后的 3D 地形瞄准屏幕坐标（逻辑像素，y-down）。
+    pub aoe_aim_screen_pos: Option<Vec2>,
     pub faction_horde: bool,
     pub edit_hud_requested: bool,
     pub context_kind: MobileContextKind,
@@ -479,6 +495,12 @@ impl Default for MobileHudSnapshot {
             has_pet: false,
             modal_panel_open: false,
             suppress_hud_carry: false,
+            ground_targeting_active: false,
+            ground_targeting_spell: None,
+            ground_targeting_out_of_range: false,
+            aoe_aim_dragging: false,
+            aoe_aim_cancel_hover: false,
+            aoe_aim_screen_pos: None,
             faction_horde: false,
             edit_hud_requested: false,
             context_kind: MobileContextKind::Attack,
@@ -527,6 +549,20 @@ enum MobileUiOp {
     OpenRadialPanel(u8),
     SyncStockFrames(StockFrameLayout),
     SetEditModeVisual(bool),
+    /// 移动端 AOE 滑动松手：射程内直接按当前 3D 落点施放；超距弹原版「超出范围」红字并退出瞄准。
+    CommitGroundAoe,
+    /// 移动端划入红叉松手或显式取消：调用 3.3.5a `SpellStopTargeting` 静默取消。
+    CancelSpellTargeting,
+    /// 更新移动端 AOE 高清中文提示胶囊（顶部射程/超距提示 + 红叉下方「划入取消/松手取消」）。
+    UpdateAoeHint {
+        mode: u8,
+        cancel_x: f32,
+        cancel_y: f32,
+        cancel_r: f32,
+        hover: bool,
+        screen_w: f32,
+        screen_h: f32,
+    },
 }
 
 /// 移动端 HUD 发往引擎执行的操作队列（在 `bindings::latch_and_dispatch` 同帧排空）。
@@ -596,6 +632,36 @@ impl MobileUiQueue {
 
     pub fn set_edit_mode_visual(&mut self, editing: bool) {
         self.ops.push(MobileUiOp::SetEditModeVisual(editing));
+    }
+
+    pub fn commit_ground_aoe(&mut self) {
+        self.ops.push(MobileUiOp::CommitGroundAoe);
+    }
+
+    pub fn cancel_spell_targeting(&mut self) {
+        self.ops.push(MobileUiOp::CancelSpellTargeting);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_aoe_hint(
+        &mut self,
+        mode: u8,
+        cancel_x: f32,
+        cancel_y: f32,
+        cancel_r: f32,
+        hover: bool,
+        screen_w: f32,
+        screen_h: f32,
+    ) {
+        self.ops.push(MobileUiOp::UpdateAoeHint {
+            mode,
+            cancel_x,
+            cancel_y,
+            cancel_r,
+            hover,
+            screen_w,
+            screen_h,
+        });
     }
 }
 
@@ -2134,7 +2200,7 @@ if not ANILLA_MOBILE_BOOTED then
     end)
   end
 
-  -- 聊天区与全部 15 模块编辑态中文名称占位层
+  -- 聊天区与全部 16 模块编辑态中文名称占位层
   local HUD_GROUP_NAMES = {
     "摇杆与切条",
     "快捷栏 3×2",
@@ -2151,6 +2217,7 @@ if not ANILLA_MOBILE_BOOTED then
     "施法条",
     "增益 Buff",
     "减益 Debuff",
+    "AOE 取消",
   }
 
   local function isHudGroupPresent(idx)
@@ -2175,6 +2242,8 @@ if not ANILLA_MOBILE_BOOTED then
         or (TempEnchant1 and TempEnchant1:IsShown())) and true or false
     elseif idx == 15 then
       return (DebuffButton1 and DebuffButton1:IsShown()) and true or false
+    elseif idx == 16 then
+      return false
     end
     return true
   end
@@ -2203,7 +2272,7 @@ if not ANILLA_MOBILE_BOOTED then
     ov.banner = banner
 
     ov.items = {}
-    for i = 1, 15 do
+    for i = 1, 16 do
       local item = CreateFrame("Frame", nil, ov)
       item:EnableMouse(false)
       local bg = item:CreateTexture(nil, "BACKGROUND")
@@ -2263,7 +2332,7 @@ if not ANILLA_MOBILE_BOOTED then
 
       -- 顶部工具栏正下方状态胶囊（清晰显示当前选中模块、缩放百分比与吸附开关）
       local selName = HUD_GROUP_NAMES[sel] or "未选中"
-      local selPct = (sel >= 1 and sel <= 15 and boxes[sel]) and math.floor(clampHudScale(boxes[sel][5]) * 100 + 0.5) or 100
+      local selPct = (sel >= 1 and sel <= 16 and boxes[sel]) and math.floor(clampHudScale(boxes[sel][5]) * 100 + 0.5) or 100
       ov.banner:ClearAllPoints()
       ov.banner:SetPoint("TOP", UIParent, "TOP", 0, -(74.0 * hudS * sy))
       ov.banner.text:SetText(string.format(
@@ -2273,7 +2342,7 @@ if not ANILLA_MOBILE_BOOTED then
       local bw = math.max(360, (ov.banner.text:GetStringWidth() or 360) + 28)
       ov.banner:SetWidth(bw)
 
-      for i = 1, 15 do
+      for i = 1, 16 do
         local b = boxes[i]
         local item = ov.items[i]
         if b and item then
@@ -2510,7 +2579,7 @@ if not ANILLA_MOBILE_BOOTED then
     end)
   end
 
-  -- 编辑态显隐切换：由 ANILLA_EDIT_OVERLAY 统一为全部 15 个模块绘制高清中文名称与占位框
+  -- 编辑态显隐切换：由 ANILLA_EDIT_OVERLAY 统一为全部 16 个模块绘制高清中文名称与占位框
   function ANILLA_SET_EDIT_MODE(editing)
     ANILLA_EDIT_MODE = editing and true or false
     if lastStockLayout then
@@ -2520,6 +2589,100 @@ if not ANILLA_MOBILE_BOOTED then
     elseif not ANILLA_EDIT_MODE and editOverlay then
       editOverlay:Hide()
     end
+  end
+
+  -- 5a. AOE 滑动瞄准高清中文提示浮层（顶部状态胶囊 + 红色取消圆叉下方文字，完全非交互零阻挡）
+  local aoeHintOverlay = nil
+  local function ensureAoeHintOverlay()
+    if aoeHintOverlay then return aoeHintOverlay end
+    local ov = CreateFrame("Frame", "ANILLA_AOE_HINT_OVERLAY", UIParent)
+    ov:SetAllPoints(UIParent)
+    ov:SetFrameStrata("FULLSCREEN_DIALOG")
+    ov:SetFrameLevel(45)
+    ov:EnableMouse(false)
+
+    local fontPath = getHudFont()
+
+    local pill = CreateFrame("Frame", nil, ov)
+    pill:SetSize(280, 32)
+    pill:SetPoint("TOP", UIParent, "TOP", 0, -48)
+    pill:EnableMouse(false)
+    pill:SetBackdrop({
+      bgFile = "Interface\\Buttons\\WHITE8X8",
+      edgeFile = "Interface\\Tooltips\\UI-Tooltip-Border",
+      tile = true, tileSize = 16, edgeSize = 14,
+      insets = { left = 3, right = 3, top = 3, bottom = 3 },
+    })
+    pill:SetBackdropColor(0.08, 0.07, 0.06, 0.90)
+    pill:SetBackdropBorderColor(0.82, 0.68, 0.34, 0.96)
+    local ptxt = pill:CreateFontString(nil, "OVERLAY")
+    pcall(function() ptxt:SetFont(fontPath, 15, "OUTLINE") end)
+    ptxt:SetPoint("CENTER", pill, "CENTER", 0, 0)
+    ptxt:SetJustifyH("CENTER")
+    pill.text = ptxt
+    ov.pill = pill
+
+    local ctag = ov:CreateFontString(nil, "OVERLAY")
+    pcall(function() ctag:SetFont(fontPath, 15, "OUTLINE") end)
+    ctag:SetJustifyH("CENTER")
+    ov.cancelTag = ctag
+
+    ov:Hide()
+    aoeHintOverlay = ov
+    return ov
+  end
+
+  function ANILLA_SET_AOE_HINT(mode, cx, cy, cr, hover, sw, sh)
+    pcall(function()
+      if not mode or mode == 0 then
+        if aoeHintOverlay then aoeHintOverlay:Hide() end
+        return
+      end
+      local ov = ensureAoeHintOverlay()
+      local uiW, uiH = readUiSize()
+      local sx = (sw and sw > 1) and (uiW / sw) or 1
+      local sy = (sh and sh > 1) and (uiH / sh) or 1
+      local isHover = (hover == 1 or hover == true)
+
+      if mode == 2 and not isHover then
+        ov.pill:SetBackdropColor(0.28, 0.05, 0.05, 0.94)
+        ov.pill:SetBackdropBorderColor(1.0, 0.28, 0.24, 1.0)
+        ov.pill.text:SetTextColor(1.0, 0.36, 0.30, 1.0)
+        ov.pill.text:SetText("超出施法范围")
+        ov.pill:Show()
+      elseif isHover then
+        ov.pill:SetBackdropColor(0.26, 0.05, 0.05, 0.92)
+        ov.pill:SetBackdropBorderColor(1.0, 0.32, 0.26, 1.0)
+        ov.pill.text:SetTextColor(1.0, 0.88, 0.82, 1.0)
+        ov.pill.text:SetText("松手取消本次施法")
+        ov.pill:Show()
+      else
+        ov.pill:SetBackdropColor(0.08, 0.07, 0.06, 0.88)
+        ov.pill:SetBackdropBorderColor(0.84, 0.70, 0.36, 0.95)
+        ov.pill.text:SetTextColor(1.0, 0.86, 0.32, 1.0)
+        ov.pill.text:SetText("滑动瞄准落点 · 松手释放")
+        ov.pill:Show()
+      end
+      local pw = math.max(190, (ov.pill.text:GetStringWidth() or 180) + 42)
+      ov.pill:SetWidth(pw)
+
+      local tagX = (tonumber(cx) or 0) * sx
+      local rawY = (tonumber(cy) or 0) + (tonumber(cr) or 34) + 14
+      if sh and sh > 1 and rawY > sh - 22 then
+        rawY = math.max(12, (tonumber(cy) or 0) - (tonumber(cr) or 34) - 26)
+      end
+      local tagY = -(rawY * sy)
+      ov.cancelTag:ClearAllPoints()
+      ov.cancelTag:SetPoint("TOP", UIParent, "TOPLEFT", tagX, tagY)
+      if isHover then
+        ov.cancelTag:SetText("松手取消")
+        ov.cancelTag:SetTextColor(1.0, 0.38, 0.32, 1.0)
+      else
+        ov.cancelTag:SetText("划入取消")
+        ov.cancelTag:SetTextColor(0.98, 0.90, 0.82, 0.95)
+      end
+      ov:Show()
+    end)
   end
 
   -- 5. 无软键盘语音转文字直接发送到当前活跃聊天频道
@@ -3566,6 +3729,52 @@ pub(crate) fn drive_mobile_hud_in_dispatch(world: &mut World) {
                 );
                 let _ = crate::ui_script::safe_world::lend(world, |s| s.run(&code));
             }
+            MobileUiOp::CommitGroundAoe => {
+                let cell = world
+                    .get_resource::<crate::target::ReticleCell>()
+                    .copied()
+                    .unwrap_or_default();
+                if cell == crate::target::ReticleCell::OutOfRange {
+                    // 用户选定方案 1.A：超出射程松手弹出原版红字「超出范围」并自动取消本次瞄准退出虚化。
+                    crate::spell::targeting::stop_targeting_in_world(world);
+                    crate::ui_action::show_line_in_world(
+                        world,
+                        "mobile_aoe",
+                        crate::ui_action::UiError::key("ERR_OUT_OF_RANGE"),
+                    );
+                } else if !crate::spell::commit_ground_cast_mobile(world) {
+                    // 未命中有效地面（如划到天空）时安全取消瞄准，避免卡在虚化态。
+                    crate::spell::targeting::stop_targeting_in_world(world);
+                }
+                if let Some(mut snap) = world.get_resource_mut::<MobileHudSnapshot>() {
+                    snap.aoe_aim_dragging = false;
+                    snap.aoe_aim_cancel_hover = false;
+                    snap.aoe_aim_screen_pos = None;
+                }
+            }
+            MobileUiOp::CancelSpellTargeting => {
+                crate::spell::targeting::stop_targeting_in_world(world);
+                if let Some(mut snap) = world.get_resource_mut::<MobileHudSnapshot>() {
+                    snap.aoe_aim_dragging = false;
+                    snap.aoe_aim_cancel_hover = false;
+                    snap.aoe_aim_screen_pos = None;
+                }
+            }
+            MobileUiOp::UpdateAoeHint {
+                mode,
+                cancel_x,
+                cancel_y,
+                cancel_r,
+                hover,
+                screen_w,
+                screen_h,
+            } => {
+                let code = format!(
+                    "if ANILLA_SET_AOE_HINT then ANILLA_SET_AOE_HINT({mode},{cancel_x:.1},{cancel_y:.1},{cancel_r:.1},{},{screen_w:.1},{screen_h:.1}) end",
+                    u8::from(hover),
+                );
+                let _ = crate::ui_script::safe_world::lend(world, |s| s.run(&code));
+            }
         }
     }
 
@@ -3584,6 +3793,14 @@ pub(crate) fn drive_mobile_hud_in_dispatch(world: &mut World) {
     let ecs_has_pet = world
         .get_resource::<PetBar>()
         .is_some_and(PetBar::has_bar);
+    let ground_spell = world
+        .get_resource::<crate::spell::SpellTargeting>()
+        .and_then(|t| t.spell_for(crate::spell::TargetingWants::Location));
+    let ground_active = ground_spell.is_some();
+    let ground_oor = ground_active
+        && world
+            .get_resource::<crate::target::ReticleCell>()
+            .is_some_and(|c| *c == crate::target::ReticleCell::OutOfRange);
     if let Some(mut snap) = world.get_resource_mut::<MobileHudSnapshot>() {
         let mut changed = false;
         if snap.has_target != has_target {
@@ -3600,6 +3817,20 @@ pub(crate) fn drive_mobile_hud_in_dispatch(world: &mut World) {
         }
         if snap.has_pet != ecs_has_pet {
             snap.has_pet = ecs_has_pet;
+            changed = true;
+        }
+        if snap.ground_targeting_active != ground_active
+            || snap.ground_targeting_spell != ground_spell
+            || snap.ground_targeting_out_of_range != ground_oor
+        {
+            snap.ground_targeting_active = ground_active;
+            snap.ground_targeting_spell = ground_spell;
+            snap.ground_targeting_out_of_range = ground_oor;
+            if !ground_active {
+                snap.aoe_aim_dragging = false;
+                snap.aoe_aim_cancel_hover = false;
+                snap.aoe_aim_screen_pos = None;
+            }
             changed = true;
         }
         if changed {
@@ -3661,6 +3892,7 @@ pub(crate) fn drive_mobile_hud_in_dispatch(world: &mut World) {
                 }
             }
         }
+        sync_ground_aoe_flags(world);
     }
 
     // 5b. 动态稳帧分辨率（P3 DRS）：开启时根据平滑帧耗每 1.5s 在 [0.50, 玩家设定上限] 间按 5% 步进自动微调。
@@ -3951,6 +4183,7 @@ fn parse_poll_payload(
                     .max(0.0);
                 let no_mana = parts.next() == Some("1");
                 let out_of_range = parts.next() == Some("1");
+                let prev_aoe = snap.action_slots[slot_idx - 1].is_ground_aoe;
                 snap.action_slots[slot_idx - 1] = MobileActionSlot {
                     texture: (!tex.is_empty()).then(|| tex.to_string()),
                     usable,
@@ -3961,6 +4194,7 @@ fn parse_poll_payload(
                     cd_duration,
                     no_mana,
                     out_of_range,
+                    is_ground_aoe: prev_aoe,
                 };
             }
             "S" => {
@@ -4030,6 +4264,7 @@ fn parse_poll_payload(
                 if p_idx >= 4 && first_pet_tex.is_none() {
                     first_pet_tex = tex_opt.clone();
                 }
+                let prev_aoe = snap.pet_slots[p_idx - 1].is_ground_aoe;
                 snap.pet_slots[p_idx - 1] = MobilePetSlot {
                     texture: tex_opt,
                     active,
@@ -4037,6 +4272,7 @@ fn parse_poll_payload(
                     autocast_enabled: auto_enabled,
                     usable,
                     on_cooldown: on_cd,
+                    is_ground_aoe: prev_aoe,
                 };
             }
             _ => {}
@@ -4045,6 +4281,54 @@ fn parse_poll_payload(
     snap.has_pet = lua_has_pet;
     snap.pet_portrait_icon = first_pet_tex;
     gfx_updated
+}
+
+/// 从 ECS `ActionSlots` / `PetBar` + `Spells` + `Items` 零开销刷新每个动作槽与宠物槽的地面 AOE 标志。
+fn sync_ground_aoe_flags(world: &mut World) {
+    let mut slot_aoe = [false; 67];
+    let mut pet_aoe = [false; 10];
+    if let Some(spells) = world.get_resource::<crate::ui_action::Spells>() {
+        let items = world.get_resource::<crate::items::Items>();
+        if let Some(action_slots) = world.get_resource::<crate::ui_action::ActionSlots>() {
+            for (idx, flag) in slot_aoe.iter_mut().enumerate() {
+                if let Some(btn) = action_slots.buttons.get(&(idx as u8)) {
+                    let spell_id = match btn.kind {
+                        benilla_protocol::messages::ACTION_KIND_SPELL => Some(btn.action),
+                        benilla_protocol::messages::ACTION_KIND_ITEM => items
+                            .and_then(|it| it.template_cached(btn.action))
+                            .and_then(|info| info.use_spell.as_ref().map(|u| u.spell_id)),
+                        _ => None,
+                    };
+                    if let Some(sid) = spell_id {
+                        if let Some(def) = spells.catalog.get(sid) {
+                            *flag = crate::spell::cast_target::is_ground_target_spell(def);
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(pet_bar) = world.get_resource::<PetBar>() {
+            if pet_bar.has_bar() {
+                for (idx, flag) in pet_aoe.iter_mut().enumerate() {
+                    if let Some(entry) = pet_bar.spells.bar.get(idx) {
+                        if entry.is_spell() {
+                            if let Some(def) = spells.catalog.get(entry.action()) {
+                                *flag = crate::spell::cast_target::is_ground_target_spell(def);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Some(mut snap) = world.get_resource_mut::<MobileHudSnapshot>() {
+        for (slot, aoe) in snap.action_slots.iter_mut().zip(slot_aoe) {
+            slot.is_ground_aoe = aoe;
+        }
+        for (slot, aoe) in snap.pet_slots.iter_mut().zip(pet_aoe) {
+            slot.is_ground_aoe = aoe;
+        }
+    }
 }
 
 /// 扫描玩家半径 10 码内最近的可交互实体，按优先级决定右下角整合大圆的功能与图标：

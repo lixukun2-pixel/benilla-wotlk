@@ -34,6 +34,14 @@ const AUTORUN_MIN_RATIO: f32 = 0.75;
 const AUTORUN_HALF_ANGLE_DEG: f32 = 35.0;
 const PINCH_STEP_PX: f32 = 22.0;
 const EDIT_GRID_STEP_BASE: f32 = 24.0;
+/// 按住地面 AOE 技能槽滑动超过该阈值后立即切入 AOE 地面滑动瞄准态（与原地 0.45s 长按换位彻底分流）。
+const AOE_DRAG_SLOP_PX: f32 = 12.0;
+/// 移动端手指拖屏瞄准 AOE 时，将 3D 地形射线采样点相对指尖上移的 900p 基准像素，防止拇指遮挡圆心。
+const AOE_FINGER_OFFSET_Y_BASE: f32 = 34.0;
+/// 红色取消圆叉的宽容磁吸判定半径倍率。
+const AOE_CANCEL_HIT_SCALE: f32 = 1.25;
+/// 按住 AOE 槽滑出后若引擎持续这么久仍未进入 `SpellTargeting`（例如冷却/缺蓝被拒），自动退出瞄准虚化态。
+const AOE_ARM_GRACE_SECS: f64 = 0.40;
 
 /// 平台层送入的原始触控阶段。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -72,6 +80,30 @@ pub struct ClientSnapshot {
     pub ui_direct_drag: bool,
     /// 触摸起始点是否位于注册了左键拖拽的 UI 控件上（如背包格子/装备槽/法术书技能格）。
     pub ui_draggable: bool,
+    /// 当前引擎是否正处于 3.3.5a 地面位置指向性 AOE 瞄准模式（`SpellTargeting` 含 `Location`）。
+    pub ground_targeting: bool,
+    /// 当前 3D 地面 AOE 落点是否超出最大施法射程（用于红色警示）。
+    pub ground_out_of_range: bool,
+}
+
+/// AOE 地面滑动瞄准期的 HUD 渲染视觉状态（驱动其他技能虚化、源技能金色高亮、取消红叉两态）。
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct AoeAimVisual {
+    /// 是否正处于 AOE 地面瞄准/聚焦态（为 true 时其余技能虚化至 ~25%、显示红色取消圆叉）。
+    pub active: bool,
+    /// 当前是否有手指正在屏幕拖动预览（区别于“短点等待落指”）。
+    pub dragging: bool,
+    /// 触发本次 AOE 瞄准的源按钮（保持 100% 亮显 + 金色脉冲光环 + 1.08× 放大）。
+    pub source_button: Option<HudButtonId>,
+    /// 手指当前是否悬停在红色取消圆叉的磁吸命中区内。
+    pub hovering_cancel: bool,
+    /// 当前 3D 地面落点是否超出最大施法射程。
+    pub out_of_range: bool,
+    /// 当前手指换算防遮挡偏移后的屏幕预览坐标。
+    pub aim_pos: Option<Point>,
+    /// 红色取消圆叉当前中心与半径（供 Lua 中文标签与高亮绘制定位）。
+    pub cancel_center: Point,
+    pub cancel_radius: f32,
 }
 
 /// 常驻左下角摇杆渲染视觉状态。
@@ -126,15 +158,35 @@ pub enum TouchAction {
     SyncStockFrames,
     /// 锁定并持久化保存用户自定义 HUD 布局。
     SaveHudLayout,
+    /// AOE 滑动瞄准：更新 3D 地形预览屏幕坐标（已含防拇指遮挡上移偏移）。
+    AoePreviewMove(Point),
+    /// AOE 滑动瞄准：通知手指是否悬停在红色取消圆叉上（为 true 时立即隐藏 3D 地面法阵）。
+    AoeCancelHover(bool),
+    /// AOE 滑动松手：射程内按当前 3D 落点施放；超距弹出原版「超出范围」红字并退出瞄准。
+    AoeCommit(Point),
+    /// AOE 划入红叉松手或点击红叉取消：调用 3.3.5a `SpellStopTargeting` 静默取消。
+    AoeCancel,
 }
 
 #[derive(Clone, Copy, Debug)]
 struct ButtonFinger {
     id: HudButtonId,
+    start_pos: Point,
     start_secs: f64,
     long_fired: bool,
     /// 记录按下时的真实 WoW 槽位（防止按住期间页码变化导致抬起错位）。
     action_slot: Option<u8>,
+    /// 按下时该槽位是否为地面位置指向性 AOE 技能（支持按住滑出即刻拖瞄）。
+    is_ground_aoe: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct AoeAimFinger {
+    finger_id: u64,
+    source_button: Option<HudButtonId>,
+    started_secs: f64,
+    aim_pos: Point,
+    hovering_cancel: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -193,6 +245,10 @@ pub struct TouchRouter {
     pub cam_slop_px: f32,
     /// 上下滑动转视角方向反转。
     pub cam_invert_y: bool,
+    /// 各动作条槽位（1..=67，0-based 下标）是否绑定了地面位置指向性 AOE 技能。
+    pub action_slot_aoe: [bool; 67],
+    /// 各宠物动作条槽位（1..=10，0-based 下标）是否绑定了地面位置指向性 AOE 技能。
+    pub pet_slot_aoe: [bool; 10],
     hud_minimized: bool,
     radial_open: bool,
     edit_mode: bool,
@@ -200,6 +256,8 @@ pub struct TouchRouter {
     held_pages: Vec<(u64, u8)>,
     stick: Option<StickFinger>,
     stick_held: [bool; 4], // [Fwd, Back, StrafeLeft, StrafeRight]
+    aoe_aim: Option<AoeAimFinger>,
+    aoe_armed_source: Option<HudButtonId>,
     pointer_fingers: HashMap<u64, Point>,
     primary_pointer: Option<PointerFinger>,
     edit_drag: Option<EditDrag>,
@@ -227,6 +285,8 @@ impl Default for TouchRouter {
             cam_sens_y: 1.0,
             cam_slop_px: POINTER_DRAG_SLOP_PX,
             cam_invert_y: false,
+            action_slot_aoe: [false; 67],
+            pet_slot_aoe: [false; 10],
             hud_minimized: false,
             radial_open: false,
             edit_mode: false,
@@ -234,6 +294,8 @@ impl Default for TouchRouter {
             held_pages: Vec::new(),
             stick: None,
             stick_held: [false; 4],
+            aoe_aim: None,
+            aoe_armed_source: None,
             pointer_fingers: HashMap::new(),
             primary_pointer: None,
             edit_drag: None,
@@ -302,6 +364,10 @@ impl TouchRouter {
     pub fn enter_edit_mode(&mut self, out: &mut Vec<TouchAction>) {
         self.release_stick(out);
         self.stick = None;
+        if self.aoe_aim.take().is_some() || self.aoe_armed_source.take().is_some() {
+            out.push(TouchAction::AoeCancelHover(false));
+            out.push(TouchAction::AoeCancel);
+        }
         self.held_pages.clear();
         self.radial_open = false;
         self.hud_minimized = false;
@@ -318,6 +384,44 @@ impl TouchRouter {
         self.held_pages.last().map_or(1, |&(_, p)| p)
     }
 
+    /// 当前是否处于 AOE 地面滑动瞄准或等待落点聚焦态。
+    pub fn is_aoe_aiming(&self, client: ClientSnapshot) -> bool {
+        !self.edit_mode
+            && self.hud_mode(client) == HudMode::InWorld
+            && (self.aoe_aim.is_some() || client.ground_targeting)
+    }
+
+    /// 获取 AOE 地面滑动瞄准期的 HUD 渲染状态（技能虚化、源技能高亮、红叉取消两态）。
+    pub fn aoe_aim_visual(
+        &self,
+        screen_w: f32,
+        screen_h: f32,
+        client: ClientSnapshot,
+    ) -> AoeAimVisual {
+        let lay = self.compute_layout(screen_w, screen_h, client);
+        let active = self.is_aoe_aiming(client);
+        AoeAimVisual {
+            active,
+            dragging: active && self.aoe_aim.is_some(),
+            source_button: if active {
+                self.aoe_aim
+                    .and_then(|a| a.source_button)
+                    .or(self.aoe_armed_source)
+            } else {
+                None
+            },
+            hovering_cancel: active && self.aoe_aim.is_some_and(|a| a.hovering_cancel),
+            out_of_range: active && client.ground_out_of_range,
+            aim_pos: if active {
+                self.aoe_aim.map(|a| a.aim_pos)
+            } else {
+                None
+            },
+            cancel_center: lay.aoe_cancel_center,
+            cancel_radius: lay.aoe_cancel_radius,
+        }
+    }
+
     /// 计算当前帧完整布局（摇杆、动作条、宠物条、聊天区、经验条、编辑框）。
     pub fn compute_layout(
         &self,
@@ -325,17 +429,21 @@ impl TouchRouter {
         screen_h: f32,
         client: ClientSnapshot,
     ) -> HudLayout {
+        let mode = self.hud_mode(client);
+        let aoe_aiming =
+            mode == HudMode::InWorld && (self.aoe_aim.is_some() || client.ground_targeting);
         layout::compute_layout(
             screen_w,
             screen_h,
             self.insets,
-            self.hud_mode(client),
+            mode,
             &self.offsets,
             client.has_target,
             client.cursor_carrying,
             client.has_pet,
             client.in_vehicle,
             self.chat_expanded,
+            aoe_aiming,
         )
     }
 
@@ -418,8 +526,23 @@ impl TouchRouter {
             self.held_pages.clear();
             self.release_stick(out);
             self.stick = None;
+            if self.aoe_aim.take().is_some() || self.aoe_armed_source.take().is_some() {
+                out.push(TouchAction::AoeCancelHover(false));
+                out.push(TouchAction::AoeCancel);
+            }
         }
         self.last_in_world = client.in_world && !client.loading;
+
+        // 0. AOE 瞄准状态守卫：若技能因冷却/缺蓝未进入 SpellTargeting，超时自动退出虚化避免卡死。
+        if let Some(aoe) = self.aoe_aim {
+            if !client.ground_targeting && (now_secs - aoe.started_secs) >= AOE_ARM_GRACE_SECS {
+                self.aoe_aim = None;
+                self.aoe_armed_source = None;
+                out.push(TouchAction::AoeCancelHover(false));
+            }
+        } else if !client.ground_targeting {
+            self.aoe_armed_source = None;
+        }
 
         // 1. 摇杆正上方持续推满 2.0 秒触发自动奔跑就绪。
         if let Some(mut s) = self.stick {
@@ -561,6 +684,77 @@ impl TouchRouter {
                         HudMode::InWorld | HudMode::Minimized | HudMode::PanelYield
                     );
 
+                // 0. AOE 地面瞄准激活态（按住直滑中或短点等待落指）：
+                //    - 左手仍可自由操作左下摇杆边走位边落法阵；
+                //    - 点中红色取消圆叉立即静默取消；
+                //    - 其余屏幕任意落点（含虚化动作条上空）直接驱动 3D 地面法阵滑动预览，彻底免疫右键误取消与误触其他技能！
+                if mode == HudMode::InWorld && (self.aoe_aim.is_some() || client.ground_targeting) {
+                    // 优先允许左下摇杆并发走位（多指独立通道）。
+                    if !blocked_by_stock_ui
+                        && self.stick.is_none()
+                        && lay.stick.contains_hit(pos)
+                    {
+                        let canceled_autorun = client.autorun;
+                        if canceled_autorun {
+                            out.push(TouchAction::SynthTap(bindings::TOGGLE_AUTORUN));
+                        }
+                        let dist = pos.distance(lay.stick.center);
+                        let engaged = !canceled_autorun && dist >= STICK_SLOP_PX;
+                        let sf = StickFinger {
+                            id,
+                            current: pos,
+                            engaged,
+                            up_hold_start: None,
+                            autorun_charge: 0.0,
+                            autorun_armed: false,
+                        };
+                        self.stick = Some(sf);
+                        if engaged {
+                            self.update_stick_bindings(sf, lay.stick, out);
+                        }
+                        return;
+                    }
+                    // 若已有手指正在拖瞄 AOE，忽略非摇杆的额外误触手指。
+                    if self.aoe_aim.is_some() {
+                        return;
+                    }
+                    // 短点 AOE 技能后（ground_targeting == true，尚未落指滑动）：
+                    // a) 直接点击红色取消圆叉 → 立即取消。
+                    if in_aoe_cancel_zone(pos, &lay) {
+                        self.aoe_armed_source = None;
+                        out.push(TouchAction::AoeCancelHover(false));
+                        out.push(TouchAction::AoeCancel);
+                        return;
+                    }
+                    // b) 允许点击右上菜单/眼睛或再次点击当前高亮 AOE 源技能以取消。
+                    if let Some(spec) = lay.buttons.iter().rev().find(|b| b.contains(pos)) {
+                        if matches!(spec.id, HudButtonId::Menu | HudButtonId::HudToggle) {
+                            self.aoe_armed_source = None;
+                            out.push(TouchAction::AoeCancel);
+                            self.start_button(id, *spec, pos, now_secs, client, out);
+                            return;
+                        }
+                        if Some(spec.id) == self.aoe_armed_source {
+                            self.aoe_armed_source = None;
+                            out.push(TouchAction::AoeCancelHover(false));
+                            out.push(TouchAction::AoeCancel);
+                            return;
+                        }
+                    }
+                    // c) 屏幕任意位置按下：直接进入滑屏预览态，滑动微调落点、划入红叉取消、松手释放！
+                    let aim = aoe_aim_point(pos, lay.scale);
+                    self.aoe_aim = Some(AoeAimFinger {
+                        finger_id: id,
+                        source_button: self.aoe_armed_source,
+                        started_secs: now_secs,
+                        aim_pos: aim,
+                        hovering_cancel: false,
+                    });
+                    out.push(TouchAction::AoeCancelHover(false));
+                    out.push(TouchAction::AoePreviewMove(aim));
+                    return;
+                }
+
                 // 1. HUD 按钮按逆序优先命中（确保圆形菜单最顶层优先）。
                 if let Some(spec) = lay.buttons.iter().rev().find(|b| {
                     if !b.contains(pos) {
@@ -579,7 +773,7 @@ impl TouchRouter {
                                     | HudButtonId::ContextMain
                             ))
                 }) {
-                    self.start_button(id, *spec, now_secs, client, out);
+                    self.start_button(id, *spec, pos, now_secs, client, out);
                     return;
                 }
 
@@ -661,7 +855,60 @@ impl TouchRouter {
                 }
             }
             TouchEventPhase::Moved => {
-                if self.button_fingers.contains_key(&id) {
+                // 0. 正在拖动瞄准 AOE 的手指：实时更新 3D 地面落点与红叉取消磁吸态。
+                if let Some(mut aoe) = self.aoe_aim {
+                    if aoe.finger_id == id {
+                        let hover = in_aoe_cancel_zone(pos, &lay);
+                        if hover != aoe.hovering_cancel {
+                            aoe.hovering_cancel = hover;
+                            out.push(TouchAction::AoeCancelHover(hover));
+                        }
+                        let aim = aoe_aim_point(pos, lay.scale);
+                        aoe.aim_pos = aim;
+                        if !hover {
+                            out.push(TouchAction::AoePreviewMove(aim));
+                        }
+                        self.aoe_aim = Some(aoe);
+                        return;
+                    }
+                }
+                if let Some(&bf) = self.button_fingers.get(&id) {
+                    // 按住地面 AOE 技能槽并滑出 12px：立刻打断长按换位，无缝切入 AOE 全屏滑动瞄准态！
+                    if bf.is_ground_aoe
+                        && !bf.long_fired
+                        && !client.cursor_carrying
+                        && self.aoe_aim.is_none()
+                        && pos.distance(bf.start_pos) >= AOE_DRAG_SLOP_PX
+                    {
+                        self.button_fingers.remove(&id);
+                        match bf.id {
+                            HudButtonId::ActionArcSlot(_)
+                            | HudButtonId::Bar6Slot(_)
+                            | HudButtonId::ContextMain => {
+                                if let Some(slot) = bf.action_slot {
+                                    out.push(TouchAction::UseActionSlot(slot));
+                                }
+                            }
+                            HudButtonId::PetSlot(idx) if idx < 10 => {
+                                out.push(TouchAction::CastPetSlot(idx + 1));
+                            }
+                            _ => {}
+                        }
+                        let hover = in_aoe_cancel_zone(pos, &lay);
+                        let aim = aoe_aim_point(pos, lay.scale);
+                        self.aoe_armed_source = Some(bf.id);
+                        self.aoe_aim = Some(AoeAimFinger {
+                            finger_id: id,
+                            source_button: Some(bf.id),
+                            started_secs: now_secs,
+                            aim_pos: aim,
+                            hovering_cancel: hover,
+                        });
+                        out.push(TouchAction::AoeCancelHover(hover));
+                        if !hover {
+                            out.push(TouchAction::AoePreviewMove(aim));
+                        }
+                    }
                     return;
                 }
                 if let Some(mut s) = self.stick {
@@ -769,6 +1016,19 @@ impl TouchRouter {
                 }
             }
             TouchEventPhase::Ended => {
+                if let Some(aoe) = self.aoe_aim {
+                    if aoe.finger_id == id {
+                        self.aoe_aim = None;
+                        self.aoe_armed_source = None;
+                        out.push(TouchAction::AoeCancelHover(false));
+                        if aoe.hovering_cancel {
+                            out.push(TouchAction::AoeCancel);
+                        } else {
+                            out.push(TouchAction::AoeCommit(aoe.aim_pos));
+                        }
+                        return;
+                    }
+                }
                 if let Some(bf) = self.button_fingers.remove(&id) {
                     self.finish_button(id, bf, false, client, out);
                     return;
@@ -841,6 +1101,15 @@ impl TouchRouter {
                 }
             }
             TouchEventPhase::Canceled => {
+                if let Some(aoe) = self.aoe_aim {
+                    if aoe.finger_id == id {
+                        self.aoe_aim = None;
+                        self.aoe_armed_source = None;
+                        out.push(TouchAction::AoeCancelHover(false));
+                        out.push(TouchAction::AoeCancel);
+                        return;
+                    }
+                }
                 if let Some(bf) = self.button_fingers.remove(&id) {
                     self.finish_button(id, bf, true, client, out);
                     return;
@@ -874,6 +1143,10 @@ impl TouchRouter {
         self.held_pages.clear();
         self.stick = None;
         self.release_stick(out);
+        if self.aoe_aim.take().is_some() || self.aoe_armed_source.take().is_some() {
+            out.push(TouchAction::AoeCancelHover(false));
+            out.push(TouchAction::AoeCancel);
+        }
         self.pointer_fingers.clear();
         self.primary_pointer = None;
         self.edit_drag = None;
@@ -899,19 +1172,40 @@ impl TouchRouter {
         &mut self,
         finger_id: u64,
         spec: ButtonSpec,
+        pos: Point,
         now_secs: f64,
-        _client: ClientSnapshot,
+        client: ClientSnapshot,
         out: &mut Vec<TouchAction>,
     ) {
         let page = self.active_bar_page();
         let action_slot = spec.id.wow_action_slot(page);
+        let is_ground_aoe = if client.cursor_carrying {
+            false
+        } else {
+            match spec.id {
+                HudButtonId::ActionArcSlot(_)
+                | HudButtonId::Bar6Slot(_)
+                | HudButtonId::ContextMain => action_slot
+                    .and_then(|s| self.action_slot_aoe.get(usize::from(s).saturating_sub(1)))
+                    .copied()
+                    .unwrap_or(false),
+                HudButtonId::PetSlot(idx) => self
+                    .pet_slot_aoe
+                    .get(usize::from(idx))
+                    .copied()
+                    .unwrap_or(false),
+                _ => false,
+            }
+        };
         self.button_fingers.insert(
             finger_id,
             ButtonFinger {
                 id: spec.id,
+                start_pos: pos,
                 start_secs: now_secs,
                 long_fired: false,
                 action_slot,
+                is_ground_aoe,
             },
         );
         if let Some(target_page) = spec.id.page_hold_target() {
@@ -967,6 +1261,7 @@ impl TouchRouter {
                 if client.cursor_carrying {
                     out.push(TouchAction::PlaceActionSlot(layout::CONTEXT_MAIN_ACTION_SLOT));
                 } else {
+                    self.aoe_armed_source = Some(bf.id);
                     out.push(TouchAction::TriggerContextMain);
                 }
             }
@@ -975,6 +1270,7 @@ impl TouchRouter {
                     if client.cursor_carrying {
                         out.push(TouchAction::PlaceActionSlot(slot));
                     } else {
+                        self.aoe_armed_source = Some(bf.id);
                         out.push(TouchAction::UseActionSlot(slot));
                     }
                 }
@@ -983,6 +1279,7 @@ impl TouchRouter {
                 out.push(TouchAction::SelectPet);
             }
             HudButtonId::PetSlot(idx) if idx < 10 => {
+                self.aoe_armed_source = Some(bf.id);
                 out.push(TouchAction::CastPetSlot(idx + 1));
             }
             HudButtonId::ChatExpand => {
@@ -1244,6 +1541,17 @@ fn in_autorun_sector(delta: Point, radius: f32) -> bool {
     angle_deg <= AUTORUN_HALF_ANGLE_DEG
 }
 
+fn aoe_aim_point(finger: Point, scale: f32) -> Point {
+    Point::new(
+        finger.x,
+        (finger.y - AOE_FINGER_OFFSET_Y_BASE * scale).max(4.0),
+    )
+}
+
+fn in_aoe_cancel_zone(pos: Point, lay: &HudLayout) -> bool {
+    pos.distance(lay.aoe_cancel_center) <= lay.aoe_cancel_radius * AOE_CANCEL_HIT_SCALE
+}
+
 fn two_finger_dist(fingers: &HashMap<u64, Point>) -> Option<f32> {
     let mut it = fingers.values();
     let a = *it.next()?;
@@ -1312,5 +1620,58 @@ mod tests {
         assert_eq!(r.hud_mode(snap), HudMode::InWorld);
         let lay_drag = r.compute_layout(1600.0, 900.0, snap);
         assert!(lay_drag.buttons.iter().any(|b| matches!(b.id, HudButtonId::ActionArcSlot(_))));
+    }
+
+    #[test]
+    fn aoe_drag_from_slot_previews_and_cancels_in_red_zone() {
+        let mut r = TouchRouter::default();
+        r.action_slot_aoe[0] = true;
+        let mut out = Vec::new();
+        let mut snap = world_snap();
+        snap.has_target = true;
+        let lay = r.compute_layout(1600.0, 900.0, snap);
+        let slot0 = lay
+            .buttons
+            .iter()
+            .find(|b| b.id == HudButtonId::ActionArcSlot(0))
+            .expect("arc slot 0")
+            .center;
+
+        r.on_touch(TouchEventPhase::Started, 7, slot0, 1.00, 1600.0, 900.0, snap, &mut out);
+        assert!(out.is_empty());
+
+        // 滑出超过 12px → 激活技能并开始预览
+        let aim = Point::new(820.0, 480.0);
+        r.on_touch(TouchEventPhase::Moved, 7, aim, 1.04, 1600.0, 900.0, snap, &mut out);
+        assert!(out.iter().any(|a| matches!(a, TouchAction::UseActionSlot(1))));
+        assert!(out.iter().any(|a| matches!(a, TouchAction::AoePreviewMove(_))));
+        assert!(r.aoe_aim_visual(1600.0, 900.0, snap).active);
+
+        // 划入右上红色取消圆叉并松手 → 取消释放而非提交
+        out.clear();
+        snap.ground_targeting = true;
+        r.on_touch(TouchEventPhase::Moved, 7, lay.aoe_cancel_center, 1.08, 1600.0, 900.0, snap, &mut out);
+        assert!(out.iter().any(|a| matches!(a, TouchAction::AoeCancelHover(true))));
+        assert!(r.aoe_aim_visual(1600.0, 900.0, snap).hovering_cancel);
+
+        out.clear();
+        r.on_touch(TouchEventPhase::Ended, 7, lay.aoe_cancel_center, 1.10, 1600.0, 900.0, snap, &mut out);
+        assert!(out.iter().any(|a| matches!(a, TouchAction::AoeCancel)));
+        assert!(!out.iter().any(|a| matches!(a, TouchAction::AoeCommit(_))));
+    }
+
+    #[test]
+    fn aoe_armed_free_drag_commits_without_right_click() {
+        let mut r = TouchRouter::default();
+        let mut out = Vec::new();
+        let mut snap = world_snap();
+        snap.ground_targeting = true;
+
+        r.on_touch(TouchEventPhase::Started, 9, Point::new(760.0, 520.0), 2.00, 1600.0, 900.0, snap, &mut out);
+        r.on_touch(TouchEventPhase::Moved, 9, Point::new(820.0, 460.0), 2.04, 1600.0, 900.0, snap, &mut out);
+        r.on_touch(TouchEventPhase::Ended, 9, Point::new(820.0, 460.0), 2.08, 1600.0, 900.0, snap, &mut out);
+
+        assert!(out.iter().any(|a| matches!(a, TouchAction::AoeCommit(_))));
+        assert!(!out.iter().any(|a| matches!(a, TouchAction::MouseDown(MouseBtn::Right))));
     }
 }

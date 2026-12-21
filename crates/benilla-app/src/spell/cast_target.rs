@@ -618,6 +618,18 @@ pub(crate) fn cast_target_mask(def: &SpellDisplay) -> u32 {
     word
 }
 
+/// 判断法术是否属于地面位置指向性 AOE（会进入 `TargetingWants::Location` 地面法阵瞄准）。
+pub(crate) fn is_ground_target_spell(def: &SpellDisplay) -> bool {
+    let word = cast_target_mask(def);
+    if word == 0 {
+        return false;
+    }
+    if def.implicit_target_a1 == 16 {
+        return true;
+    }
+    word & LOCATION_BITS != 0 && word & UNIT_BITS == 0
+}
+
 /// The target bind's unit branch past the gates: clear every flag-word bit the candidate satisfies.
 ///
 /// The assist bit asks the assist check: selectable, friendly or better, and an NPC's owner (or the

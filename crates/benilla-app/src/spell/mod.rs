@@ -45,14 +45,17 @@ pub(crate) use inflight::{
     AutoRepeatActive, PendingCast, PendingRecord, QueuedMeleeSpell, SelfCancel,
     SPELL_INTERRUPT_MOVEMENT,
 };
-pub(crate) use mods::{SpellModifiers, OP_CAST_TIME, OP_COST, OP_DURATION, OP_GCD, OP_RADIUS};
+pub(crate) use mods::{
+    SpellModifiers, OP_CAST_TIME, OP_COST, OP_DURATION, OP_GCD, OP_RADIUS, OP_RANGE,
+};
 #[cfg(test)]
-pub(crate) use mods::{OP_COOLDOWN, OP_RANGE};
+pub(crate) use mods::OP_COOLDOWN;
 pub(crate) use range_check::{range_check, RangeFacts};
 pub(crate) use range_units::{RangeUnits, DEFAULT_REACH};
 // `TargetingWants` is exported for the ground reticle, which draws for the location word alone.
 pub(crate) use targeting::{
-    ground_cast_radius, CorpsePick, PicksSelf, ScriptCursor, SpellTargeting, TargetingWants,
+    commit_ground_cast_mobile, ground_cast_radius, CorpsePick, PicksSelf, ScriptCursor,
+    SpellTargeting, TargetingWants,
 };
 
 /// A script cast's inputs, the cast tail the action bar uses, for the spellbook's and the stance

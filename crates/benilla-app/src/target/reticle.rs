@@ -18,7 +18,9 @@
 //! The reference's second pass also projects onto liquid (flags `0x0f0000`); the decal surfaces
 //! have no liquid yet, so the reticle vanishes over water.
 
+use bevy::asset::RenderAssetUsages;
 use bevy::prelude::*;
+use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
 
 use crate::net::{ObjectStore, SelfPlayer};
 use crate::spell::{ground_cast_radius, SpellTargeting, TargetingWants};
@@ -32,12 +34,15 @@ use benilla_world::view::WorldCamera;
 const RETICLE_DEFAULT_RADIUS: f32 = 1.388_889;
 /// The box's vertical half-height, fixed, not radius-scaled like the ring's.
 const RETICLE_VERT: f32 = 2.0;
+/// 移动端最大施法射程边界细环垂直包络（略宽以适应上下坡地形）。
+const RANGE_RING_VERT: f32 = 4.0;
 
-/// The two state textures; the draw waits until they are loaded.
+/// The two state textures plus mobile max-range boundary ring; the draw waits until they are loaded.
 #[derive(Resource)]
 pub(super) struct ReticleAssets {
     acceptable: Handle<Image>,
     unacceptable: Handle<Image>,
+    range_ring: Option<Handle<Image>>,
 }
 
 /// The reticle: its projection, cached against a key and pushed onto the effect stream each frame.
@@ -47,6 +52,10 @@ pub(super) struct ReticleState {
     key: ReticleKey,
     acceptable: bool,
     shown: bool,
+    /// 移动端角色脚下的最大施法射程边界细环顶点缓存（角色静止时零重建）。
+    range_verts: Vec<EffectVertex>,
+    range_key: ReticleKey,
+    range_shown: bool,
 }
 
 /// The projection's rebuild inputs: a still cursor costs one compare.
@@ -89,12 +98,65 @@ pub(crate) fn store_cell(world: &mut World, to: ReticleCell) {
     }
 }
 
-pub(super) fn setup_reticle(mut commands: Commands, asset_server: Res<AssetServer>) {
+/// 程序化生成 256×256 高清抗锯齿最大施法射程边界细环贴图（纯白像素 + 平滑边缘透明度，着色由顶点色控制）。
+fn make_range_ring_image() -> Image {
+    let size = 256u32;
+    let mut pixels = vec![0u8; (size * size * 4) as usize];
+    let center = (size as f32) * 0.5;
+    let outer_r = center - 3.0;
+    let line_inner = outer_r - 3.4;
+    let glow_inner = outer_r - 13.0;
+
+    for y in 0..size {
+        for x in 0..size {
+            let dx = (x as f32 + 0.5) - center;
+            let dy = (y as f32 + 0.5) - center;
+            let dist = (dx * dx + dy * dy).sqrt();
+            if dist > outer_r + 1.5 || dist < glow_inner {
+                continue;
+            }
+            let outer_cov = (outer_r + 0.9 - dist).clamp(0.0, 1.0);
+            let alpha = if dist >= line_inner {
+                let in_cov = ((dist - line_inner) / 1.4).clamp(0.0, 1.0);
+                (0.32 + 0.68 * in_cov) * outer_cov
+            } else {
+                let t = ((dist - glow_inner) / (line_inner - glow_inner)).clamp(0.0, 1.0);
+                t * t * 0.28
+            };
+            let idx = ((y * size + x) * 4) as usize;
+            pixels[idx] = 255;
+            pixels[idx + 1] = 255;
+            pixels[idx + 2] = 255;
+            pixels[idx + 3] = (alpha.clamp(0.0, 1.0) * 255.0).round() as u8;
+        }
+    }
+
+    Image::new(
+        Extent3d {
+            width: size,
+            height: size,
+            depth_or_array_layers: 1,
+        },
+        TextureDimension::D2,
+        pixels,
+        TextureFormat::Rgba8UnormSrgb,
+        RenderAssetUsages::default(),
+    )
+}
+
+pub(super) fn setup_reticle(
+    mut commands: Commands,
+    asset_server: Res<AssetServer>,
+    mut images: Option<ResMut<Assets<Image>>>,
+) {
     commands.insert_resource(ReticleAssets {
         acceptable: asset_server
             .load::<Image>("mpq://interface/spellshadow/spell-shadow-acceptable.blp"),
         unacceptable: asset_server
             .load::<Image>("mpq://interface/spellshadow/spell-shadow-unacceptable.blp"),
+        range_ring: images
+            .as_deref_mut()
+            .map(|imgs| imgs.add(make_range_ring_image())),
     });
     commands.init_resource::<ReticleState>();
 }
@@ -114,24 +176,92 @@ pub(super) fn update_reticle(
     occlusion: Res<PickOcclusion>,
     spells: Option<Res<Spells>>,
     spell_mods: Res<crate::spell::SpellModifiers>,
+    mobile_hud: Option<Res<crate::mobile_hud::MobileHudSnapshot>>,
     self_store: Query<&ObjectStore, With<SelfPlayer>>,
+    self_tf: Query<&Transform, With<SelfPlayer>>,
     decals: WorldDecal,
     mut state: ResMut<ReticleState>,
 ) {
     let state = &mut *state;
-    let (Some(spell_id), Some(point), true) = (
-        targeting.spell_for(TargetingWants::Location),
-        occlusion.ground_point(),
-        cell.draws(),
-    ) else {
-        // Not targeting, a word that wants no location, no world hit, or a cell left at "not
-        // drawn" (a frame holds the mouse focus, or the point is far): nothing is drawn.
+    let mobile_mode = mobile_hud.is_some();
+    let cancel_hover = mobile_hud
+        .as_deref()
+        .is_some_and(|m| m.aoe_aim_cancel_hover);
+    let Some(spell_id) = targeting.spell_for(TargetingWants::Location) else {
+        state.shown = false;
+        state.range_shown = false;
+        return;
+    };
+    if cancel_hover {
+        state.shown = false;
+        state.range_shown = false;
+        return;
+    }
+
+    // 移动端 AOE 瞄准期：在角色脚下投影极淡的最大施法射程边界细环（含射程天赋加成）。
+    if mobile_mode {
+        let max_range = spells
+            .as_deref()
+            .and_then(|s| {
+                let def = s.catalog.get(spell_id)?;
+                let row = s.ranges.get(def.range_index)?;
+                let base = row.max.max(row.friendly_max);
+                Some(spell_mods.apply_float(def, crate::spell::OP_RANGE, base))
+            })
+            .unwrap_or(0.0);
+        if max_range.is_finite() && (2.0..=120.0).contains(&max_range) {
+            if let Ok(me_tf) = self_tf.single() {
+                let p = me_tf.translation;
+                let center = Vec3::new(
+                    (p.x * 10.0).round() * 0.1,
+                    (p.y * 10.0).round() * 0.1,
+                    (p.z * 10.0).round() * 0.1,
+                );
+                let rkey = ReticleKey {
+                    center,
+                    radius: max_range,
+                    surfaces: decals.receiver_count(),
+                };
+                if !(state.range_shown && rkey == state.range_key) {
+                    state.range_verts.clear();
+                    state.range_key = rkey;
+                    let frame = DecalFrame {
+                        center,
+                        sin: 0.0,
+                        cos: 1.0,
+                        min_x: -max_range,
+                        max_x: max_range,
+                        min_z: -max_range,
+                        max_z: max_range,
+                        min_y: -RANGE_RING_VERT,
+                        max_y: RANGE_RING_VERT,
+                    };
+                    decals.project(
+                        &mut state.range_verts,
+                        &frame,
+                        |q| ((RANGE_RING_VERT - q.y.abs()) / RANGE_RING_VERT).clamp(0.0, 1.0),
+                        |x, z| frame.rect_uv(x, z),
+                    );
+                }
+                state.range_shown = !state.range_verts.is_empty();
+            } else {
+                state.range_shown = false;
+            }
+        } else {
+            state.range_shown = false;
+        }
+    } else {
+        state.range_shown = false;
+    }
+
+    let (Some(point), true) = (occlusion.ground_point(), cell.draws()) else {
+        // No world hit, or a cell left at "not drawn" (a frame holds the mouse focus, or the point is far): nothing is drawn.
         state.shown = false;
         return;
     };
     let acceptable = *cell == ReticleCell::InRange;
-    // Out of range forces radius 0.0, which draws at the default.
-    let radius = if acceptable {
+    // 桌面 3.3.5a 原版超距回退 1.389 码；移动端保持法术真实 AOE 半径渲染大红圈，超距覆盖面积一目了然。
+    let radius = if acceptable || mobile_mode {
         let level = self_store
             .single()
             .ok()
@@ -198,6 +328,7 @@ pub(super) fn push_reticle(
     assets: Option<Res<ReticleAssets>>,
     state: Option<Res<ReticleState>>,
     cell: Option<Res<ReticleCell>>,
+    mobile_hud: Option<Res<crate::mobile_hud::MobileHudSnapshot>>,
     cam: Query<Entity, With<WorldCamera>>,
     mut draw: benilla_world::particles::buffer::WorldEffectDraw,
 ) {
@@ -205,6 +336,30 @@ pub(super) fn push_reticle(
         return;
     };
     let Ok(cam) = cam.single() else { return };
+    if mobile_hud
+        .as_deref()
+        .is_some_and(|m| m.aoe_aim_cancel_hover)
+    {
+        return;
+    }
+    // 先绘制角色脚下淡金色最大施法射程边界细环（仅移动端 AOE 瞄准期激活）。
+    if state.range_shown && !state.range_verts.is_empty() {
+        if let Some(ref ring_tex) = assets.range_ring {
+            let mut rbatch = draw
+                .batch(cam, ring_tex.id())
+                .anchored(state.range_key.center)
+                .rung(
+                    benilla_world::sky_order::Rung::RETICLE,
+                    benilla_world::sky_order::Rung::DECAL_RASTER,
+                );
+            rbatch.extend(state.range_verts.iter().map(|v| EffectVertex {
+                pos: v.pos,
+                uv: v.uv,
+                color: [0.95, 0.88, 0.56, v.color[3] * 0.46],
+            }));
+            rbatch.tris();
+        }
+    }
     // The cell is read at the draw (`0x4f9122`): the exit's store behind this frame's pass
     // (`0x4f5c67`) draws nothing.
     if !drawn(&state, cell.as_deref().copied().unwrap_or_default()) {

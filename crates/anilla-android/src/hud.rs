@@ -69,6 +69,8 @@ enum HudElement {
     ActionCdSweep(HudButtonId),
     /// 动作槽（含大圆槽 67）居中冷却倒计时粗体数字。
     ActionCdText(HudButtonId),
+    /// AOE 滑动瞄准中当前激活源技能的外侧金色高亮光环。
+    AoeSourceGlow,
 }
 
 /// 3.3.5a MPQ BLP 纹理圆切 UV 裁剪预设。
@@ -132,6 +134,9 @@ struct HudArtBank {
     jump_icon: Handle<Image>,
     ring_oor: Handle<Image>,
     ring_oom: Handle<Image>,
+    aoe_cancel_idle: Handle<Image>,
+    aoe_cancel_hover: Handle<Image>,
+    aoe_source_glow: Handle<Image>,
     cd_sweeps: Vec<Handle<Image>>,
     cd_labels: HashMap<(String, bool), Handle<Image>>,
     static_buttons: HashMap<HudButtonId, Handle<Image>>,
@@ -246,6 +251,9 @@ fn spawn_hud(
     bank.jump_icon = images.add(hud_art::make_jump_icon_image());
     bank.ring_oor = images.add(hud_art::make_status_ring_image(1.0, 0.22, 0.20));
     bank.ring_oom = images.add(hud_art::make_status_ring_image(0.24, 0.56, 1.0));
+    bank.aoe_cancel_idle = images.add(hud_art::make_aoe_cancel_image(false));
+    bank.aoe_cancel_hover = images.add(hud_art::make_aoe_cancel_image(true));
+    bank.aoe_source_glow = images.add(hud_art::make_aoe_source_glow_image());
     bank.cd_sweeps = (1..=CD_SWEEP_STEPS)
         .map(|s| images.add(hud_art::make_cd_sweep_image(s as u32, CD_SWEEP_STEPS as u32)))
         .collect();
@@ -314,6 +322,11 @@ fn spawn_hud(
         bank.edit_resize_handle.clone(),
         33.0,
     );
+    spawn_el(
+        HudElement::AoeSourceGlow,
+        bank.aoe_source_glow.clone(),
+        12.0,
+    );
 
     // 预生成全部 HUD 按钮实体。
     for id in HudButtonId::all() {
@@ -326,6 +339,7 @@ fn spawn_hud(
             HudButtonId::ChatExpand => bank.chevron_up.clone(),
             HudButtonId::ChatType => bank.chat_bubble.clone(),
             HudButtonId::ChatVoice => bank.speaker_idle.clone(),
+            HudButtonId::AoeCancel => bank.aoe_cancel_idle.clone(),
             _ => bank
                 .static_buttons
                 .get(&id)
@@ -334,6 +348,8 @@ fn spawn_hud(
         };
         let z = if id.is_edit_toolbar() {
             34.0
+        } else if matches!(id, HudButtonId::AoeCancel) {
+            24.0
         } else if id.is_radial() {
             21.0
         } else if matches!(id, HudButtonId::PetSlot(0 | 1)) {
@@ -448,7 +464,15 @@ fn push_underlay_centered(
 }
 
 fn is_top_overlay_button(id: HudButtonId) -> bool {
-    id.is_radial() || id.is_edit_toolbar() || matches!(id, HudButtonId::CinematicEsc)
+    id.is_radial()
+        || id.is_edit_toolbar()
+        || matches!(id, HudButtonId::CinematicEsc | HudButtonId::AoeCancel)
+}
+
+/// AOE 滑动瞄准期对非当前技能与常规按钮施加幽灵虚化暗淡（降亮度 + 25% 透明度）。
+fn dim_for_aoe(c: Color) -> Color {
+    let s = c.to_srgba();
+    Color::srgba(s.red * 0.62, s.green * 0.62, s.blue * 0.66, s.alpha * 0.25)
 }
 
 #[inline]
@@ -488,6 +512,9 @@ struct HudVisualKey {
     stick_ky: u32,
     stick_charge_pct: u16,
     cd_tick: u32,
+    aoe_active: bool,
+    aoe_hover_cancel: bool,
+    aoe_source: Option<HudButtonId>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -538,11 +565,14 @@ fn sync_hud_visuals(
         ui_scrollable: false,
         ui_direct_drag: false,
         ui_draggable: false,
+        ground_targeting: hs.is_some_and(|s| s.ground_targeting_active),
+        ground_out_of_range: hs.is_some_and(|s| s.ground_targeting_out_of_range),
     };
 
     let mode = bridge.router.hud_mode(snap);
     let pressed = bridge.router.pressed_buttons();
     let stick = bridge.router.stick_visual(w, h, snap);
+    let aoe = bridge.router.aoe_aim_visual(w, h, snap);
     let active_page = bridge.router.active_bar_page();
     let hud_hidden = bridge.router.is_hud_hidden();
     let is_edit = bridge.router.is_edit_mode();
@@ -575,7 +605,9 @@ fn sync_hud_visuals(
         | (u16::from(snap.cursor_carrying) << 7)
         | (u16::from(snap.has_pet) << 8)
         | (u16::from(snap.in_cinematic) << 9)
-        | (u16::from(snap.modal_panel_open) << 10);
+        | (u16::from(snap.modal_panel_open) << 10)
+        | (u16::from(snap.ground_targeting) << 11)
+        | (u16::from(snap.ground_out_of_range) << 12);
     let stick_flags = u8::from(stick.visible)
         | (u8::from(stick.dragging) << 1)
         | (u8::from(stick.autorun_active) << 2)
@@ -602,6 +634,9 @@ fn sync_hud_visuals(
         stick_ky: stick.knob.y.to_bits(),
         stick_charge_pct: (stick.autorun_charge.clamp(0.0, 1.0) * 100.0) as u16,
         cd_tick,
+        aoe_active: aoe.active,
+        aoe_hover_cancel: aoe.hovering_cancel,
+        aoe_source: aoe.source_button,
     };
 
     // 状态指纹与按键集合均未变化且非编辑拖动时，跳过整轮 ~90 个 HUD 实体重算与排序（零分配、不触发 Bevy Changed）。
@@ -641,17 +676,18 @@ fn sync_hud_visuals(
             HudElement::ChatPanel => {
                 set_vis(&mut vis, Visibility::Hidden);
                 if show_world_chrome {
+                    let base = Color::srgba(
+                        1.0,
+                        1.0,
+                        1.0,
+                        if bridge.router.chat_expanded { 0.92 } else { 0.72 },
+                    );
                     push_underlay_rect(
                         &mut *scratch,
                         lay.chat_rect,
                         100,
                         bank.chat_panel.clone(),
-                        Color::srgba(
-                            1.0,
-                            1.0,
-                            1.0,
-                            if bridge.router.chat_expanded { 0.92 } else { 0.72 },
-                        ),
+                        if aoe.active { dim_for_aoe(base) } else { base },
                     );
                 }
             }
@@ -663,7 +699,7 @@ fn sync_hud_visuals(
                         lay.xp_bar_rect,
                         200,
                         bank.xp_bar_bg.clone(),
-                        Color::WHITE,
+                        if aoe.active { dim_for_aoe(Color::WHITE) } else { Color::WHITE },
                     );
                 }
             }
@@ -691,7 +727,7 @@ fn sync_hud_visuals(
                         fill_rect,
                         250,
                         bank.white_px.clone(),
-                        color,
+                        if aoe.active { dim_for_aoe(color) } else { color },
                     );
                 }
             }
@@ -844,14 +880,55 @@ fn sync_hud_visuals(
                     set_vis(&mut vis, Visibility::Hidden);
                 }
             }
+            HudElement::AoeSourceGlow => {
+                set_vis(&mut vis, Visibility::Hidden);
+                if aoe.active {
+                    if let Some(src_id) = aoe.source_button {
+                        if let Some(spec) = lay.buttons.iter().find(|b| b.id == src_id) {
+                            push_underlay_centered(
+                                &mut *scratch,
+                                spec.center,
+                                Vec2::splat(spec.radius * 2.42),
+                                1240,
+                                bank.aoe_source_glow.clone(),
+                                Color::srgba(1.0, 0.94, 0.62, 0.96),
+                            );
+                        }
+                    }
+                }
+            }
             HudElement::Button(id) => {
                 let Some(spec) = lay.buttons.iter().find(|b| b.id == id) else {
                     set_vis(&mut vis, Visibility::Hidden);
                     continue;
                 };
 
+                if matches!(id, HudButtonId::AoeCancel) {
+                    any_visible = true;
+                    set_vis(&mut vis, Visibility::Visible);
+                    let hovered = aoe.active && aoe.hovering_cancel;
+                    let scale = if hovered { 1.22 } else { 1.0 };
+                    sprite.image = if hovered {
+                        bank.aoe_cancel_hover.clone()
+                    } else {
+                        bank.aoe_cancel_idle.clone()
+                    };
+                    sprite.color = if hovered {
+                        Color::WHITE
+                    } else if is_edit {
+                        Color::srgba(1.0, 1.0, 1.0, 0.88)
+                    } else {
+                        Color::srgba(1.0, 1.0, 1.0, 0.96)
+                    };
+                    // 纹理本体红圈半径占画布 60/80，渲染边长按 2.55×radius 映射使红圈精准对齐触控半径且外发光完整展示。
+                    sprite.custom_size = Some(Vec2::splat(spec.radius * 2.55 * scale));
+                    tf.translation = screen_to_cam2d(spec.center, w, h, if is_edit { 31.0 } else { 24.0 });
+                    continue;
+                }
+
                 let is_pressed = pressed.contains(&id);
-                let (tex, tint) = resolve_button_visual(
+                let is_aoe_source = aoe.active && aoe.source_button == Some(id);
+                let (tex, mut tint) = resolve_button_visual(
                     id,
                     spec,
                     is_pressed,
@@ -867,7 +944,20 @@ fn sync_hud_visuals(
                     assets.as_deref_mut(),
                     &mut images,
                 );
-                let scale = if is_pressed { 0.90 } else { 1.0 };
+                if aoe.active {
+                    if is_aoe_source {
+                        tint = Color::srgba(1.18, 1.12, 0.96, 1.0);
+                    } else if !is_top_overlay_button(id) {
+                        tint = dim_for_aoe(tint);
+                    }
+                }
+                let scale = if is_aoe_source {
+                    1.08
+                } else if is_pressed {
+                    0.90
+                } else {
+                    1.0
+                };
                 let btn_size = Vec2::splat(spec.radius * 2.0 * scale);
 
                 if is_top_overlay_button(id) {
@@ -880,7 +970,9 @@ fn sync_hud_visuals(
                     tf.translation = screen_to_cam2d(spec.center, w, h, z);
                 } else {
                     set_vis(&mut vis, Visibility::Hidden);
-                    let z_key = if matches!(id, HudButtonId::PetSlot(0 | 1)) {
+                    let z_key = if is_aoe_source {
+                        1260
+                    } else if matches!(id, HudButtonId::PetSlot(0 | 1)) {
                         1300
                     } else if matches!(id, HudButtonId::ContextMain) {
                         1100
@@ -906,11 +998,25 @@ fn sync_hud_visuals(
                     } else {
                         bank.ring_oom.clone()
                     };
-                    let scale = if pressed.contains(&id) { 0.90 } else { 1.0 };
-                    let z_key = if matches!(id, HudButtonId::ContextMain) {
+                    let is_aoe_source = aoe.active && aoe.source_button == Some(id);
+                    let scale = if is_aoe_source {
+                        1.08
+                    } else if pressed.contains(&id) {
+                        0.90
+                    } else {
+                        1.0
+                    };
+                    let z_key = if is_aoe_source {
+                        1270
+                    } else if matches!(id, HudButtonId::ContextMain) {
                         1120
                     } else {
                         1020
+                    };
+                    let col = if aoe.active && !is_aoe_source {
+                        dim_for_aoe(Color::WHITE)
+                    } else {
+                        Color::WHITE
                     };
                     push_underlay_centered(
                         &mut *scratch,
@@ -918,7 +1024,7 @@ fn sync_hud_visuals(
                         Vec2::splat(spec.radius * 2.0 * scale),
                         z_key,
                         img,
-                        Color::WHITE,
+                        col,
                     );
                 }
             }
@@ -937,11 +1043,25 @@ fn sync_hud_visuals(
                     let idx = ((frac * (CD_SWEEP_STEPS as f32)).ceil() as usize)
                         .clamp(1, bank.cd_sweeps.len())
                         - 1;
-                    let scale = if pressed.contains(&id) { 0.90 } else { 1.0 };
-                    let z_key = if matches!(id, HudButtonId::ContextMain) {
+                    let is_aoe_source = aoe.active && aoe.source_button == Some(id);
+                    let scale = if is_aoe_source {
+                        1.08
+                    } else if pressed.contains(&id) {
+                        0.90
+                    } else {
+                        1.0
+                    };
+                    let z_key = if is_aoe_source {
+                        1275
+                    } else if matches!(id, HudButtonId::ContextMain) {
                         1135
                     } else {
                         1035
+                    };
+                    let col = if aoe.active && !is_aoe_source {
+                        dim_for_aoe(Color::WHITE)
+                    } else {
+                        Color::WHITE
                     };
                     push_underlay_centered(
                         &mut *scratch,
@@ -949,7 +1069,7 @@ fn sync_hud_visuals(
                         Vec2::splat(spec.radius * 2.0 * scale),
                         z_key,
                         bank.cd_sweeps[idx].clone(),
-                        Color::WHITE,
+                        col,
                     );
                 }
             }
@@ -967,11 +1087,25 @@ fn sync_hud_visuals(
                 if sd.cd_duration > 1.55 && live_rem > 0.05 {
                     let (label, urgent) = format_cd_label(live_rem);
                     let img = bank.resolve_cd_label(&label, urgent, &mut images);
-                    let scale = if pressed.contains(&id) { 0.90 } else { 1.0 };
-                    let z_key = if matches!(id, HudButtonId::ContextMain) {
+                    let is_aoe_source = aoe.active && aoe.source_button == Some(id);
+                    let scale = if is_aoe_source {
+                        1.08
+                    } else if pressed.contains(&id) {
+                        0.90
+                    } else {
+                        1.0
+                    };
+                    let z_key = if is_aoe_source {
+                        1280
+                    } else if matches!(id, HudButtonId::ContextMain) {
                         1160
                     } else {
                         1060
+                    };
+                    let col = if aoe.active && !is_aoe_source {
+                        dim_for_aoe(Color::WHITE)
+                    } else {
+                        Color::WHITE
                     };
                     push_underlay_centered(
                         &mut *scratch,
@@ -979,7 +1113,7 @@ fn sync_hud_visuals(
                         Vec2::splat(spec.radius * 1.62 * scale),
                         z_key,
                         img,
-                        Color::WHITE,
+                        col,
                     );
                 }
             }

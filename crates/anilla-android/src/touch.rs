@@ -12,8 +12,8 @@ use anilla_core::{
     TouchEventPhase, TouchRouter,
 };
 use benilla_app::{
-    MobileClientState, MobileHudSnapshot, MobileUiQueue, StockBoxInfo, StockFrameLayout,
-    StockUiProbe, SynthBindings,
+    MobileClientState, MobileContextKind, MobileHudSnapshot, MobileUiQueue, StockBoxInfo,
+    StockFrameLayout, StockUiProbe, SynthBindings,
 };
 use bevy::input::mouse::{MouseButtonInput, MouseMotion, MouseScrollUnit, MouseWheel};
 use bevy::input::touch::{TouchInput, TouchPhase};
@@ -88,6 +88,10 @@ pub(crate) struct TouchBridge {
     right_held: bool,
     was_in_world: bool,
     last_win_size: (f32, f32),
+    /// 延迟 1 帧再提交 AOE 落点，确保 `WorldPick` 与 `drive_targeting_cursor` 先按松手最终坐标完成一次精确地形射线与射程判定。
+    pending_aoe_commit_frames: u8,
+    /// AOE 高清中文提示胶囊差量指纹 `(mode, cx, cy, cr, hover)`，状态不变时零 Lua 推送。
+    last_aoe_hint: (u8, i32, i32, i32, bool),
 }
 
 fn hud_layout_file() -> Option<PathBuf> {
@@ -182,7 +186,14 @@ fn drive_touch_bridge(
     let win_h = window.height();
 
     let m = mobile.as_deref().copied().unwrap_or_default();
-    let (has_target, cursor_carrying, has_pet, modal_panel_open) = hud_snap
+    let (
+        has_target,
+        cursor_carrying,
+        has_pet,
+        modal_panel_open,
+        ground_targeting,
+        ground_out_of_range,
+    ) = hud_snap
         .as_deref()
         .map(|s| {
             (
@@ -190,9 +201,11 @@ fn drive_touch_bridge(
                 s.cursor_carrying,
                 s.has_pet,
                 s.modal_panel_open,
+                s.ground_targeting_active,
+                s.ground_targeting_out_of_range,
             )
         })
-        .unwrap_or((false, false, false, false));
+        .unwrap_or((false, false, false, false, false, false));
 
     let snap = ClientSnapshot {
         in_world: m.in_world,
@@ -209,21 +222,44 @@ fn drive_touch_bridge(
         ui_scrollable: false,
         ui_direct_drag: false,
         ui_draggable: false,
+        ground_targeting,
+        ground_out_of_range,
     };
 
     let mut actions = Vec::new();
 
-    // 1. 消费 ESC 菜单「编辑 HUD」触发请求，并同步镜头灵敏度 / 滑动触发距离设置。
+    // 1. 消费 ESC 菜单「编辑 HUD」触发请求，并同步镜头设置与动作条/宠物槽地面 AOE 标志。
     if let Some(hs) = hud_snap.as_deref_mut() {
         bridge.router.cam_sens_x = hs.settings.cam_sens_x;
         bridge.router.cam_sens_y = hs.settings.cam_sens_y;
         bridge.router.cam_slop_px = hs.settings.cam_slop_px;
         bridge.router.cam_invert_y = hs.settings.cam_invert_y;
+        for (i, dst) in bridge.router.action_slot_aoe.iter_mut().enumerate() {
+            let mut is_aoe = hs.action_slots.get(i).is_some_and(|s| s.is_ground_aoe);
+            // 大圆专属槽 67 仅在普通战斗/攻击态下支持直接按住滑 AOE（交互 NPC/拾取时保持情境交互）。
+            if i == 66 && hs.context_kind != MobileContextKind::Attack {
+                is_aoe = false;
+            }
+            *dst = is_aoe;
+        }
+        for (i, dst) in bridge.router.pet_slot_aoe.iter_mut().enumerate() {
+            *dst = hs.pet_slots.get(i).is_some_and(|s| s.is_ground_aoe);
+        }
         if hs.edit_hud_requested {
             hs.edit_hud_requested = false;
             bridge.router.enter_edit_mode(&mut actions);
             if let Some(q) = ui_queue.as_deref_mut() {
                 q.set_edit_mode_visual(true);
+            }
+        }
+    }
+
+    // 1b. 若上一帧松手请求了 AOE 落点提交，本帧 `WorldPick` 已按最新最终坐标完成地形射线与射程判定，立即提交！
+    if bridge.pending_aoe_commit_frames > 0 {
+        bridge.pending_aoe_commit_frames -= 1;
+        if bridge.pending_aoe_commit_frames == 0 {
+            if let Some(q) = ui_queue.as_deref_mut() {
+                q.commit_ground_aoe();
             }
         }
     }
@@ -390,7 +426,76 @@ fn drive_touch_bridge(
             TouchAction::MouseWheel(y) => {
                 bridge.queue.push_back(MouseOp::Wheel(y));
             }
+            TouchAction::AoePreviewMove(p) => {
+                if let Some(hs) = hud_snap.as_deref_mut() {
+                    hs.aoe_aim_dragging = true;
+                    hs.aoe_aim_screen_pos = Some(Vec2::new(p.x, p.y));
+                }
+            }
+            TouchAction::AoeCancelHover(hover) => {
+                if let Some(hs) = hud_snap.as_deref_mut() {
+                    if hs.aoe_aim_cancel_hover != hover {
+                        hs.aoe_aim_cancel_hover = hover;
+                        hs.hud_revision = hs.hud_revision.wrapping_add(1);
+                    }
+                }
+            }
+            TouchAction::AoeCommit(p) => {
+                if let Some(hs) = hud_snap.as_deref_mut() {
+                    hs.aoe_aim_dragging = true;
+                    hs.aoe_aim_cancel_hover = false;
+                    hs.aoe_aim_screen_pos = Some(Vec2::new(p.x, p.y));
+                }
+                // 延迟 1 帧提交：确保本帧 `WorldPick` 先用松手最终坐标完成地形射线与射程判定，零错位。
+                bridge.pending_aoe_commit_frames = 1;
+            }
+            TouchAction::AoeCancel => {
+                bridge.pending_aoe_commit_frames = 0;
+                if let Some(hs) = hud_snap.as_deref_mut() {
+                    hs.aoe_aim_dragging = false;
+                    hs.aoe_aim_cancel_hover = false;
+                    hs.aoe_aim_screen_pos = None;
+                }
+                if let Some(q) = ui_queue.as_deref_mut() {
+                    q.cancel_spell_targeting();
+                }
+            }
         }
+    }
+
+    // 6b. 差量同步 AOE 高清中文提示胶囊（顶部「滑动瞄准落点 · 松手释放 / 超出施法范围」+ 红叉下方「划入取消 / 松手取消」）。
+    if live_world {
+        let aoe_vis = bridge.router.aoe_aim_visual(win_w, win_h, snap);
+        let hint_mode = if !aoe_vis.active {
+            0u8
+        } else if aoe_vis.out_of_range {
+            2u8
+        } else {
+            1u8
+        };
+        let key = (
+            hint_mode,
+            aoe_vis.cancel_center.x.round() as i32,
+            aoe_vis.cancel_center.y.round() as i32,
+            aoe_vis.cancel_radius.round() as i32,
+            aoe_vis.hovering_cancel,
+        );
+        if key != bridge.last_aoe_hint {
+            bridge.last_aoe_hint = key;
+            if let Some(q) = ui_queue.as_deref_mut() {
+                q.update_aoe_hint(
+                    hint_mode,
+                    aoe_vis.cancel_center.x,
+                    aoe_vis.cancel_center.y,
+                    aoe_vis.cancel_radius,
+                    aoe_vis.hovering_cancel,
+                    win_w,
+                    win_h,
+                );
+            }
+        }
+    } else if bridge.last_aoe_hint.0 != 0 {
+        bridge.last_aoe_hint = (0, 0, 0, 0, false);
     }
 
     if need_sync_stock && live_world {

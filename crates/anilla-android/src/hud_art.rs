@@ -1047,6 +1047,139 @@ pub(crate) fn make_status_ring_image(r: f32, g: f32, b: f32) -> Image {
     rgba_image(size, size, pixels)
 }
 
+/// 解析点到线段的最短欧氏距离（用于绘制高清抗锯齿白色大叉）。
+fn dist_point_to_segment(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
+    let abx = bx - ax;
+    let aby = by - ay;
+    let len_sq = abx * abx + aby * aby;
+    if len_sq <= 1e-6 {
+        return (px - ax).hypot(py - ay);
+    }
+    let t = (((px - ax) * abx + (py - ay) * aby) / len_sq).clamp(0.0, 1.0);
+    let cx = ax + abx * t;
+    let cy = ay + aby * t;
+    (px - cx).hypot(py - cy)
+}
+
+/// 生成 AOE 滑动瞄准专用「红色圆圈 + 白色大叉」取消按钮贴图（160×160 高清抗锯齿，带柔和外发光）。
+///
+/// - `hovered = false`：常态（深暗红半透明圆底 + 醒目亮红圆环 + 洁白粗叉）；
+/// - `hovered = true`：划入激活态（炽烈绯红实底 + 高亮双红环光晕 + 加粗亮白叉）。
+pub(crate) fn make_aoe_cancel_image(hovered: bool) -> Image {
+    let size = 160u32;
+    let mut pixels = vec![0u8; (size * size * 4) as usize];
+    let center = (size as f32) * 0.5;
+    // 主红圈本体半径约占纹理 70/80，外侧留白给柔和红光外溢。
+    let circle_r = if hovered { 63.0 } else { 60.0 };
+    let rim_w = if hovered { 6.2 } else { 4.8 };
+    let halo_r = circle_r + if hovered { 15.0 } else { 11.0 };
+    let x_arm = if hovered { 23.0 } else { 20.5 };
+    let x_half_w = if hovered { 5.4 } else { 4.6 };
+
+    for y in 0..size {
+        for x in 0..size {
+            let dx = (x as f32 + 0.5) - center;
+            let dy = (y as f32 + 0.5) - center;
+            let dist = dx.hypot(dy);
+            if dist > halo_r + 1.0 {
+                continue;
+            }
+
+            // 1. 柔和红光外晕（紧贴圆环外缘向外自然衰减）。
+            if dist > circle_r - 1.0 {
+                let t = (1.0 - (dist - (circle_r - 1.0)) / (halo_r - (circle_r - 1.0))).clamp(0.0, 1.0);
+                let halo_a = t * t * if hovered { 0.62 } else { 0.34 };
+                blend_pixel(&mut pixels, size, x, y, 1.0, 0.16, 0.14, halo_a);
+            }
+
+            // 2. 深暗红渐变圆底。
+            if dist <= circle_r + 0.8 {
+                let cov = (circle_r + 0.8 - dist).clamp(0.0, 1.0);
+                let radial = (dist / circle_r).clamp(0.0, 1.0);
+                let (br, bg, bb, ba) = if hovered {
+                    (
+                        0.48 + 0.24 * radial,
+                        0.05 + 0.04 * radial,
+                        0.05 + 0.03 * radial,
+                        0.94,
+                    )
+                } else {
+                    (
+                        0.24 + 0.16 * radial,
+                        0.03 + 0.02 * radial,
+                        0.035 + 0.02 * radial,
+                        0.84,
+                    )
+                };
+                blend_pixel(&mut pixels, size, x, y, br, bg, bb, ba * cov);
+            }
+
+            // 3. 醒目亮红色立体圆环边框（外圈极细暗描边 + 内脊亮红高光）。
+            let rim_in = circle_r - rim_w;
+            if dist >= rim_in - 1.2 && dist <= circle_r + 1.0 {
+                let in_cov = ((dist - (rim_in - 0.8)) / 1.4).clamp(0.0, 1.0);
+                let out_cov = ((circle_r + 0.8 - dist) / 1.4).clamp(0.0, 1.0);
+                let band_t = ((dist - rim_in) / rim_w).clamp(0.0, 1.0);
+                let ridge = (1.0 - ((band_t - 0.52).abs() / 0.48)).clamp(0.0, 1.0);
+                let (rr, rg, rb) = if hovered {
+                    (1.0, 0.24 + 0.36 * ridge, 0.20 + 0.28 * ridge)
+                } else {
+                    (0.96, 0.16 + 0.22 * ridge, 0.14 + 0.18 * ridge)
+                };
+                blend_pixel(&mut pixels, size, x, y, rr, rg, rb, in_cov * out_cov * 0.99);
+            }
+
+            // 4. 居中清晰洁白色大叉（带柔和暗红阴影描边，确保任何背景下锐利醒目）。
+            if dist < rim_in - 2.0 {
+                let d1 = dist_point_to_segment(dx, dy, -x_arm, -x_arm, x_arm, x_arm);
+                let d2 = dist_point_to_segment(dx, dy, -x_arm, x_arm, x_arm, -x_arm);
+                let xd = d1.min(d2);
+                if xd <= x_half_w + 3.0 {
+                    let shadow_cov = ((x_half_w + 2.8 - xd) / 2.2).clamp(0.0, 1.0);
+                    blend_pixel(&mut pixels, size, x, y, 0.12, 0.01, 0.01, shadow_cov * 0.58);
+                }
+                if xd <= x_half_w + 1.0 {
+                    let cov = (x_half_w + 0.7 - xd).clamp(0.0, 1.0);
+                    blend_pixel(&mut pixels, size, x, y, 1.0, 0.98, 0.96, cov);
+                }
+            }
+        }
+    }
+
+    rgba_image(size, size, pixels)
+}
+
+/// 生成当前正在瞄准的 AOE 源技能外侧金色脉冲光环（128×128）。
+pub(crate) fn make_aoe_source_glow_image() -> Image {
+    let size = 128u32;
+    let mut pixels = vec![0u8; (size * size * 4) as usize];
+    let center = (size as f32) * 0.5;
+    let peak_r = 54.5f32;
+    let inner_r = 45.0f32;
+    let outer_r = 63.0f32;
+
+    for y in 0..size {
+        for x in 0..size {
+            let dx = (x as f32 + 0.5) - center;
+            let dy = (y as f32 + 0.5) - center;
+            let dist = dx.hypot(dy);
+            if dist < inner_r || dist > outer_r {
+                continue;
+            }
+            let a = if dist <= peak_r {
+                let t = ((dist - inner_r) / (peak_r - inner_r)).clamp(0.0, 1.0);
+                t * t * 0.92
+            } else {
+                let t = (1.0 - (dist - peak_r) / (outer_r - peak_r)).clamp(0.0, 1.0);
+                t * t * 0.92
+            };
+            blend_pixel(&mut pixels, size, x, y, 1.0, 0.84, 0.28, a);
+        }
+    }
+
+    rgba_image(size, size, pixels)
+}
+
 fn glyph_5x7(c: char) -> [u8; 7] {
     match c.to_ascii_uppercase() {
         '.' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x0C, 0x0C],

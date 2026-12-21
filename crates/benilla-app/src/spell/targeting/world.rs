@@ -31,6 +31,34 @@ pub(crate) fn commit_ground_cast_on_click(world: &mut World) {
     crate::script_calls::press_step(world, ground_commit, ());
 }
 
+/// 移动端 AOE 滑动松手直接按当前 3D 地形预览落点提交施法（不依赖虚拟鼠标点击，免疫虚化 UI 遮挡）。
+pub(crate) fn commit_ground_cast_mobile(world: &mut World) -> bool {
+    crate::script_calls::press_step(world, mobile_ground_commit, ()).unwrap_or(false)
+}
+
+fn mobile_ground_commit(
+    occlusion: Res<crate::target::PickOcclusion>,
+    mut ui: ResMut<crate::ui_script::live::UiEvents>,
+    mut ladder: crate::spell::CastLadder,
+) -> bool {
+    if !ladder.ground.active() {
+        return false;
+    }
+    let Some((spell_id, commit)) = ladder.ground.pending_for(TargetingWants::Location) else {
+        return false;
+    };
+    let Some(at) = occlusion.ground_target() else {
+        return false;
+    };
+    let Some(bound) = ladder.ground.location_bind(at) else {
+        return false;
+    };
+    debug!("mobile_aoe: ground cast {spell_id} committed at {at:?} as {bound:?}");
+    ladder.commit_targeted(spell_id, commit, bound);
+    ladder.press.defer(&mut ui);
+    true
+}
+
 fn ground_commit(
     mut clicks: MessageReader<WorldClick>,
     mut drops: MessageReader<crate::target::WorldDropClick>,

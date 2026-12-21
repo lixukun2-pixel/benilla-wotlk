@@ -159,6 +159,7 @@ pub(crate) fn drive_targeting_cursor(
     lock_inputs: crate::target::lock::GoLockInputs,
     focus: Option<Res<crate::target::FocusFrameUnit>>,
     world_focus: Option<Res<crate::target::WorldFrameFocus>>,
+    mobile_hud: Option<Res<crate::mobile_hud::MobileHudSnapshot>>,
     mut reticle: Option<ResMut<crate::target::ReticleCell>>,
     mut cursor: ResMut<WorldCursor>,
 ) {
@@ -205,28 +206,42 @@ pub(crate) fn drive_targeting_cursor(
     {
         targeting.can_target_corpse(corpse, &checks)
     } else if targeting.wants(TargetingWants::Location) {
-        // The ground leg. No ground hit (sky, mouselook) is state 0, UnableCast.
-        match occlusion.ground_point() {
-            Some(point) => {
-                // The terrain track (`0x4f66c0`): an absent caster is out of range (`0x803f2a`).
-                let verdict = me.map_or(GroundRange::Out, |me| ground_range(range, me, point));
-                // The track's store into the reticle's cell: 0 in range (`0x4f67e7`), 1 out of it
-                // (`0x4f67c9`), 3 far (`0x4f67bd`). Only with the world frame holding the mouse
-                // focus: any other focus skips the hit test and never reaches this track
-                // (`0x4fa094` -> `0x4fa147`), so the cell keeps the pass's 3 (`0x4fa266`).
-                if world_focus.is_none_or(|f| f.0) {
-                    if let Some(cell) = reticle.as_deref_mut() {
-                        *cell = match verdict {
-                            GroundRange::In => crate::target::ReticleCell::InRange,
-                            GroundRange::Out => crate::target::ReticleCell::OutOfRange,
-                            GroundRange::Far => crate::target::ReticleCell::NotDrawn,
-                        };
-                    }
-                }
-                // Out of range and far both set the unable cursor (`0x4f67d3`-`0x4f67db`).
-                verdict == GroundRange::In
+        // 移动端手指正悬停在红色取消圆叉上时，立即隐去 3D 地面法阵，明确传达松手取消。
+        if mobile_hud
+            .as_deref()
+            .is_some_and(|m| m.aoe_aim_cancel_hover)
+        {
+            if let Some(cell) = reticle.as_deref_mut() {
+                *cell = crate::target::ReticleCell::NotDrawn;
             }
-            None => false,
+            false
+        } else {
+            // The ground leg. No ground hit (sky, mouselook) is state 0, UnableCast.
+            let mobile_aoe = mobile_hud
+                .as_deref()
+                .is_some_and(|m| m.ground_targeting_active || m.aoe_aim_dragging);
+            match occlusion.ground_point() {
+                Some(point) => {
+                    // The terrain track (`0x4f66c0`): an absent caster is out of range (`0x803f2a`).
+                    let verdict = me.map_or(GroundRange::Out, |me| ground_range(range, me, point));
+                    // 移动端 AOE 滑动瞄准时忽略虚化 HUD/UI 造成的 world_focus=false，且远超射程也保持红圈可见。
+                    if mobile_aoe || world_focus.is_none_or(|f| f.0) {
+                        if let Some(cell) = reticle.as_deref_mut() {
+                            *cell = match verdict {
+                                GroundRange::In => crate::target::ReticleCell::InRange,
+                                GroundRange::Out => crate::target::ReticleCell::OutOfRange,
+                                GroundRange::Far if mobile_aoe => {
+                                    crate::target::ReticleCell::OutOfRange
+                                }
+                                GroundRange::Far => crate::target::ReticleCell::NotDrawn,
+                            };
+                        }
+                    }
+                    // Out of range and far both set the unable cursor (`0x4f67d3`-`0x4f67db`).
+                    verdict == GroundRange::In
+                }
+                None => false,
+            }
         }
     } else {
         // Pick state 0: nothing this word can bind is under the cursor.

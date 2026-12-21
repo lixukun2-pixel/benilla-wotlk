@@ -38,6 +38,9 @@ pub(super) fn update_pick_occlusion(
     occluders: Query<(), With<PickOccluder>>,
     doodads: DoodadOccluders,
     targeting: Option<Res<crate::spell::SpellTargeting>>,
+    mobile_hud: Option<Res<crate::mobile_hud::MobileHudSnapshot>>,
+    selection: Option<Res<super::Selection>>,
+    self_tf: Query<&GlobalTransform, With<SelfPlayer>>,
     parents: Query<&ChildOf>,
     objects: PickObjects,
     transforms: Query<&GlobalTransform>,
@@ -46,6 +49,58 @@ pub(super) fn update_pick_occlusion(
     *occlusion = PickOcclusion::default();
     let (Ok((camera, cam_tf)), Ok(window)) = (camera.single(), window.single()) else {
         return;
+    };
+    let wants_location = targeting.is_some_and(|t| {
+        t.spell_for(crate::spell::targeting::TargetingWants::Location)
+            .is_some()
+    });
+    // 移动端 AOE 地面瞄准专属射线覆盖：
+    // 1. 手指划入红色取消圆叉时立即清空地面交点（隐藏 3D 法阵）；
+    // 2. 手指滑动时直接使用防拇指遮挡后的屏幕坐标发射射线，彻底免疫虚化 UI 遮挡；
+    // 3. 短点 AOE 技能尚未落指滑动时，默认预投到当前存活目标脚下或角色正前方 10 码地面，首帧即见范围圈。
+    let mobile_cursor = if wants_location {
+        if let Some(mh) = mobile_hud.as_deref() {
+            if mh.aoe_aim_cancel_hover {
+                return;
+            }
+            if let Some(p) = mh.aoe_aim_screen_pos {
+                Some(p)
+            } else if mh.ground_targeting_active || mh.aoe_aim_dragging {
+                let win_w = window.width();
+                let win_h = window.height();
+                let in_view = |p: Vec2| {
+                    p.x.is_finite()
+                        && p.y.is_finite()
+                        && p.x >= 0.0
+                        && p.y >= 0.0
+                        && p.x <= win_w
+                        && p.y <= win_h
+                };
+                selection
+                    .as_deref()
+                    .and_then(|s| s.target)
+                    .and_then(|e| transforms.get(e).ok())
+                    .and_then(|gt| camera.world_to_viewport(cam_tf, gt.translation()).ok())
+                    .filter(|&p| in_view(p))
+                    .or_else(|| {
+                        let st = self_tf.single().ok()?;
+                        let fwd = cam_tf.forward().as_vec3();
+                        let flat = Vec3::new(fwd.x, 0.0, fwd.z).normalize_or_zero();
+                        let pt = st.translation() + flat * 10.0;
+                        camera
+                            .world_to_viewport(cam_tf, pt)
+                            .ok()
+                            .filter(|&p| in_view(p))
+                    })
+                    .or_else(|| Some(Vec2::new(win_w * 0.5, win_h * 0.56)))
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
     };
     // The probe's aim for a cursorless window, stepped and published here, where the frame first
     // aims: the object pick reads the same point, so both cast one ray.
@@ -56,16 +111,15 @@ pub(super) fn update_pick_occlusion(
             })
         })
         .flatten();
-    let Some(cursor) = window.cursor_position().or(probe_aim) else {
+    let Some(cursor) = mobile_cursor
+        .or_else(|| window.cursor_position())
+        .or(probe_aim)
+    else {
         return;
     };
     let Ok(ray) = camera.viewport_to_world(cam_tf, cursor) else {
         return;
     };
-    let wants_location = targeting.is_some_and(|t| {
-        t.spell_for(crate::spell::targeting::TargetingWants::Location)
-            .is_some()
-    });
     *occlusion = trace_occlusion(
         ray,
         &spatial,

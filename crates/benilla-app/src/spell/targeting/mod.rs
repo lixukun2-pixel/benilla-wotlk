@@ -40,7 +40,8 @@ pub(crate) use cursor::{drive_targeting_cursor, ground_cast_radius};
 pub(crate) use item::{commit_item_pick, EnchantConfirmItem};
 pub(crate) use pick::{publish_unit_pick, PickChecks, UnitPick};
 pub(crate) use world::{
-    commit_ground_cast_on_click, commit_object_cast_on_click, location_cast_takes,
+    commit_ground_cast_mobile, commit_ground_cast_on_click, commit_object_cast_on_click,
+    location_cast_takes,
 };
 
 use bevy::prelude::*;

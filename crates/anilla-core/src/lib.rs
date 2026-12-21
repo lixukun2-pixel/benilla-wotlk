@@ -9,7 +9,9 @@ pub mod gesture;
 pub mod layout;
 
 pub use gamepad::{GamepadMapper, PadAction, PadButton, PadLayer, PadSnapshot};
-pub use gesture::{ClientSnapshot, MouseBtn, StickVisual, TouchAction, TouchEventPhase, TouchRouter};
+pub use gesture::{
+    AoeAimVisual, ClientSnapshot, MouseBtn, StickVisual, TouchAction, TouchEventPhase, TouchRouter,
+};
 pub use layout::{
     ButtonSpec, ButtonTone, EditBoxSpec, HudButtonId, HudGroup, HudLayout, HudMode, HudOffsets,
     Point, Rect, SafeInsets, StickGeometry, CONTEXT_MAIN_ACTION_SLOT, MAX_HUD_SCALE,
