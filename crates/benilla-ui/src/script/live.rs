@@ -2744,6 +2744,8 @@ pub trait CombatRead {
     fn player_flags(&self, guid: u64) -> Option<u32>;
     fn unit_state(&self, guid: u64) -> Option<Option<super::UnitState>>;
     fn unit_name(&self, guid: u64) -> Option<Option<String>>;
+    fn name_record(&self, guid: u64) -> Option<Option<super::NameRecord>>;
+    fn unit_tables(&self) -> Option<super::UnitGuids>;
     fn unit_base(&self, base: super::UnitBase) -> Option<u64>;
     fn unit_token_fast(
         &self,

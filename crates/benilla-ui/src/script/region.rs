@@ -557,6 +557,7 @@ pub(crate) fn free_region(model: &mut Model, rh: RegionHandle) {
     // moves their rects too, a structural change, so the full touch.
     match id {
         Some(id) if model.layout_touched.is_some() && model.layout_scope.retire(id, &targets) => {
+            model.touch_protection_node(id);
             model.bump_layout_epoch();
         }
         Some(_) => model.touch_layout(),

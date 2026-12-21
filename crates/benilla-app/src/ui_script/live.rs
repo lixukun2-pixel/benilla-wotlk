@@ -4375,6 +4375,8 @@ pub(crate) struct CombatReadView<'w, 's> {
     index: Option<Res<'w, crate::net::GuidIndex>>,
     stores: Query<'w, 's, &'static crate::net::ObjectStore>,
     selection: Option<Res<'w, crate::target::Selection>>,
+    interact: Option<Res<'w, crate::ui_session::InteractTarget>>,
+    names: Option<Res<'w, crate::names::NameCache>>,
     units: crate::ui_unit::TokenView<'w, 's>,
     unit_live: crate::ui_unit::held::UnitLive<'w, 's>,
     aura: crate::ui_aura::AuraLive<'w, 's>,
@@ -4414,6 +4416,19 @@ impl CombatRead for CombatReadView<'_, '_> {
 
     fn unit_name(&self, guid: u64) -> Option<Option<String>> {
         self.unit_live.name(guid)
+    }
+
+    fn name_record(&self, guid: u64) -> Option<Option<benilla_ui::script::NameRecord>> {
+        Some(self.names.as_deref().and_then(|n| n.player_record(guid)))
+    }
+
+    fn unit_tables(&self) -> Option<benilla_ui::script::UnitGuids> {
+        let units = self
+            .units
+            .at(self.selection.as_deref().and_then(|s| s.guid));
+        let mut tables = crate::ui_unit::tokens::tables(&units);
+        tables.npc = self.interact.as_ref().and_then(|t| t.0).unwrap_or(0);
+        Some(tables)
     }
 
     fn unit_base(&self, base: benilla_ui::script::UnitBase) -> Option<u64> {

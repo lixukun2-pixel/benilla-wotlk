@@ -208,6 +208,9 @@ pub(crate) struct Model {
     pub(crate) xml_loading: HashSet<FrameHandle>,
     /// Frames whose XML explicitly sets protection; dependencies are derived on demand.
     pub(crate) protected_frames: HashSet<FrameHandle>,
+    /// Bumped only when the protection graph's inputs change (explicit protection, reparent,
+    /// retarget of a protected node, or full layout/widget topology change).
+    pub(crate) protection_epoch: u64,
     pub(crate) protection_cache: std::cell::RefCell<super::object::protection::Cache>,
     /// Per model file, a pane clock's sequences and bounds, read by the host off the `MD20`.
     pub(crate) model_facts: HashMap<String, std::sync::Arc<crate::widget::ModelFileFacts>>,
@@ -1232,14 +1235,16 @@ impl Model {
     /// other unit's from its snapshot, else, for a unit out of view, the name cache's record or the
     /// roster's; with the realm asked for, a player of another realm's as `Name-Realm`.
     pub(crate) fn unit_name(&self, ask: super::unit::NameAsk<'_>) -> Option<String> {
-        // The lent view's cache, read only where the tables are the view's: a host's own step
-        // holds the `World` and hands its read through [`Self::unit_name_with`].
-        let record = if ask.live {
-            super::read_live(|l| l.name_record(ask.guid)).flatten()
-        } else {
-            None
-        };
-        self.unit_name_with(ask, record)
+        self.unit_name_inner(ask, || {
+            if ask.live {
+                match super::read_combat(|c| c.name_record(ask.guid)).flatten() {
+                    Some(rec) => rec,
+                    None => super::read_live(|l| l.name_record(ask.guid)).flatten(),
+                }
+            } else {
+                None
+            }
+        })
     }
 
     /// [`Self::unit_name`] with the name cache's record for the unit read by the caller.
@@ -1247,6 +1252,15 @@ impl Model {
         &self,
         ask: super::unit::NameAsk<'_>,
         record: Option<super::NameRecord>,
+    ) -> Option<String> {
+        let mut record = Some(record);
+        self.unit_name_inner(ask, move || record.take().flatten())
+    }
+
+    fn unit_name_inner(
+        &self,
+        ask: super::unit::NameAsk<'_>,
+        mut fetch_record: impl FnMut() -> Option<super::NameRecord>,
     ) -> Option<String> {
         let super::unit::NameAsk {
             token,
@@ -1291,28 +1305,33 @@ impl Model {
             };
             name.filter(|n| !n.is_empty())
         };
+        let mut fetched: Option<Option<super::NameRecord>> = None;
         let name: std::borrow::Cow<'_, str> = if ours && !self.player_record.name.is_empty() {
             self.player_record.name.as_str().into()
-        } else {
-            match snapshot().or_else(|| {
-                record
-                    .as_ref()
-                    .map(|r| r.name.as_str())
-                    .filter(|n| !n.is_empty())
-                    .map(Into::into)
-            }) {
-                Some(name) => name,
-                None => roster()?.into(),
-            }
-        };
-        let realm = record
+        } else if let Some(name) = snapshot() {
+            name
+        } else if let Some(rec_name) = fetched
+            .get_or_insert_with(&mut fetch_record)
             .as_ref()
-            .filter(|_| with_realm)
-            .map(|r| r.realm.as_str())
-            .filter(|r| !r.is_empty());
+            .map(|r| r.name.as_str())
+            .filter(|n| !n.is_empty())
+        {
+            rec_name.to_owned().into()
+        } else {
+            roster()?.into()
+        };
+        let realm = if with_realm {
+            fetched
+                .get_or_insert_with(&mut fetch_record)
+                .as_ref()
+                .map(|r| r.realm.as_str())
+                .filter(|r| !r.is_empty())
+        } else {
+            None
+        };
         Some(match realm {
             Some(realm) => format!("{name}-{realm}"),
-            None => name.to_string(),
+            None => name.into_owned(),
         })
     }
 
@@ -1378,6 +1397,7 @@ impl Model {
             on_update_model_frames: Vec::new(),
             xml_loading: HashSet::new(),
             protected_frames: HashSet::new(),
+            protection_epoch: 0,
             protection_cache: Default::default(),
             model_facts: HashMap::new(),
             model_files_loading: HashSet::new(),
@@ -1750,10 +1770,36 @@ impl Model {
         id
     }
 
+    /// Mark frame `h` explicitly protected and invalidate the derived protection cache.
+    pub(crate) fn mark_protected(&mut self, h: FrameHandle) {
+        if self.protected_frames.insert(h) {
+            self.touch_protection();
+        }
+    }
+
+    /// Invalidate the derived protection cache after a structural change (reparent, explicit
+    /// protection, or full topology touch).
+    pub(crate) fn touch_protection(&mut self) {
+        self.protection_epoch = self.protection_epoch.wrapping_add(1);
+    }
+
+    /// Invalidate the derived protection cache only if `id` is currently protected in the cached
+    /// graph: moving anchors of an unprotected widget cannot propagate protection to its targets.
+    pub(crate) fn touch_protection_node(&mut self, id: u32) {
+        if self
+            .protection_cache
+            .get_mut()
+            .is_cached_protected(self.protection_epoch, id)
+        {
+            self.protection_epoch = self.protection_epoch.wrapping_add(1);
+        }
+    }
+
     /// A layout write that names no node; a missed call is caught by `WOW_LAYOUT_VERIFY`.
     pub(crate) fn touch_layout(&mut self) {
         // Naming nothing, the next resolve derives the graph in full: slow, never wrong.
         self.give_up_naming();
+        self.touch_protection();
         self.bump_layout_epoch();
     }
 
@@ -1789,6 +1835,7 @@ impl Model {
     /// A `SetParent` under `root`: only the subtree's scale moves, as anchor targets are ids fixed
     /// at `SetPoint`. Addon pools reparent hundreds of frames a redraw, so this stays precise.
     pub(crate) fn touch_layout_reparent(&mut self, root: FrameHandle) {
+        self.touch_protection();
         let mut subtree = vec![root];
         let mut at = 0;
         while at < subtree.len() {
@@ -1814,12 +1861,14 @@ impl Model {
         match self.frame_to_id.get(&h).copied() {
             // Not in the graph yet: adopting it takes its current anchors' edges whole.
             Some(id) if self.layout_touched.is_some() && !self.layout_scope.has_node(id) => {
+                self.touch_protection_node(id);
                 self.touch_layout_node(id);
             }
             // Already conservative: the next resolve rebuilds every edge, so patching is wasted.
             Some(id)
                 if self.layout_touched.is_some() && self.layout_scope.retarget(id, old, new) =>
             {
+                self.touch_protection_node(id);
                 self.touch_layout_node(id);
             }
             _ => self.touch_layout(),
@@ -1835,11 +1884,13 @@ impl Model {
     ) {
         match self.region_to_id.get(&rh).copied() {
             Some(id) if self.layout_touched.is_some() && !self.layout_scope.has_node(id) => {
+                self.touch_protection_node(id);
                 self.touch_layout_node(id);
             }
             Some(id)
                 if self.layout_touched.is_some() && self.layout_scope.retarget(id, old, new) =>
             {
+                self.touch_protection_node(id);
                 self.touch_layout_node(id);
             }
             _ => self.touch_layout(),

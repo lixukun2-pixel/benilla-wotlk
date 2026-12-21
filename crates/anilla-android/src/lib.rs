@@ -208,9 +208,14 @@ fn apply_mobile_defaults() {
     set_env_default("WOW_NO_ZFILL", "1");
     set_env_default("WOW_DISTANT_RIG_LOD", "1");
     set_env_default("WOW_TEX_MAX_DIM", "512");
-    // Cap Bevy's per-frame compute pool at 2 threads on Android to reduce futex wakeup contention
-    // and reserve thermal/power headroom for the single-threaded main loop on big/prime cores.
-    set_env_default("WOW_COMPUTE_THREADS", "2");
+    // On Android mobile SoCs, dispatching hundreds of tiny Bevy ECS systems across worker threads
+    // wastes ~13–15% of `android_main` and ~8–11% of worker CPU in futex wakeups. Defaulting
+    // `PostUpdate` and `IdleWork(Movement)` to single-threaded with a 1-thread compute pool
+    // measured +25–35% combat FPS and -61% main-thread syscall time on Xiaomi 14 (without Game
+    // Turbo), while still allowing overrides via `android-env.txt`.
+    set_env_default("WOW_COMPUTE_THREADS", "1");
+    set_env_default("WOW_ST_POSTUPDATE", "1");
+    set_env_default("WOW_ST_MOVEMENT", "1");
 }
 
 #[cfg(target_os = "android")]

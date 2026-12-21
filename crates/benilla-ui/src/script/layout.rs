@@ -187,6 +187,13 @@ pub(crate) struct LayoutScope {
     dep_free: Vec<u32>,
     /// Per id: in the dirty closure.
     dirty: Vec<bool>,
+    /// Node ids currently marked true in `dirty` (exact when `!dirty_all_active`).
+    dirty_ids: Vec<u32>,
+    /// True when [`Self::dirty_all`] marked every live node dirty without enumerating `dirty_ids`.
+    dirty_all_active: bool,
+    /// Per-id generation stamp to deduplicate seeded externals in O(1) without scanning all nodes.
+    seed_stamp: Vec<u32>,
+    seed_gen: u32,
     /// The closure's worklist.
     stack: Vec<u32>,
     /// The cached frame roster, `(handle, id)`, kept across resolves.
@@ -195,6 +202,12 @@ pub(crate) struct LayoutScope {
     regions: Vec<RegionRow>,
     /// An incremental pass's `(id, hash)` writes to [`Self::last`], applied only on convergence.
     staged: Vec<(u32, u64)>,
+    /// Reusable per-solve scratch rosters (zero heap alloc on steady incremental resolves).
+    solve_frames: Vec<u32>,
+    sweep_regions: Vec<u32>,
+    seed_frames: Vec<u32>,
+    seed_regions: Vec<u32>,
+    watched: Vec<(FrameHandle, Option<Rect>)>,
 }
 
 /// One live, anchored region as the round loop consumes it, built once per derivation.
@@ -220,6 +233,11 @@ impl LayoutScope {
         self.dep_head.resize(n, u32::MAX);
         self.dirty.clear();
         self.dirty.resize(n, false);
+        self.dirty_ids.clear();
+        self.dirty_all_active = false;
+        if self.seed_stamp.len() < n {
+            self.seed_stamp.resize(n, 0);
+        }
         self.dep_to.clear();
         self.dep_next.clear();
         self.dep_free.clear();
@@ -229,10 +247,26 @@ impl LayoutScope {
         self.staged.clear();
     }
 
-    /// The incremental entry: the cached graph survives, and only the dirty marks reset.
+    /// The incremental entry: the cached graph survives, and only the previously dirty marks reset.
     fn begin_incremental(&mut self) {
-        self.dirty.clear();
-        self.dirty.resize(self.node_of.len(), false);
+        if self.dirty_all_active {
+            self.dirty.fill(false);
+            self.dirty_all_active = false;
+            self.dirty_ids.clear();
+        } else {
+            for &id in &self.dirty_ids {
+                if let Some(d) = self.dirty.get_mut(id as usize) {
+                    *d = false;
+                }
+            }
+            self.dirty_ids.clear();
+        }
+        if self.dirty.len() < self.node_of.len() {
+            self.dirty.resize(self.node_of.len(), false);
+        }
+        if self.seed_stamp.len() < self.node_of.len() {
+            self.seed_stamp.resize(self.node_of.len(), 0);
+        }
         self.stack.clear();
         self.staged.clear();
     }
@@ -245,10 +279,21 @@ impl LayoutScope {
             self.node_of.resize(n, u32::MAX);
             self.dep_head.resize(n, u32::MAX);
             self.dirty.resize(n, false);
+            self.seed_stamp.resize(n, 0);
         }
         if self.last.len() < n {
             self.last.resize(n, NO_NODE);
         }
+    }
+
+    #[inline]
+    fn next_seed_gen(&mut self) -> u32 {
+        self.seed_gen = self.seed_gen.wrapping_add(1);
+        if self.seed_gen == 0 {
+            self.seed_stamp.fill(0);
+            self.seed_gen = 1;
+        }
+        self.seed_gen
     }
 
     /// Adopt a frame minted since the graph was built: a roster row and its anchor edges, as the
@@ -433,6 +478,7 @@ impl LayoutScope {
             if !*d {
                 *d = true;
                 self.stack.push(id);
+                self.dirty_ids.push(id);
             }
         }
     }
@@ -451,6 +497,8 @@ impl LayoutScope {
 
     /// Mark every node dirty, for what a per-node diff cannot see (a death, a screen move).
     fn dirty_all(&mut self) {
+        self.dirty_ids.clear();
+        self.dirty_all_active = true;
         for (id, &n) in self.node_of.iter().enumerate() {
             if n != u32::MAX {
                 self.dirty[id] = true;
@@ -487,6 +535,8 @@ impl LayoutScope {
         self.plan.clear();
         self.regions.clear();
         self.node_of.clear();
+        self.dirty_ids.clear();
+        self.dirty_all_active = false;
         self.staged.clear();
     }
 }
@@ -679,16 +729,6 @@ impl UiScript {
         let epoch_at_entry = model.layout_epoch;
         // Every call past tier 1 counts, verify's re-walks included: the walk is the cost.
         model.layout_gate_walks = model.layout_gate_walks.wrapping_add(1);
-        // ── `OnSizeChanged`'s "before" ─────────────────────────────────────────────────────── The
-        // reference fires it per rect application; our batch fixpoint fires on the
-        // entry-vs-convergence diff, never on a half-solved round. Only frames with a handler are
-        // snapshotted, from `SetScript`'s list.
-        let watched: Vec<(FrameHandle, Option<Rect>)> = model
-            .on_size_changed_frames
-            .iter()
-            .map(|&h| (h, model.resolved.get(&h).copied()))
-            .collect();
-        pre.watched = pre.lap();
         // ── The graph: the ledger's cache, or a fresh derivation ─────────────────────────────
         // A `Some` ledger claims every write since the graph was built named its node and kept
         // the graph's shape, so the cached roster, edges and hashes stand; `None` derives.
@@ -704,6 +744,7 @@ impl UiScript {
             region_data,
             region_resolved,
             frame_to_id,
+            on_size_changed_frames,
             screen,
             warnings,
             diagnostics,
@@ -824,10 +865,10 @@ impl UiScript {
             if full_scope {
                 scope.dirty_all();
             } else {
-                for (id, &n) in scope.node_of.iter().enumerate() {
-                    if n != u32::MAX && scope.now[id] != scope.last[id] {
-                        scope.stack.push(id as u32);
-                        scope.dirty[id] = true;
+                for id in 0..scope.node_of.len() {
+                    if scope.node_of[id] != u32::MAX && scope.now[id] != scope.last[id] {
+                        #[allow(clippy::cast_possible_truncation)]
+                        scope.seed(id as u32);
                     }
                 }
                 scope.close();
@@ -835,50 +876,140 @@ impl UiScript {
         }
         // A dirty frame is solved, a dirty region swept, and whatever they read is seeded at its
         // cached rect. A dirty region is seeded too, since the frame pass runs before the sweep.
-        let mut solve_frames: Vec<u32> = Vec::new();
-        let mut sweep_regions: Vec<u32> = Vec::new();
-        let mut seed_frames: Vec<u32> = Vec::new();
-        let mut seed_regions: Vec<u32> = Vec::new();
-        // Whether a node in the closure reads `id`; a rect nothing dirty reads is not seeded.
-        let read_by_dirty = |scope: &LayoutScope, id: u32| -> bool {
-            let mut e = scope.dep_head[id as usize];
-            while e != u32::MAX {
-                if scope.dirty[scope.dep_to[e as usize] as usize] {
-                    return true;
+        // On incremental/partial solves this walks only `scope.dirty_ids` and their own forward
+        // anchors (`O(dirty)` instead of scanning the entire graph's thousands of clean nodes).
+        scope.solve_frames.clear();
+        scope.sweep_regions.clear();
+        scope.seed_frames.clear();
+        scope.seed_regions.clear();
+        if scope.dirty_all_active {
+            for &(_, id) in &scope.plan {
+                if let Some(&n) = scope.node_of.get(id as usize) {
+                    if n != u32::MAX && n & REGION_TAG == 0 {
+                        scope.solve_frames.push(n);
+                    }
                 }
-                e = scope.dep_next[e as usize];
             }
-            false
-        };
-        for id in 0..scope.node_of.len() {
-            let n = scope.node_of[id];
-            if n == u32::MAX {
-                continue;
-            }
-            let (idx, is_region, dirty) = (n & !REGION_TAG, n & REGION_TAG != 0, scope.dirty[id]);
-            #[allow(clippy::cast_possible_truncation)]
-            let id32 = id as u32;
-            if is_region {
-                if dirty {
-                    sweep_regions.push(idx);
-                    seed_regions.push(idx);
-                } else if read_by_dirty(scope, id32) {
-                    seed_regions.push(idx);
+            for row in &scope.regions {
+                if let Some(&n) = scope.node_of.get(row.id as usize) {
+                    if n != u32::MAX && n & REGION_TAG != 0 {
+                        let idx = n & !REGION_TAG;
+                        scope.sweep_regions.push(idx);
+                        scope.seed_regions.push(idx);
+                    }
                 }
-            } else if dirty {
-                solve_frames.push(idx);
-            } else if read_by_dirty(scope, id32) {
-                seed_frames.push(idx);
+            }
+        } else {
+            let gen_stamp = scope.next_seed_gen();
+            for i in 0..scope.dirty_ids.len() {
+                let id = scope.dirty_ids[i];
+                let Some(&n) = scope.node_of.get(id as usize) else {
+                    continue;
+                };
+                if n == u32::MAX {
+                    continue;
+                }
+                let (idx, is_region) = (n & !REGION_TAG, n & REGION_TAG != 0);
+                if is_region {
+                    scope.sweep_regions.push(idx);
+                    scope.seed_regions.push(idx);
+                } else {
+                    scope.solve_frames.push(idx);
+                }
+            }
+            if scope.solve_frames.len() > 1 {
+                scope.solve_frames.sort_unstable();
+            }
+            if scope.sweep_regions.len() > 1 {
+                scope.sweep_regions.sort_unstable();
+                scope.seed_regions.sort_unstable();
+            }
+            let seed_external = |dep_id: u32,
+                                 node_of: &[u32],
+                                 dirty: &[bool],
+                                 seed_stamp: &mut [u32],
+                                 seed_frames: &mut Vec<u32>,
+                                 seed_regions: &mut Vec<u32>| {
+                let d = dep_id as usize;
+                if d >= node_of.len() || dirty[d] || seed_stamp[d] == gen_stamp {
+                    return;
+                }
+                let dn = node_of[d];
+                if dn == u32::MAX {
+                    return;
+                }
+                seed_stamp[d] = gen_stamp;
+                if dn & REGION_TAG != 0 {
+                    seed_regions.push(dn & !REGION_TAG);
+                } else {
+                    seed_frames.push(dn);
+                }
+            };
+            for &fi in &scope.solve_frames {
+                let (h, _) = scope.plan[fi as usize];
+                if let Some(input) = layout_inputs.get(&h) {
+                    for a in &input.anchors {
+                        seed_external(
+                            a.relative_to,
+                            &scope.node_of,
+                            &scope.dirty,
+                            &mut scope.seed_stamp,
+                            &mut scope.seed_frames,
+                            &mut scope.seed_regions,
+                        );
+                    }
+                }
+            }
+            for &ri in &scope.sweep_regions {
+                let row = scope.regions[ri as usize];
+                if let Some(data) = region_data.get(&row.rh) {
+                    for a in &data.anchors {
+                        seed_external(
+                            a.relative_to,
+                            &scope.node_of,
+                            &scope.dirty,
+                            &mut scope.seed_stamp,
+                            &mut scope.seed_frames,
+                            &mut scope.seed_regions,
+                        );
+                    }
+                }
+                if let Some(&owner_id) = frame_to_id.get(&row.owner) {
+                    seed_external(
+                        owner_id,
+                        &scope.node_of,
+                        &scope.dirty,
+                        &mut scope.seed_stamp,
+                        &mut scope.seed_frames,
+                        &mut scope.seed_regions,
+                    );
+                }
+            }
+        }
+        // ── `OnSizeChanged`'s "before" ───────────────────────────────────────────────────────
+        // Snapshotted only once we know a solve will run, and only for watched frames whose node
+        // is actually dirty (clean frames never have their rect rewritten below).
+        scope.watched.clear();
+        if !scope.solve_frames.is_empty() && !on_size_changed_frames.is_empty() {
+            for &h in on_size_changed_frames.iter() {
+                let is_dirty = scope.dirty_all_active
+                    || frame_to_id
+                        .get(&h)
+                        .is_some_and(|&id| scope.dirty.get(id as usize).copied().unwrap_or(false));
+                if is_dirty {
+                    scope.watched.push((h, resolved.get(&h).copied()));
+                }
             }
         }
         // This solve's width, beside `layout_solves` (how often) and `layout_rounds` (how deep).
-        *layout_last_scope = (solve_frames.len(), sweep_regions.len());
+        *layout_last_scope = (scope.solve_frames.len(), scope.sweep_regions.len());
         let round_cap = scope.plan.len() + region_data.len() + 2;
         // `WOW_LAYOUT_PROF=1`: rounds, graph size, and the frame-solve and region-sweep split.
         let prof = layout_prof_enabled();
         let mut t_frames = std::time::Duration::ZERO;
         let mut t_regions = std::time::Duration::ZERO;
         let mut n_regions_swept = 0u64;
+        let mut scratch = LayoutInput::default();
         for round in 0..round_cap {
             *layout_rounds += 1;
             let t_round = prof.then(std::time::Instant::now);
@@ -887,19 +1018,19 @@ impl UiScript {
             // Seed the screen root and every read rect this pass does not recompute.
             solver.begin();
             solver.set_external(SCREEN, *screen);
-            for &i in &seed_regions {
+            for &i in &scope.seed_regions {
                 let n = scope.regions[i as usize];
                 if let Some(r) = region_resolved.get(&n.rh) {
                     solver.set_external(n.id, *r);
                 }
             }
-            for &i in &seed_frames {
+            for &i in &scope.seed_frames {
                 let (h, id) = scope.plan[i as usize];
                 if let Some(r) = resolved.get(&h) {
                     solver.set_external(id, *r);
                 }
             }
-            for &i in &solve_frames {
+            for &i in &scope.solve_frames {
                 let (h, id) = scope.plan[i as usize];
                 let Some(input) = layout_inputs.get(&h) else {
                     continue;
@@ -907,7 +1038,7 @@ impl UiScript {
                 solver.set_frame(id, input);
             }
             solver.solve();
-            for &i in &solve_frames {
+            for &i in &scope.solve_frames {
                 let (h, id) = scope.plan[i as usize];
                 match solver.rect(id) {
                     Some(r) => {
@@ -949,8 +1080,7 @@ impl UiScript {
                 t_frames += t.elapsed();
             }
             let t_reg = prof.then(std::time::Instant::now);
-            let mut scratch = LayoutInput::default();
-            for &ri in &sweep_regions {
+            for &ri in &scope.sweep_regions {
                 let RegionRow {
                     rh,
                     id: region_id,
@@ -1054,8 +1184,8 @@ impl UiScript {
                         scope.plan.len(),
                         region_data.len(),
                         scope.regions.len(),
-                        solve_frames.len(),
-                        sweep_regions.len(),
+                        scope.solve_frames.len(),
+                        scope.sweep_regions.len(),
                         if full_scope { "full" } else { "dirty" },
                         n_regions_swept,
                         t_frames.as_micros(),
@@ -1099,7 +1229,7 @@ impl UiScript {
                     region_data,
                     resolved,
                 );
-                queue_size_changes(&watched, resolved, frame_to_id, pending_size_changed);
+                queue_size_changes(&scope.watched, resolved, frame_to_id, pending_size_changed);
                 return;
             }
             if round + 1 == round_cap {
@@ -1123,7 +1253,7 @@ impl UiScript {
             region_data,
             resolved,
         );
-        queue_size_changes(&watched, resolved, frame_to_id, pending_size_changed);
+        queue_size_changes(&scope.watched, resolved, frame_to_id, pending_size_changed);
     }
 
     /// Derive the layout graph from scratch: the roster, the reverse edges, the per-node hashes and

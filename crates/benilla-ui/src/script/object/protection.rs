@@ -1,53 +1,85 @@
 //! Region protection: explicit XML protection and the parent/anchor dependencies it protects.
 
-use std::collections::HashSet;
-
 use mlua::{Lua, Table};
 
 use crate::script::binding_abi::flag;
 use crate::script::region_map::{set_shared, Side};
 use crate::script::ModelCell;
 
-/// Cached over model mutations, so repeated handle checks do not walk the dependency graph.
+/// Cached over structural protection mutations (`Model::protection_epoch`), indexed densely by
+/// widget id with a generation stamp so combat `SetText`/`SetValue`/`SetWidth`/`SetPoint` on
+/// unprotected widgets never rebuild the graph and lookups avoid SipHash entirely.
 #[derive(Default)]
 pub(crate) struct Cache {
     epoch: Option<u64>,
-    protected: HashSet<u32>,
+    stamp: u32,
+    protected: Vec<u32>,
+    pending: Vec<u32>,
 }
 
 impl Cache {
+    /// Whether `id` is protected in the currently valid cache (`false` when already stale, since
+    /// a stale cache will rebuild on the next [`Self::contains`] anyway).
+    #[inline]
+    pub(crate) fn is_cached_protected(&self, current_epoch: u64, id: u32) -> bool {
+        self.epoch == Some(current_epoch)
+            && self.protected.get(id as usize).copied() == Some(self.stamp)
+    }
+
     pub(crate) fn contains(&mut self, model: &ModelCell, id: u32) -> bool {
-        if self.epoch != Some(model.epoch()) {
-            self.protected.clear();
-            let mut pending: Vec<u32> = model
-                .protected_frames
-                .iter()
-                .filter(|h| model.arena.frame(**h).is_some())
-                .filter_map(|h| model.frame_to_id.get(h).copied())
-                .collect();
-            // `0x489bb0`: a region is protected by a protected child frame (`0x491350`; a region
-            // has none, `0x4899f0`) or a protected dependent (`0x489b50`), one anchored to it. So
-            // protection climbs to the parent and to every anchor target, never region to owner.
-            while let Some(id) = pending.pop() {
-                if !self.protected.insert(id) {
-                    continue;
-                }
-                if let Some(h) = model.id_to_frame.get(&id) {
-                    if let Some(parent) = model.arena.frame(*h).and_then(|f| f.parent) {
-                        pending.extend(model.frame_to_id.get(&parent).copied());
-                    }
-                    if let Some(input) = model.layout_inputs.get(h) {
-                        pending.extend(input.anchors.iter().map(|a| a.relative_to));
-                    }
-                } else if let Some(rh) = model.id_to_region.get(&id) {
-                    if let Some(data) = model.region_data.get(rh) {
-                        pending.extend(data.anchors.iter().map(|a| a.relative_to));
+        if self.epoch != Some(model.protection_epoch) {
+            self.stamp = self.stamp.wrapping_add(1);
+            if self.stamp == 0 {
+                self.protected.fill(0);
+                self.stamp = 1;
+            }
+            let min_len = (model.next_id as usize).saturating_add(1);
+            if self.protected.len() < min_len {
+                self.protected.resize(min_len, 0);
+            }
+            let stamp = self.stamp;
+            self.pending.clear();
+            for h in &model.protected_frames {
+                if model.arena.frame(*h).is_some() {
+                    if let Some(&fid) = model.frame_to_id.get(h) {
+                        self.pending.push(fid);
                     }
                 }
             }
-            self.epoch = Some(model.epoch());
+            // `0x489bb0`: a region is protected by a protected child frame (`0x491350`; a region
+            // has none, `0x4899f0`) or a protected dependent (`0x489b50`), one anchored to it. So
+            // protection climbs to the parent and to every anchor target, never region to owner.
+            while let Some(cur) = self.pending.pop() {
+                let idx = cur as usize;
+                if idx >= self.protected.len() {
+                    self.protected.resize(idx + 1, 0);
+                }
+                if self.protected[idx] == stamp {
+                    continue;
+                }
+                self.protected[idx] = stamp;
+                if let Some(h) = model.id_to_frame.get(&cur) {
+                    if let Some(parent) = model.arena.frame(*h).and_then(|f| f.parent) {
+                        if let Some(&pid) = model.frame_to_id.get(&parent) {
+                            self.pending.push(pid);
+                        }
+                    }
+                    if let Some(input) = model.layout_inputs.get(h) {
+                        for a in &input.anchors {
+                            self.pending.push(a.relative_to);
+                        }
+                    }
+                } else if let Some(rh) = model.id_to_region.get(&cur) {
+                    if let Some(data) = model.region_data.get(rh) {
+                        for a in &data.anchors {
+                            self.pending.push(a.relative_to);
+                        }
+                    }
+                }
+            }
+            self.epoch = Some(model.protection_epoch);
         }
-        self.protected.contains(&id)
+        self.protected.get(id as usize).copied() == Some(self.stamp)
     }
 }
 

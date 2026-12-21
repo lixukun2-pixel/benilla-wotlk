@@ -485,7 +485,10 @@ impl<'a> Tokens<'a> {
     /// The tables, read once for the call that asks.
     fn tables(&self) -> Tables<'a> {
         match self.src {
-            Src::Live => match read_live(|l| l.unit_tables()).flatten() {
+            Src::Live => match read_combat(|c| c.unit_tables())
+                .flatten()
+                .or_else(|| read_live(|l| l.unit_tables()).flatten())
+            {
                 Some(t) => Tables::of(Cow::Owned(t), true),
                 None => Tables::of(Cow::Owned(UnitGuids::default()), false),
             },
@@ -563,7 +566,14 @@ impl<'a> Tokens<'a> {
             }
             UnitTokenParse::Name => {}
         }
-        let tables = Tables::of(Cow::Owned(read_live(|l| l.unit_tables()).flatten()?), true);
+        let tables = Tables::of(
+            Cow::Owned(
+                read_combat(|c| c.unit_tables())
+                    .flatten()
+                    .or_else(|| read_live(|l| l.unit_tables()).flatten())?,
+            ),
+            true,
+        );
         let Some((guid, hops)) = tables.by_name(token, name_of) else {
             return Some(Err(()));
         };

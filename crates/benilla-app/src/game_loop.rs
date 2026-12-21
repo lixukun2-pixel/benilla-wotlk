@@ -572,11 +572,13 @@ impl Plugin for GameLoopPlugin {
             list.register(IdleHandler::Console);
             list.register(IdleHandler::Glue);
         }
+        let st_movement = std::env::var_os("WOW_ST_MOVEMENT").is_some();
         for handler in IdleHandler::ALL {
             let mut schedule = Schedule::new(IdleWork(handler));
-            // The movement's work keeps the parallel width it had in `Update`; every other
-            // handler's is a few systems in a row.
-            if handler != IdleHandler::Movement {
+            // The movement's work keeps the parallel width it had in `Update` on desktop; every
+            // other handler's is a few systems in a row. `WOW_ST_MOVEMENT=1` serialises movement
+            // too (used on Android to eliminate futex wakeup overhead).
+            if handler != IdleHandler::Movement || st_movement {
                 schedule.set_executor_kind(ExecutorKind::SingleThreaded);
             }
             app.add_schedule(schedule);

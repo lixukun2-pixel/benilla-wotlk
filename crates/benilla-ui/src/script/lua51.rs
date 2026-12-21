@@ -130,39 +130,17 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
 
     #[cfg(target_os = "android")]
     {
-        // On Android, heavy addons (Details, DBM, AbsorbsMonitor) invoke `collectgarbage("collect")`
-        // mid-combat or on short timers, causing 750–930 ms stop-the-world stalls on large Lua 5.1
-        // heaps. Downgrade in-combat / frequent full collections to an incremental step while
-        // still allowing full GC out of combat at most once every 60 seconds.
-        const ANDROID_FULL_GC_INTERVAL_SECS: f64 = 60.0;
+        // On Android, heavy addons (Details, DBM, AbsorbsMonitor, Questie) invoke
+        // `collectgarbage("collect")`, causing ~750–930 ms stop-the-world stalls on large Lua 5.1
+        // heaps both in and out of combat. Lua 5.1 already runs continuous incremental collection
+        // on every allocation, so downgrade explicit full collections on Android to a bounded
+        // incremental step to avoid sudden ~750 ms freezes.
         if let Ok(orig_gc) = g.get::<mlua::Function>("collectgarbage") {
-            let last_full = std::sync::Mutex::new(None::<std::time::Instant>);
-            let allow_full_gc = lua.create_function(move |lua, ()| {
-                let in_combat = !lua
-                    .app_data_ref::<crate::script::ModelCell>()
-                    .expect("model")
-                    .protected_actions_allowed;
-                if in_combat {
-                    return Ok(false);
-                }
-                let now = std::time::Instant::now();
-                let mut guard = last_full.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(prev) = *guard {
-                    if now.duration_since(prev).as_secs_f64() < ANDROID_FULL_GC_INTERVAL_SECS {
-                        return Ok(false);
-                    }
-                }
-                *guard = Some(now);
-                Ok(true)
-            })?;
             let wrapped_gc: mlua::Function = lua
                 .load(
-                    "local orig, allow_full = ...
+                    "local orig = ...
                      return function(opt, arg)
                          if opt == nil or opt == 'collect' then
-                             if allow_full() then
-                                 return orig('collect')
-                             end
                              orig('step', 200)
                              return 0
                          end
@@ -170,7 +148,7 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
                      end",
                 )
                 .set_name("=[anilla_mobile_gc]")
-                .call((orig_gc, allow_full_gc))?;
+                .call(orig_gc)?;
             g.set("collectgarbage", wrapped_gc)?;
         }
     }

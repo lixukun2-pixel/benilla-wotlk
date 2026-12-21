@@ -292,10 +292,15 @@ fn sample_proc_cpu_percent(state: &mut TelemetryState, now_secs: f64) -> Option<
         }
         let delta_ticks = total_ticks.saturating_sub(prev) as f64;
         // Android / Linux 标准 USER_HZ = 100 ticks/s；折算为整机 CPU 百分比。
-        let cores = std::thread::available_parallelism()
-            .map(|n| n.get() as f64)
-            .unwrap_or(8.0)
-            .max(1.0);
+        // 缓存核心数：每次调用 `available_parallelism()` 都会在 Android 14+ 上触发多次
+        // `/sys/fs/cgroup` SELinux 审计拒绝日志，启动后测一次即可。
+        static CORES: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+        let cores = *CORES.get_or_init(|| {
+            std::thread::available_parallelism()
+                .map(|n| n.get() as f64)
+                .unwrap_or(8.0)
+                .max(1.0)
+        });
         let pct = (delta_ticks / (dt * 100.0 * cores) * 100.0).clamp(0.0, 100.0);
         Some(pct.round() as u32)
     }

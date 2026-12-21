@@ -608,10 +608,10 @@ fn update_memory_usage(lua: &Lua) -> mlua::Result<()> {
     #[cfg(target_os = "android")]
     {
         // Walking the entire Lua 5.1 heap across 20+ heavy addons (Details, Questie, DBM,
-        // DragonUI) freezes the mobile main thread for 750–930 ms whenever addons poll it every
-        // 15 s. Once an initial snapshot exists, skip full scans in combat and throttle
-        // out-of-combat scans to at most once every 60 seconds.
-        const ANDROID_MEM_SCAN_INTERVAL_SECS: f64 = 60.0;
+        // DragonUI) freezes the mobile main thread for 750–930 ms whenever addons poll it.
+        // Once an initial snapshot exists, skip full scans in combat and throttle out-of-combat
+        // rescans to at most once every 5 minutes.
+        const ANDROID_MEM_SCAN_INTERVAL_SECS: f64 = 300.0;
         thread_local! {
             static LAST_MEM_SCAN: std::cell::Cell<Option<std::time::Instant>> =
                 const { std::cell::Cell::new(None) };
