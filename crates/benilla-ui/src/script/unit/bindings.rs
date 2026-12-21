@@ -320,8 +320,9 @@ pub(in crate::script) fn install(lua: &Lua) -> mlua::Result<()> {
             // A held unit's name through the name cache, asked for on a miss (`0x60e824`); the
             // other getters read with no ask.
             let name = name.map(|(guid, name)| {
-                crate::script::read_live(|l| l.unit_name(guid))
+                crate::script::read_combat(|c| c.unit_name(guid))
                     .flatten()
+                    .or_else(|| crate::script::read_live(|l| l.unit_name(guid)).flatten())
                     .flatten()
                     .or(name)
             });
@@ -626,9 +627,15 @@ pub(in crate::script) fn install(lua: &Lua) -> mlua::Result<()> {
                 .app_data_ref::<crate::script::ModelCell>()
                 .expect("model app_data")
                 .token_guid(&token);
-            let hot = crate::script::read_live(|live| {
+            let hot = crate::script::read_combat(|live| {
                 guid.and_then(|g| live.unit_flags(g))
                     .is_some_and(|f| f & UNIT_FLAG_IN_COMBAT != 0)
+            })
+            .or_else(|| {
+                crate::script::read_live(|live| {
+                    guid.and_then(|g| live.unit_flags(g))
+                        .is_some_and(|f| f & UNIT_FLAG_IN_COMBAT != 0)
+                })
             });
             Ok(flag(hot == Some(true)))
         })?,
@@ -1264,9 +1271,15 @@ pub(in crate::script) fn install(lua: &Lua) -> mlua::Result<()> {
             // naming the unit (`0x52a1a0`).
             let status = match mob {
                 Some(mob) => mob
-                    .and_then(|m| crate::script::read_live(|l| l.threat_list(m)).flatten())
+                    .and_then(|m| {
+                        crate::script::read_combat(|c| c.threat_list(m))
+                            .or_else(|| crate::script::read_live(|l| l.threat_list(m)))
+                            .flatten()
+                    })
                     .map_or(0, |list| list.calculate(guid).1.status),
-                None => crate::script::read_live(|l| l.threat_situation(guid)).unwrap_or(0),
+                None => crate::script::read_combat(|c| c.threat_situation(guid))
+                    .or_else(|| crate::script::read_live(|l| l.threat_situation(guid)))
+                    .unwrap_or(0),
             };
             Ok(match status {
                 0 => mlua::MultiValue::new(),
@@ -1296,7 +1309,10 @@ pub(in crate::script) fn install(lua: &Lua) -> mlua::Result<()> {
             let [guid, mob] = guids;
             drop(model);
             // The held mob's list read live at the call (`0x613bcc` -> `0x7374c0`).
-            let Some(list) = crate::script::read_live(|l| l.threat_list(mob)).flatten() else {
+            let Some(list) = crate::script::read_combat(|c| c.threat_list(mob))
+                .or_else(|| crate::script::read_live(|l| l.threat_list(mob)))
+                .flatten()
+            else {
                 return Ok(mlua::MultiValue::new());
             };
             let r = list.calculate(guid).1;
@@ -1753,12 +1769,21 @@ fn unit_reads_dead(lua: &Lua, token: &str, ask: DeathAsk) -> bool {
         .app_data_ref::<crate::script::ModelCell>()
         .expect("model app_data");
     let guid = model.token_guid(token);
-    let live = crate::script::read_live(|live| {
+    let live = crate::script::read_combat(|live| {
         let guid = guid?;
         let health = live.unit_health(guid)?;
         let ghost = live.player_flags(guid).is_some_and(|f| f & 0x10 != 0);
         let flagged = live.unit_dynamic_flags(guid).is_some_and(|f| f & 0x20 != 0);
         Some((health, ghost, flagged))
+    })
+    .or_else(|| {
+        crate::script::read_live(|live| {
+            let guid = guid?;
+            let health = live.unit_health(guid)?;
+            let ghost = live.player_flags(guid).is_some_and(|f| f & 0x10 != 0);
+            let flagged = live.unit_dynamic_flags(guid).is_some_and(|f| f & 0x20 != 0);
+            Some((health, ghost, flagged))
+        })
     });
     if let Some(Some((health, ghost, flagged))) = live {
         // The group test only where the flag asks it.

@@ -149,7 +149,15 @@ fn sanitize(text: &str) -> String {
                 out.push_str("||");
                 i += 2;
             }
-            Some(b'c') | Some(b'C') if i + 10 <= b.len() => i += 10,
+            Some(b'c') | Some(b'C') if i + 10 <= b.len() => {
+                // Guard against malformed short `|c` escapes before multi-byte UTF-8 text (e.g.
+                // CJK): align to the next char boundary so `&text[start..i]` can never panic.
+                let mut next = i + 10;
+                while next < b.len() && !text.is_char_boundary(next) {
+                    next += 1;
+                }
+                i = next;
+            }
             Some(b'r') | Some(b'R') => i += 2,
             Some(b'H') => {
                 // Skip the opener through its `|h`; the closing `|h` drops in the arm below.
@@ -737,6 +745,8 @@ mod tests {
         );
         assert_eq!(sanitize("dangling |"), "dangling ||");
         assert_eq!(sanitize("|x odd"), "||x odd");
+        // Malformed short `|c` before 3-byte UTF-8 CJK text must not panic on char boundaries.
+        let _ = sanitize("|cff00ff虚空行者");
     }
 
     /// Both switches on, since a kind whose switch is off cannot show whether the gate admits it.

@@ -1120,7 +1120,12 @@ fn paint_extract(
             no_splice!("span table stale");
         }
         let align = align_entries(&prev.extracted, &extracted);
-        // A window opening moves many entries, which the full conversion serves.
+        // A window opening moves many entries, which the full conversion serves. On Android
+        // dungeon pulls with 9–15 moving nameplates + party frames routinely exceed 64 changed
+        // entries per frame, so allow a wider incremental splice budget before falling back.
+        #[cfg(target_os = "android")]
+        const SPLICE_MAX: usize = 256;
+        #[cfg(not(target_os = "android"))]
         const SPLICE_MAX: usize = 64;
         let changed: Vec<usize> = align
             .source

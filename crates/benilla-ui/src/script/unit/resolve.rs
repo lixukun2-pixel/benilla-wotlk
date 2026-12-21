@@ -10,7 +10,7 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 
-use super::super::live::read_live;
+use super::super::live::{read_combat, read_live};
 
 /// A fixed set of the resolver's tables, for a test or a capture fixture with no game behind the
 /// VM: the guid globals, the group tables and, for each unit a token can reach, whether it is held
@@ -550,7 +550,13 @@ impl<'a> Tokens<'a> {
             UnitTokenParse::Empty => return Some(Err(())),
             UnitTokenParse::Nobody => return Some(Ok(None)),
             UnitTokenParse::Unit { base, hops } => {
-                let end = read_live(|l| l.unit_token(base, hops, self.focus)).flatten()?;
+                let end = if matches!(base, UnitBase::Npc | UnitBase::QuestNpc) {
+                    read_live(|l| l.unit_token(base, hops, self.focus)).flatten()?
+                } else {
+                    read_combat(|c| c.unit_token_fast(base, hops, self.focus))
+                        .flatten()
+                        .or_else(|| read_live(|l| l.unit_token(base, hops, self.focus)).flatten())?
+                };
                 if let Some(end) = end {
                     return Some(Ok(somebody(end)));
                 }
@@ -564,7 +570,9 @@ impl<'a> Tokens<'a> {
         let end = if hops.is_empty() {
             Some(guid)
         } else {
-            read_live(|l| l.unit_hops(guid, hops)).flatten()?
+            read_combat(|c| c.unit_hops(guid, hops))
+                .flatten()
+                .or_else(|| read_live(|l| l.unit_hops(guid, hops)).flatten())?
         };
         Some(end.map(somebody).ok_or(()))
     }
@@ -612,7 +620,10 @@ impl<'a> Tokens<'a> {
             // asks for (`CMSG_COMMENTATOR_ENABLE`), so the list is empty.
             UnitBase::Commentator(_) => 0,
             base => match self.src {
-                Src::Live => read_live(|l| l.unit_base(base)).flatten().unwrap_or(0),
+                Src::Live => read_combat(|c| c.unit_base(base))
+                    .flatten()
+                    .or_else(|| read_live(|l| l.unit_base(base)).flatten())
+                    .unwrap_or(0),
                 Src::Fixture(g) => g.table_base(base),
                 Src::Host(bases, _) => bases(base),
                 Src::Empty => 0,
@@ -640,7 +651,10 @@ impl<'a> Tokens<'a> {
     /// lookup; a hop to nobody goes on from nobody. The game's are read in one view.
     pub(crate) fn follow(&self, mut guid: u64, hops: Hops<'_>) -> Option<u64> {
         if matches!(self.src, Src::Live) {
-            if let Some(end) = read_live(|l| l.unit_hops(guid, hops)).flatten() {
+            if let Some(end) = read_combat(|c| c.unit_hops(guid, hops))
+                .flatten()
+                .or_else(|| read_live(|l| l.unit_hops(guid, hops)).flatten())
+            {
                 return end;
             }
         }

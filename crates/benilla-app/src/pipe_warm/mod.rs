@@ -111,9 +111,12 @@ pub(crate) fn plugin(app: &mut App) {
 /// it (0.9 s of a Goldshire login). Outside a burst the task overlaps the step, which is faster.
 fn publish_compile_burst(
     warm: Res<WarmPass>,
+    watch: Res<PipeWatch>,
     tree_opt: Option<ResMut<avian3d::collider_tree::ColliderTreeOptimization>>,
 ) {
-    let bursting = warm.spawned_at.is_some() && !warm.done;
+    // Keep collider-tree optimization inline while any async pipeline compile is still in flight
+    // (including after a warm-pass timeout), so physics never blocks behind a queued shader burst.
+    let bursting = (warm.spawned_at.is_some() && !warm.done) || watch.compiling();
     benilla_world::thread_qos::COMPILE_BURST.store(bursting, Ordering::Relaxed);
     let use_async_tasks = !bursting;
     if let Some(mut tree_opt) = tree_opt {
@@ -388,6 +391,16 @@ fn run_warm_pass(
     }
     // No menagerie in a capture.
     if benilla_world::dev_state::deterministic_run() {
+        warm.done = true;
+        return;
+    }
+    // On Android, mobile Vulkan drivers lack a persistent cross-launch pipeline cache and
+    // compiling 8,964 desktop menagerie variants takes minutes (and previously re-triggered a
+    // 10 s load-screen timeout on every dungeon portal because timeout never latches
+    // `warmed_once`). Compile only actually drawn pipelines unless `WOW_FORCE_PIPE_WARM=1` is set.
+    if cfg!(target_os = "android")
+        && std::env::var("WOW_FORCE_PIPE_WARM").as_deref() != Ok("1")
+    {
         warm.done = true;
         return;
     }

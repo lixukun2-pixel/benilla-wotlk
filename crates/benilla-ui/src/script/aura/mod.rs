@@ -344,7 +344,10 @@ fn fixture_list(_model: &Model, _guid: u64) -> Option<&[AuraState]> {
 /// fixture's list stands in as a held unit's.
 pub(crate) fn slots_of(model: &Model, guid: u64) -> Option<UnitAuraSlots> {
     let now = model.now;
-    if let Some(slots) = super::live::read_live(|l| l.unit_aura_slots(guid, now)).flatten() {
+    if let Some(slots) = super::live::read_combat(|c| c.unit_aura_slots(guid, now))
+        .flatten()
+        .or_else(|| super::live::read_live(|l| l.unit_aura_slots(guid, now)).flatten())
+    {
         return slots;
     }
     fixture_list(model, guid).map(|list| {

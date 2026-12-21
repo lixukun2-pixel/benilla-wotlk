@@ -2734,6 +2734,36 @@ pub fn read_live<R>(f: impl FnOnce(&dyn LiveState) -> R) -> Option<R> {
     super::world_loan::live_ref(f)
 }
 
+/// Lightweight read-only subset of [`LiveState`] for hot combat verbs (`Unit*`, aura slots,
+/// threat). Lets the host answer without fetching ~150 unrelated subsystems or running
+/// `SystemState::apply`.
+pub trait CombatRead {
+    fn unit_flags(&self, guid: u64) -> Option<u32>;
+    fn unit_health(&self, guid: u64) -> Option<u32>;
+    fn unit_dynamic_flags(&self, guid: u64) -> Option<u32>;
+    fn player_flags(&self, guid: u64) -> Option<u32>;
+    fn unit_state(&self, guid: u64) -> Option<Option<super::UnitState>>;
+    fn unit_name(&self, guid: u64) -> Option<Option<String>>;
+    fn unit_base(&self, base: super::UnitBase) -> Option<u64>;
+    fn unit_token_fast(
+        &self,
+        base: super::UnitBase,
+        hops: super::Hops<'_>,
+        focus: u64,
+    ) -> Option<Option<u64>>;
+    fn unit_hops(&self, guid: u64, hops: super::Hops<'_>) -> Option<Option<u64>>;
+    fn unit_aura_slots(&self, guid: u64, ui_now: f64) -> Option<Option<super::UnitAuraSlots>>;
+    fn threat_list(&self, mob: u64) -> Option<super::ThreatList>;
+    fn threat_situation(&self, guid: u64) -> u8;
+}
+
+/// `f` over the host's lightweight combat read view, or `None` when no host combat reader is lent
+/// (e.g. unit tests lending a fixture [`LiveState`]), in which case callers fall back to
+/// [`read_live`].
+pub fn read_combat<R>(f: impl FnOnce(&dyn CombatRead) -> R) -> Option<R> {
+    super::world_loan::combat_ref(f)
+}
+
 /// `f` over the view lent right now, mutably, for a verb that writes the state it reads; `None`
 /// with none lent.
 pub fn write_live<R>(f: impl FnOnce(&mut dyn LiveState) -> R) -> Option<R> {

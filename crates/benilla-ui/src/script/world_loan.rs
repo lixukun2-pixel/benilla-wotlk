@@ -11,7 +11,7 @@ use std::cell::RefCell;
 
 use mlua::{AnyUserData, Lua};
 
-use super::LiveState;
+use super::{CombatRead, LiveState};
 
 /// One loan live on this thread: a host's state lent for one closure as a scoped userdata (once
 /// its scope ends mlua has destructed it, so a handle left behind only ever fails to borrow), and
@@ -30,6 +30,11 @@ thread_local! {
     static LOANS: RefCell<Loans> = RefCell::new(Loans::default());
     /// The host's view builder: turns the innermost loan into the verbs' [`LiveState`].
     static LIVE_ACCESS: RefCell<Option<LiveAccess>> = const { RefCell::new(None) };
+    /// The host's read-only view builder: skips `apply()` for [`super::read_live`].
+    static LIVE_READ_ACCESS: RefCell<Option<LiveReadAccess>> = const { RefCell::new(None) };
+    /// The host's lightweight combat read builder: serves hot `Unit*`/aura/threat reads without
+    /// fetching the full ~150-subsystem `LiveView`.
+    static COMBAT_READ_ACCESS: RefCell<Option<CombatReadAccess>> = const { RefCell::new(None) };
     /// The host's faction-list access over its own loan ([`set_reputation_access`]).
     static REPUTATION_ACCESS: RefCell<Option<ReputationAccess>> = const { RefCell::new(None) };
 }
@@ -91,6 +96,26 @@ pub type LiveAccess = fn(&mut dyn FnMut(&mut dyn LiveState)) -> bool;
 /// loan made by [`lend`].
 pub fn set_live_access(access: LiveAccess) {
     LIVE_ACCESS.with_borrow_mut(|a| *a = Some(access));
+}
+
+/// Builds a read-only live view over the innermost loan and runs the closure on it; `false` when
+/// nothing of the host's type is lent.
+pub type LiveReadAccess = fn(&mut dyn FnMut(&dyn LiveState)) -> bool;
+
+/// Name the host's read-only view builder, read by [`super::read_live`] over a loan made by
+/// [`lend`] so read verbs skip `SystemState::apply`.
+pub fn set_live_read_access(access: LiveReadAccess) {
+    LIVE_READ_ACCESS.with_borrow_mut(|a| *a = Some(access));
+}
+
+/// Builds the host's lightweight [`CombatRead`] view over the innermost loan; `false` when
+/// nothing of the host's type is lent.
+pub type CombatReadAccess = fn(&mut dyn FnMut(&dyn CombatRead)) -> bool;
+
+/// Name the host's lightweight combat read builder, read by [`super::read_combat`] over a loan
+/// made by [`lend`].
+pub fn set_combat_read_access(access: CombatReadAccess) {
+    COMBAT_READ_ACCESS.with_borrow_mut(|a| *a = Some(access));
 }
 
 /// Runs the closure on the host's faction list and faction table over the innermost loan; `false`
@@ -221,7 +246,30 @@ pub(crate) fn live<R>(f: impl FnOnce(&mut dyn LiveState) -> R) -> Option<R> {
 
 /// [`super::read_live`]'s way to the view.
 pub(crate) fn live_ref<R>(f: impl FnOnce(&dyn LiveState) -> R) -> Option<R> {
+    let access = LOANS.with_borrow(|l| l.live.last().map(|Loan(_, access)| *access))?;
+    if access.is_none() {
+        if let Some(read_access) = LIVE_READ_ACCESS.with_borrow(|a| *a) {
+            let mut f = Some(f);
+            let mut out = None;
+            read_access(&mut |l| out = f.take().map(|f| f(l)));
+            return out;
+        }
+    }
     live(|l| f(l))
+}
+
+/// [`super::read_combat`]'s fast path over the host loan; returns `None` on fixture loans so
+/// callers fall back to [`live_ref`].
+pub(crate) fn combat_ref<R>(f: impl FnOnce(&dyn CombatRead) -> R) -> Option<R> {
+    let access = LOANS.with_borrow(|l| l.live.last().map(|Loan(_, access)| *access))?;
+    if access.is_some() {
+        return None;
+    }
+    let combat_access = COMBAT_READ_ACCESS.with_borrow(|a| *a)?;
+    let mut f = Some(f);
+    let mut out = None;
+    combat_access(&mut |c| out = f.take().map(|f| f(c)));
+    out
 }
 
 #[cfg(test)]

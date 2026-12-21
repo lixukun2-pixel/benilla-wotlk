@@ -208,6 +208,9 @@ fn apply_mobile_defaults() {
     set_env_default("WOW_NO_ZFILL", "1");
     set_env_default("WOW_DISTANT_RIG_LOD", "1");
     set_env_default("WOW_TEX_MAX_DIM", "512");
+    // Cap Bevy's per-frame compute pool at 2 threads on Android to reduce futex wakeup contention
+    // and reserve thermal/power headroom for the single-threaded main loop on big/prime cores.
+    set_env_default("WOW_COMPUTE_THREADS", "2");
 }
 
 #[cfg(target_os = "android")]

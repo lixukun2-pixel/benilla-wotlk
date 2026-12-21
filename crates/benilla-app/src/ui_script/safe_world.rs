@@ -5,7 +5,7 @@
 //! the cast entry from a `UNIT_SPELLCAST_SENT` listener before the outer GCD arm (`0x80b556`,
 //! `0x80b583`); a borrow held across one panics in the listener, never aliases.
 
-use benilla_ui::script::{world_loan, LiveState, ScriptValue, UiScript};
+use benilla_ui::script::{world_loan, CombatRead, LiveState, ScriptValue, UiScript};
 use bevy::prelude::*;
 
 /// Run `f` on the VM with the `World` lent to every verb it reaches; `None` with no VM. The VM stays
@@ -23,6 +23,8 @@ pub(crate) fn lend_to<R>(
 ) -> R {
     let lua = script.lua().clone();
     world_loan::set_live_access(live_access);
+    world_loan::set_live_read_access(live_read_access);
+    world_loan::set_combat_read_access(combat_read_access);
     world_loan::set_reputation_access(crate::ui_reputation::live_access);
     benilla_ui::script::set_apply(&lua, crate::script_calls::apply_in_call);
     benilla_ui::script::set_world_frame_step(&lua, crate::game_loop::run_world_frame_work);
@@ -74,9 +76,20 @@ pub(crate) fn raise(world: &mut World, event: &'static str, args: Vec<ScriptValu
     lend(world, |script| script.fire_event(event, args));
 }
 
-/// The verbs' view over the lent `World`, built for the one read.
+/// The verbs' view over the lent `World`, built for the one write/read.
 fn live_access(f: &mut dyn FnMut(&mut dyn LiveState)) -> bool {
     with_world(|w| super::live::with_world_view(w, |l| f(l))).is_some()
+}
+
+/// Read-only live view over the lent `World`: skips `SystemState::apply`.
+fn live_read_access(f: &mut dyn FnMut(&dyn LiveState)) -> bool {
+    with_world(|w| super::live::with_world_view_read(w, |l| f(l))).is_some()
+}
+
+/// Lightweight combat read view over the lent `World`: serves hot `Unit*`/aura/threat queries
+/// without fetching all ~150 `LiveView` subsystems.
+fn combat_read_access(f: &mut dyn FnMut(&dyn CombatRead)) -> bool {
+    with_world(|w| super::live::with_combat_view(w, |c| f(c))).is_some()
 }
 
 #[cfg(test)]

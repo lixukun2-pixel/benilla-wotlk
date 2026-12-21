@@ -1,6 +1,6 @@
 //! The VM's live view of the client and the events a packet handler fires. 12340's verbs read the live object when called (`0x60f396`) and a handler fires its events once its changes apply (`0x520fe0`). [`LiveView`] is the [`LiveState`] over the `World` every call into Lua is lent: every system that calls into Lua is exclusive and lends the `World` ([`with_live_world`], [`lend_world`]), and a verb builds the view over it at the call ([`with_world_view`]). [`UiEvents`] is the queue a handler fires into, emptied into the VM once that handler's commands apply.
 
-use benilla_ui::script::{LiveState, ScriptValue, UiScript};
+use benilla_ui::script::{CombatRead, LiveState, ScriptValue, UiScript};
 use bevy::ecs::system::{SystemParam, SystemState};
 use bevy::prelude::*;
 
@@ -4334,21 +4334,171 @@ fn name_of(event: &UiEvent) -> &'static str {
 
 /// What [`with_world_view`] lends: the view as a system lends it, owning what it may write.
 /// The cached parameter state [`with_world_view`] builds the view from.
+///
+/// Boxed inside an `Option` slot so borrowing it is an 8-byte pointer swap rather than moving
+/// the ~39 KB `SystemState<LiveView>` out of and back into Bevy's resource storage on every
+/// Lua API call.
 #[derive(Resource)]
-pub(super) struct LiveViewState(SystemState<LiveView<'static, 'static>>);
+pub(super) struct LiveViewState(Option<Box<SystemState<LiveView<'static, 'static>>>>);
 
-/// The view's state taken out of the world for a read, put back on return and on unwind.
+/// The view's state taken out of the world for a read/write, put back on return and on unwind.
 struct HeldState<'w> {
     world: &'w mut World,
-    state: Option<LiveViewState>,
+    state: Option<Box<SystemState<LiveView<'static, 'static>>>>,
 }
 
 impl Drop for HeldState<'_> {
     fn drop(&mut self) {
         if let Some(state) = self.state.take() {
-            self.world.insert_resource(state);
+            if let Some(mut slot) = self.world.get_resource_mut::<LiveViewState>() {
+                slot.0 = Some(state);
+            } else {
+                self.world.insert_resource(LiveViewState(Some(state)));
+            }
         }
     }
+}
+
+fn take_live_state(world: &mut World) -> Box<SystemState<LiveView<'static, 'static>>> {
+    if let Some(mut slot) = world.get_resource_mut::<LiveViewState>() {
+        if let Some(state) = slot.0.take() {
+            return state;
+        }
+    }
+    Box::new(SystemState::new(world))
+}
+
+/// Lightweight read-only combat view for hot `Unit*`, aura and threat queries.
+/// Avoids fetching ~150 unrelated `LiveView` subsystems on every combat API call.
+#[derive(SystemParam)]
+pub(crate) struct CombatReadView<'w, 's> {
+    index: Option<Res<'w, crate::net::GuidIndex>>,
+    stores: Query<'w, 's, &'static crate::net::ObjectStore>,
+    selection: Option<Res<'w, crate::target::Selection>>,
+    units: crate::ui_unit::TokenView<'w, 's>,
+    unit_live: crate::ui_unit::held::UnitLive<'w, 's>,
+    aura: crate::ui_aura::AuraLive<'w, 's>,
+    threat: crate::ui_threat::ThreatLive<'w, 's>,
+}
+
+impl CombatReadView<'_, '_> {
+    fn unit(&self, guid: u64) -> Option<&benilla_protocol::ObjectFields> {
+        let &entity = self.index.as_ref()?.0.get(&guid)?;
+        let fields = &self.stores.get(entity).ok()?.0;
+        fields.is_unit().then_some(fields)
+    }
+}
+
+impl CombatRead for CombatReadView<'_, '_> {
+    fn unit_flags(&self, guid: u64) -> Option<u32> {
+        self.unit(guid).map(|f| f.unit_flags())
+    }
+
+    fn unit_health(&self, guid: u64) -> Option<u32> {
+        self.unit(guid).map(|f| f.unit_health().unwrap_or(0))
+    }
+
+    fn unit_dynamic_flags(&self, guid: u64) -> Option<u32> {
+        self.unit(guid).map(|f| f.unit_dynamic_flags())
+    }
+
+    fn player_flags(&self, guid: u64) -> Option<u32> {
+        self.unit(guid)
+            .filter(|f| f.object_type() == Some(benilla_protocol::messages::ObjectType::Player))
+            .map(|f| f.player_flags())
+    }
+
+    fn unit_state(&self, guid: u64) -> Option<Option<benilla_ui::script::UnitState>> {
+        self.unit_live.state(guid)
+    }
+
+    fn unit_name(&self, guid: u64) -> Option<Option<String>> {
+        self.unit_live.name(guid)
+    }
+
+    fn unit_base(&self, base: benilla_ui::script::UnitBase) -> Option<u64> {
+        let units = self
+            .units
+            .at(self.selection.as_deref().and_then(|s| s.guid));
+        Some(crate::ui_unit::tokens::base(&units, base).unwrap_or(0))
+    }
+
+    fn unit_token_fast(
+        &self,
+        base: benilla_ui::script::UnitBase,
+        hops: benilla_ui::script::Hops<'_>,
+        focus: u64,
+    ) -> Option<Option<u64>> {
+        use benilla_ui::script::UnitBase;
+        if matches!(base, UnitBase::Npc | UnitBase::QuestNpc) {
+            return None;
+        }
+        let units = self
+            .units
+            .at(self.selection.as_deref().and_then(|s| s.guid));
+        let guid = match base {
+            UnitBase::Focus => focus,
+            base => crate::ui_unit::tokens::base(&units, base).unwrap_or(0),
+        };
+        Some(
+            (guid != 0 || hops.is_empty())
+                .then(|| crate::ui_unit::tokens::follow(&units, guid, hops))
+                .flatten(),
+        )
+    }
+
+    fn unit_hops(&self, guid: u64, hops: benilla_ui::script::Hops<'_>) -> Option<Option<u64>> {
+        let units = self
+            .units
+            .at(self.selection.as_deref().and_then(|s| s.guid));
+        Some(crate::ui_unit::tokens::follow(&units, guid, hops))
+    }
+
+    fn unit_aura_slots(
+        &self,
+        guid: u64,
+        ui_now: f64,
+    ) -> Option<Option<benilla_ui::script::UnitAuraSlots>> {
+        Some(self.aura.slots(guid, ui_now))
+    }
+
+    fn threat_list(&self, mob: u64) -> Option<benilla_ui::script::ThreatList> {
+        self.threat.list(mob)
+    }
+
+    fn threat_situation(&self, guid: u64) -> u8 {
+        self.threat.situation(guid)
+    }
+}
+
+/// Cached parameter state for [`with_combat_view`], boxed for zero-copy pointer swap.
+#[derive(Resource)]
+pub(super) struct CombatReadViewState(Option<Box<SystemState<CombatReadView<'static, 'static>>>>);
+
+struct HeldCombatState<'w> {
+    world: &'w mut World,
+    state: Option<Box<SystemState<CombatReadView<'static, 'static>>>>,
+}
+
+impl Drop for HeldCombatState<'_> {
+    fn drop(&mut self) {
+        if let Some(state) = self.state.take() {
+            if let Some(mut slot) = self.world.get_resource_mut::<CombatReadViewState>() {
+                slot.0 = Some(state);
+            } else {
+                self.world.insert_resource(CombatReadViewState(Some(state)));
+            }
+        }
+    }
+}
+
+fn take_combat_state(world: &mut World) -> Box<SystemState<CombatReadView<'static, 'static>>> {
+    if let Some(mut slot) = world.get_resource_mut::<CombatReadViewState>() {
+        if let Some(state) = slot.0.take() {
+            return state;
+        }
+    }
+    Box::new(SystemState::new(world))
 }
 
 /// Run `f` on the VM with the `World` lent to every verb it reaches; `None` with no VM.
@@ -4373,23 +4523,57 @@ pub(crate) fn lend_world<R>(
 pub(crate) fn with_world_view<R>(world: &mut World, f: impl FnOnce(&mut LiveView) -> R) -> R {
     #[cfg(test)]
     VIEW_BUILDS.with(|n| n.set(n.get() + 1));
-    let state = match world.remove_resource::<LiveViewState>() {
-        Some(state) => state,
-        None => LiveViewState(SystemState::new(world)),
-    };
+    let state = take_live_state(world);
     let mut held = HeldState {
         world,
         state: Some(state),
     };
     let HeldState { world, state } = &mut held;
-    let state = state.as_mut().expect("held until the drop");
+    let state = state.as_deref_mut().expect("held until the drop");
     let out = {
-        let mut view = state.0.get_mut(world);
+        let mut view = state.get_mut(world);
         f(&mut view)
     };
     // The queued commands a write made inside its call (the cursor's window icon, `0x6162c0`)
     // apply before the call returns.
-    state.0.apply(world);
+    state.apply(world);
+    out
+}
+
+/// Read-only counterpart to [`with_world_view`]: skips [`SystemState::apply`] because a
+/// `&LiveView` reader cannot enqueue `Commands` or mutate deferred parameter buffers.
+pub(crate) fn with_world_view_read<R>(world: &mut World, f: impl FnOnce(&LiveView) -> R) -> R {
+    #[cfg(test)]
+    VIEW_BUILDS.with(|n| n.set(n.get() + 1));
+    let state = take_live_state(world);
+    let mut held = HeldState {
+        world,
+        state: Some(state),
+    };
+    let HeldState { world, state } = &mut held;
+    let state = state.as_deref_mut().expect("held until the drop");
+    let out = {
+        let view = state.get_mut(world);
+        f(&view)
+    };
+    out
+}
+
+/// Fast read-only view for hot combat `Unit*`, aura and threat queries.
+pub(crate) fn with_combat_view<R>(world: &mut World, f: impl FnOnce(&CombatReadView) -> R) -> R {
+    #[cfg(test)]
+    VIEW_BUILDS.with(|n| n.set(n.get() + 1));
+    let state = take_combat_state(world);
+    let mut held = HeldCombatState {
+        world,
+        state: Some(state),
+    };
+    let HeldCombatState { world, state } = &mut held;
+    let state = state.as_deref_mut().expect("held until the drop");
+    let out = {
+        let view = state.get_mut(world);
+        f(&view)
+    };
     out
 }
 

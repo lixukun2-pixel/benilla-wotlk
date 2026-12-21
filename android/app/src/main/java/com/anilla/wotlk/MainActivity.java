@@ -255,8 +255,8 @@ public class MainActivity extends GameActivity {
 
     private int[] collectAdpfThreadIds() {
         LinkedHashSet<Integer> primary = new LinkedHashSet<>();
-        LinkedHashSet<Integer> workers = new LinkedHashSet<>();
-        // 优先登记调用本方法的 Rust 主线程 TID
+        // 优先登记调用本方法的 Rust 主线程 TID，仅聚焦关键路径线程（主线程 + 渲染线程），
+        // 不再混入 4 个低负载 Compute Task Pool 线程，避免稀释 HyperOS 对主线程冲超大核的提频权重。
         int callerTid = Process.myTid();
         if (callerTid > 0) {
             primary.add(callerTid);
@@ -280,21 +280,13 @@ public class MainActivity extends GameActivity {
                 }
                 if (comm.startsWith("android_main")) {
                     primary.add(tid);
-                } else if (comm.startsWith("Compute Task")) {
-                    workers.add(tid);
                 }
             }
         }
-        ArrayList<Integer> merged = new ArrayList<>(8);
+        ArrayList<Integer> merged = new ArrayList<>(4);
         for (Integer t : primary) {
-            if (merged.size() >= 8) break;
+            if (merged.size() >= 4) break;
             merged.add(t);
-        }
-        for (Integer t : workers) {
-            if (merged.size() >= 8) break;
-            if (!primary.contains(t)) {
-                merged.add(t);
-            }
         }
         int[] out = new int[merged.size()];
         for (int i = 0; i < merged.size(); i++) {

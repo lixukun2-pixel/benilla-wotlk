@@ -605,6 +605,35 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
 /// the Lua call, as stock callers use the addon on the next line (`UIParent.lua:577`).
 /// `UpdateAddOnMemoryUsage` (`0x511510`): every owner's bytes, from a walk of the whole heap.
 fn update_memory_usage(lua: &Lua) -> mlua::Result<()> {
+    #[cfg(target_os = "android")]
+    {
+        // Walking the entire Lua 5.1 heap across 20+ heavy addons (Details, Questie, DBM,
+        // DragonUI) freezes the mobile main thread for 750–930 ms whenever addons poll it every
+        // 15 s. Once an initial snapshot exists, skip full scans in combat and throttle
+        // out-of-combat scans to at most once every 60 seconds.
+        const ANDROID_MEM_SCAN_INTERVAL_SECS: f64 = 60.0;
+        thread_local! {
+            static LAST_MEM_SCAN: std::cell::Cell<Option<std::time::Instant>> =
+                const { std::cell::Cell::new(None) };
+        }
+        let (in_combat, has_snapshot) = {
+            let model = lua
+                .app_data_ref::<crate::script::ModelCell>()
+                .expect("model");
+            (!model.protected_actions_allowed, !model.addon_memory.is_empty())
+        };
+        if has_snapshot {
+            if in_combat {
+                return Ok(());
+            }
+            if let Some(prev) = LAST_MEM_SCAN.with(std::cell::Cell::get) {
+                if prev.elapsed().as_secs_f64() < ANDROID_MEM_SCAN_INTERVAL_SECS {
+                    return Ok(());
+                }
+            }
+        }
+        LAST_MEM_SCAN.with(|c| c.set(Some(std::time::Instant::now())));
+    }
     let mut usage = vec![0usize; GC_OWNERS];
     // SAFETY: the walk reads the heap of the state it is handed and writes `GC_OWNERS` cells.
     unsafe {
