@@ -184,6 +184,21 @@ UI.BACKDROP_TOOLTIP = {
   insets = { left = 3, right = 3, top = 3, bottom = 3 },
 }
 
+-- 通用：绑定任意容器点击空白处自动关闭装备对比浮卡（使用 HookScript，不覆盖原有 OnMouseDown）
+function UI.BindDismissCompare(frame, enableMouse)
+  if not frame or not frame.HookScript then return end
+  if enableMouse and frame.EnableMouse then
+    frame:EnableMouse(true)
+  end
+  if frame._anillaDismissCompareBound then return end
+  frame._anillaDismissCompareBound = true
+  frame:HookScript("OnMouseDown", function()
+    if UI.IsCompareShown and UI.IsCompareShown() then
+      UI.HideCompare()
+    end
+  end)
+end
+
 function UI.ApplyWindowStyle(frame, opts)
   opts = opts or {}
   frame:SetBackdrop(UI.BACKDROP_WINDOW)
@@ -192,12 +207,14 @@ function UI.ApplyWindowStyle(frame, opts)
   frame:EnableMouse(true)
   frame:SetClampedToScreen(true)
   frame:SetFrameStrata(opts.strata or "HIGH")
+  UI.BindDismissCompare(frame, false)
 
   -- 顶栏暗石条
   local header = CreateFrame("Frame", nil, frame)
   header:SetHeight(opts.headerH or 52)
   header:SetPoint("TOPLEFT", frame, "TOPLEFT", 8, -8)
   header:SetPoint("TOPRIGHT", frame, "TOPRIGHT", -8, -8)
+  UI.BindDismissCompare(header, true)
   local hbg = header:CreateTexture(nil, "BACKGROUND")
   hbg:SetAllPoints(header)
   hbg:SetTexture("Interface\\Buttons\\WHITE8X8")
@@ -332,6 +349,7 @@ function UI.CreateInsetBox(parent, isParchment)
     box:SetBackdropColor(0.075, 0.068, 0.062, 0.95)
     box:SetBackdropBorderColor(0.42, 0.38, 0.34, 1)
   end
+  UI.BindDismissCompare(box, false)
   return box
 end
 
@@ -462,6 +480,8 @@ function UI.CreateScrollBox(parent, w, h)
   child:SetSize((w or 300) - 10, h or 300)
   sf:SetScrollChild(child)
   sf.content = child
+  UI.BindDismissCompare(sf, false)
+  UI.BindDismissCompare(child, false)
 
   -- 右侧经典石铁细轨 + 滑块指示器
   local track = CreateFrame("Frame", nil, sf)
@@ -574,6 +594,7 @@ function UI.CreateTooltipViewer(parent, w, h)
   sf:SetPoint("BOTTOMRIGHT", box, "BOTTOMRIGHT", -8, 8)
   box.scroll = sf
   box.rows = {}
+  UI.BindDismissCompare(box, false)
 
   function box:SetLines(lines)
     local content = sf.content
@@ -736,13 +757,14 @@ function UI.IsCompareShown()
 end
 
 -- 一键显示/关闭原版装备对比浮卡（纯原生 SetHyperlinkCompareItem 扫描 + 专用轻量浮卡，零卡顿不失灵）
--- opts 可为 nil / link 字符串 / { link = ..., compareOnly = true }
+-- opts 可为 nil / link 字符串 / { link = ..., compareOnly = true, silent = true }
 function UI.ShowCompare(anchor, setterFn, side, opts)
   UI.HideCompare()
-  local linkHint, compareOnly = nil, false
+  local linkHint, compareOnly, silent = nil, false, false
   if type(opts) == "table" then
     linkHint = opts.link
     compareOnly = opts.compareOnly and true or false
+    silent = opts.silent and true or false
   elseif type(opts) == "string" then
     linkHint = opts
   end
@@ -782,10 +804,12 @@ function UI.ShowCompare(anchor, setterFn, side, opts)
   scanTT:Hide()
 
   if #results == 0 then
-    if compareOnly then
-      UI.Toast("当前部位未装备物品，无可对比", 0.92, 0.84, 0.58)
-    else
-      UI.Toast("无法读取该物品属性信息", 0.92, 0.80, 0.45)
+    if not silent then
+      if compareOnly then
+        UI.Toast("当前部位未装备物品，无可对比", 0.92, 0.84, 0.58)
+      else
+        UI.Toast("无法读取该物品属性信息", 0.92, 0.80, 0.45)
+      end
     end
     return false
   end
@@ -875,8 +899,21 @@ local function refreshBackdrop()
   end
 end
 
-backdrop:SetScript("OnClick", function()
+backdrop:SetScript("OnMouseDown", function(self)
   if hasStaticPopupShown() then return end
+  if UI.IsCompareShown() then
+    UI.HideCompare()
+    self._dismissedCompareAt = GetTime and GetTime() or 0
+  end
+end)
+
+backdrop:SetScript("OnClick", function(self)
+  if hasStaticPopupShown() then return end
+  local now = GetTime and GetTime() or 0
+  if self._dismissedCompareAt and (now - self._dismissedCompareAt) < 0.35 then
+    self._dismissedCompareAt = nil
+    return
+  end
   if UI.IsCompareShown() then
     UI.HideCompare()
     return
@@ -894,6 +931,15 @@ backdrop:SetScript("OnClick", function()
   UI.HideCompare()
   refreshBackdrop()
 end)
+
+-- 非阻塞浮窗（如拾取/Roll）弹出对比卡片时，轻点游戏世界空白处同样可关闭对比卡片
+if WorldFrame and WorldFrame.HookScript then
+  pcall(WorldFrame.HookScript, WorldFrame, "OnMouseDown", function()
+    if UI.IsCompareShown() then
+      UI.HideCompare()
+    end
+  end)
+end
 
 function UI.RegisterModal(frame, opts)
   opts = opts or {}

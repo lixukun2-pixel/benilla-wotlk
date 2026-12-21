@@ -1182,69 +1182,518 @@ if UI.ShouldTakeOver("characterpanel") then
 end
 
 --------------------------------------------------------------------------------
--- B. 观察目标面板（AnillaInspectFrame）
+-- B. 观察目标面板（AnillaInspectFrame：装备 / PvP / 天赋）
 --------------------------------------------------------------------------------
 if UI.ShouldTakeOver("inspectframe") then
   local insFrame = nil
-  local insUnit = "target"
-  local insSelSlot = 1
+  local insState = {
+    unit = "target",
+    mainTab = 1,       -- 1=装备 2=PvP 3=天赋
+    selSlot = 1,       -- 当前选中的装备槽位
+    talentGroup = nil, -- nil=自动跟随目标当前激活天赋组
+    talentTab = nil,   -- nil=自动选中点数最多的主修系
+    selTalent = nil,   -- 当前点选查看详情的天赋索引
+  }
 
-  local function refreshInspect()
-    if not insFrame or not insFrame:IsShown() then return end
-    if not UnitExists(insUnit) then insFrame:Hide(); return end
-    local name = UnitName(insUnit) or "目标"
-    local lvl = UnitLevel(insUnit) or "??"
-    local race = UnitRace(insUnit) or ""
-    local cls = UnitClass(insUnit) or ""
-    local avgIlvl = calcUnitAvgIlvlAndDur(insUnit)
-    insFrame.titleText:SetText(string.format("观察：%s · %s级 %s %s  |  平均装等 %d", name, tostring(lvl), race, cls, avgIlvl))
-    if SetPortraitTexture and insFrame.portraitBadge then
-      pcall(SetPortraitTexture, insFrame.portraitBadge.icon, insUnit)
-    end
+  local function safeInspectCall(fn, ...)
+    if not fn then return nil end
+    local ok, a, b, c, d, e, f, g, h = pcall(fn, ...)
+    if ok then return a, b, c, d, e, f, g, h end
+    return nil
+  end
+
+  local function refreshInspectEquip(autoCompare)
+    if not insFrame then return end
+    local unit = insState.unit
     if insFrame.model and insFrame.model.SetUnit then
-      pcall(insFrame.model.SetUnit, insFrame.model, insUnit)
+      pcall(insFrame.model.SetUnit, insFrame.model, unit)
+      local rot = insFrame.model._rot or 0.61
+      if insFrame.model.SetRotation then
+        pcall(insFrame.model.SetRotation, insFrame.model, rot)
+      elseif insFrame.model.SetFacing then
+        pcall(insFrame.model.SetFacing, insFrame.model, rot)
+      end
     end
+
     for _, def in ipairs(SLOT_DEFS) do
       local b = insFrame.slots[def.id]
-      local tex = GetInventoryItemTexture(insUnit, def.id)
-      local q = GetInventoryItemQuality(insUnit, def.id)
-      local link = GetInventoryItemLink(insUnit, def.id)
+      local tex = GetInventoryItemTexture(unit, def.id)
+      local q = GetInventoryItemQuality(unit, def.id)
+      local link = GetInventoryItemLink(unit, def.id)
       if tex then
         b.icon:SetTexture(tex); b.icon:Show()
         local qr, qg, qb = UI.QualityColor(q)
         b:SetBorderColor(q and q >= 2 and qr or 0.55, q and q >= 2 and qg or 0.52, q and q >= 2 and qb or 0.47, 1, 2)
         local ilvl = link and GetItemInfo and select(4, GetItemInfo(link)) or 0
         b.ilvlText:SetText(ilvl > 1 and tostring(ilvl) or "")
+        b.countText:SetText("")
       else
         b.icon:Hide(); b.ilvlText:SetText("")
+        b.countText:SetText(def.label)
+        b.countText:SetTextColor(0.58, 0.55, 0.50)
         b:SetBorderColor(0.32, 0.29, 0.26, 0.85, 2)
       end
-      if insSelSlot == def.id then b.selGlow:Show() else b.selGlow:Hide() end
+      if insState.selSlot == def.id then
+        b.selGlow:Show()
+        b:SetBorderColor(1.0, 0.84, 0.12, 1, 3)
+      else
+        b.selGlow:Hide()
+      end
     end
-    local link = GetInventoryItemLink(insUnit, insSelSlot)
+
+    local link = GetInventoryItemLink(unit, insState.selSlot)
     if link then
-      insFrame.detail:SetLines(UI.ScanTooltip(function(tt) tt:SetInventoryItem(insUnit, insSelSlot) end))
+      local lines = UI.ScanTooltip(function(tt) tt:SetInventoryItem(unit, insState.selSlot) end)
+      if lines and #lines > 0 then
+        insFrame.detail:SetLines(lines)
+      else
+        local iname = GetItemInfo and GetItemInfo(link) or link
+        insFrame.detail:Clear(tostring(iname) .. "\n\n正在向服务器读取装备详情...")
+      end
+      insFrame.btnTry:Enable()
+      insFrame.btnChat:Enable()
+      if autoCompare then
+        UI.ShowCompare(insFrame.equipRightBox, function(tt)
+          tt:SetInventoryItem(unit, insState.selSlot)
+        end, "LEFT", { link = link, compareOnly = true, silent = true })
+      end
     else
-      insFrame.detail:Clear("该部位未装备物品，或正在向服务器请求观察数据...")
+      local def = SLOT_BY_ID[insState.selSlot]
+      insFrame.detail:Clear("该部位 [" .. (def and def.label or "") .. "] 未装备物品，或正在向服务器请求观察数据...")
+      insFrame.btnTry:Disable()
+      insFrame.btnChat:Disable()
+      if autoCompare then
+        UI.HideCompare()
+      end
+    end
+  end
+
+  local function refreshInspectPvP()
+    if not insFrame then return end
+    local unit = insState.unit
+    local hasData = (HasInspectHonorData and HasInspectHonorData()) and true or false
+    if not hasData and RequestInspectHonorData then
+      pcall(RequestInspectHonorData)
+    end
+
+    local todayHK, todayHonor, yestHK, yestHonor, lifeHK, highRank = 0, 0, 0, 0, 0, 0
+    if GetInspectHonorData then
+      local a, b, c, d, e, f = safeInspectCall(GetInspectHonorData)
+      todayHK = a or 0
+      todayHonor = b or 0
+      yestHK = c or 0
+      yestHonor = d or 0
+      lifeHK = e or 0
+      highRank = f or 0
+    end
+
+    local facEn, facZh = safeInspectCall(UnitFactionGroup, unit)
+    local facLabel = facZh or (facEn == "Horde" and "部落" or (facEn == "Alliance" and "联盟" or "中立"))
+    if facEn == "Horde" then
+      insFrame.pvpFactionText:SetTextColor(1.0, 0.30, 0.25)
+    elseif facEn == "Alliance" then
+      insFrame.pvpFactionText:SetTextColor(0.32, 0.68, 1.0)
+    else
+      insFrame.pvpFactionText:SetTextColor(0.95, 0.85, 0.45)
+    end
+    insFrame.pvpFactionText:SetText(facLabel .. " · PvP 荣誉统计")
+    if hasData then
+      insFrame.pvpStatusText:SetText("已同步服务器荣誉与竞技场数据")
+      insFrame.pvpStatusText:SetTextColor(0.42, 0.92, 0.46)
+    else
+      insFrame.pvpStatusText:SetText("正在向服务器请求目标 PvP 数据...")
+      insFrame.pvpStatusText:SetTextColor(0.88, 0.78, 0.48)
+    end
+
+    insFrame.pvpLifeVal:SetText(tostring(math.floor(lifeHK)))
+    local rows = {
+      { "今日荣誉击杀", tostring(math.floor(todayHK)), 1.0, 0.92, 0.65 },
+      { "今日获得荣誉", tostring(math.floor(todayHonor)), 1.0, 0.82, 0.15 },
+      { "昨日荣誉击杀", tostring(math.floor(yestHK)), 0.92, 0.92, 0.92 },
+      { "昨日获得荣誉", tostring(math.floor(yestHonor)), 0.92, 0.85, 0.65 },
+      { "历史最高军衔", highRank > 0 and ("军衔 " .. tostring(math.floor(highRank))) or "无", 0.75, 0.88, 1.0 },
+    }
+    for i, info in ipairs(rows) do
+      local r = insFrame.pvpStatRows[i]
+      if r then
+        r.left:SetText(info[1])
+        r.right:SetText(info[2])
+        r.right:SetTextColor(info[3], info[4], info[5])
+      end
+    end
+
+    -- 扫描目标 3 支竞技场战队（2v2 / 3v3 / 5v5）
+    local bySize = {}
+    if GetInspectArenaTeamData then
+      for idx = 1, 3 do
+        local tname, tsize, rating, games, wins, played, personal = safeInspectCall(GetInspectArenaTeamData, idx)
+        if tname and tname ~= "" and tsize and tsize > 0 then
+          bySize[tsize] = {
+            name = tname,
+            size = tsize,
+            rating = rating or 0,
+            games = games or 0,
+            wins = wins or 0,
+            played = played or 0,
+            personal = personal or 0,
+          }
+        end
+      end
+    end
+
+    local brackets = {
+      { size = 2, label = "2v2 竞技场" },
+      { size = 3, label = "3v3 竞技场" },
+      { size = 5, label = "5v5 竞技场" },
+    }
+    for i, br in ipairs(brackets) do
+      local card = insFrame.arenaCards[i]
+      local t = bySize[br.size]
+      if t then
+        local losses = math.max(0, t.games - t.wins)
+        local winRate = t.games > 0 and math.floor((t.wins / t.games) * 100 + 0.5) or 0
+        card:SetBackdropBorderColor(0.76, 0.65, 0.40, 1)
+        card.title:SetText(string.format("[%s]  %s", br.label, t.name))
+        card.title:SetTextColor(1.0, 0.84, 0.15)
+        card.rating:SetText("战队等级 " .. tostring(math.floor(t.rating)))
+        card.rating:SetTextColor(0.30, 1.0, 0.42)
+        card.line1:SetText(string.format("个人等级：%d    个人参赛：%d 场", math.floor(t.personal), math.floor(t.played)))
+        card.line1:SetTextColor(0.94, 0.90, 0.82)
+        card.line2:SetText(string.format("本季战绩：%d 胜 / %d 负（共 %d 场 · 胜率 %d%%）", math.floor(t.wins), math.floor(losses), math.floor(t.games), winRate))
+        card.line2:SetTextColor(0.78, 0.86, 0.96)
+      else
+        card:SetBackdropBorderColor(0.38, 0.35, 0.31, 0.95)
+        card.title:SetText("[" .. br.label .. "]")
+        card.title:SetTextColor(0.76, 0.72, 0.64)
+        card.rating:SetText("未加入战队")
+        card.rating:SetTextColor(0.58, 0.55, 0.50)
+        card.line1:SetText("目标当前未加入此赛制竞技场战队")
+        card.line1:SetTextColor(0.58, 0.56, 0.52)
+        card.line2:SetText(hasData and "暂无战队战绩记录" or "等待服务器返回竞技场数据...")
+        card.line2:SetTextColor(0.50, 0.48, 0.45)
+      end
+    end
+  end
+
+  local function refreshInspectTalentDetail(groupIdx, tabsMeta)
+    if not insFrame then return end
+    local tab = insState.talentTab or 1
+    if insState.selTalent then
+      local lines = UI.ScanTooltip(function(tt)
+        tt:SetTalent(tab, insState.selTalent, true, false, groupIdx)
+      end)
+      if lines and #lines > 0 then
+        insFrame.talentDetail:SetLines(lines)
+        insFrame.btnTalentOverview:Show()
+        return
+      end
+    end
+
+    insFrame.btnTalentOverview:Hide()
+    local lines = {}
+    if not tabsMeta or #tabsMeta == 0 then
+      insFrame.talentDetail:Clear("正在向服务器请求目标天赋数据...\n\n（10级以下角色或尚未分配天赋值时将显示为空）")
+      return
+    end
+
+    local ptsParts = {}
+    local totalPts = 0
+    local primaryName, primaryPts = tabsMeta[1].name or "天赋", -1
+    for _, tm in ipairs(tabsMeta) do
+      ptsParts[#ptsParts + 1] = tostring(tm.points or 0)
+      totalPts = totalPts + (tm.points or 0)
+      if (tm.points or 0) > primaryPts then
+        primaryPts = tm.points or 0
+        primaryName = tm.name or "天赋"
+      end
+    end
+    lines[#lines + 1] = {
+      left = string.format("配点总览：%s（%s）", primaryPts > 0 and primaryName or "未分配", table.concat(ptsParts, " / ")),
+      lr = 1.0, lg = 0.84, lb = 0.12,
+      right = "共 " .. tostring(totalPts) .. " 点", rr = 0.45, rg = 0.95, rb = 0.55,
+    }
+    lines[#lines + 1] = {
+      left = "轻点左侧任意天赋图标可查看完整说明",
+      lr = 0.72, lg = 0.68, lb = 0.60, right = "",
+    }
+
+    local curMeta = tabsMeta[tab]
+    if curMeta then
+      lines[#lines + 1] = {
+        left = "— " .. (curMeta.name or ("第" .. tab .. "系")) .. " 已点天赋 —",
+        lr = 1.0, lg = 0.82, lb = 0.0, right = tostring(curMeta.points or 0) .. " 点", rr = 1.0, rg = 0.82, rb = 0.0,
+      }
+      local n = safeInspectCall(GetNumTalents, tab, true, false) or 0
+      local added = 0
+      for i = 1, n do
+        local tname, _, tier, _, rank, maxRank = safeInspectCall(GetTalentInfo, tab, i, true, false, groupIdx)
+        if tname and (rank or 0) > 0 then
+          added = added + 1
+          local full = (maxRank or 0) > 0 and rank >= maxRank
+          lines[#lines + 1] = {
+            left = string.format("第%d层 · %s", tier or 1, tname),
+            lr = 0.95, lg = 0.92, lb = 0.84,
+            right = string.format("%d / %d", rank or 0, maxRank or 0),
+            rr = full and 1.0 or 0.30, rg = full and 0.84 or 1.0, rb = full and 0.12 or 0.35,
+          }
+        end
+      end
+      if added == 0 then
+        lines[#lines + 1] = { left = "该系未投入天赋点数", lr = 0.65, lg = 0.62, lb = 0.56, right = "" }
+      end
+    end
+    insFrame.talentDetail:SetLines(lines)
+  end
+
+  local function refreshInspectTalents()
+    if not insFrame then return end
+    local numGroups = safeInspectCall(GetNumTalentGroups, true, false) or 1
+    local activeGroup = safeInspectCall(GetActiveTalentGroup, true, false) or 1
+    if numGroups < 1 then numGroups = 1 end
+    if not insState.talentGroup or insState.talentGroup < 1 or insState.talentGroup > numGroups then
+      insState.talentGroup = activeGroup
+    end
+    local groupIdx = insState.talentGroup
+
+    -- 双天赋按钮显示与高亮
+    if numGroups >= 2 then
+      for g = 1, 2 do
+        local gb = insFrame.talentGroupBtns[g]
+        local baseLbl = (g == 1) and "主天赋" or "副天赋"
+        gb.label:SetText((g == activeGroup) and ("★ " .. baseLbl) or baseLbl)
+        gb:SetActive(groupIdx == g)
+        gb:Show()
+      end
+      insFrame.talentSummaryLabel:Hide()
+    else
+      for g = 1, 2 do insFrame.talentGroupBtns[g]:Hide() end
+      insFrame.talentSummaryLabel:Show()
+    end
+
+    local numTabs = safeInspectCall(GetNumTalentTabs, true, false) or 0
+    local tabsMeta = {}
+    local bestTab, bestPts = 1, -1
+    local ptsList = {}
+    for t = 1, math.min(numTabs, 3) do
+      local tname, ticon, spent = safeInspectCall(GetTalentTabInfo, t, true, false, groupIdx)
+      spent = spent or 0
+      tabsMeta[t] = { name = tname or ("天赋" .. t), icon = ticon, points = spent }
+      ptsList[#ptsList + 1] = tostring(spent)
+      if spent > bestPts then
+        bestPts = spent
+        bestTab = t
+      end
+    end
+
+    if numTabs > 0 then
+      if not insState.talentTab or insState.talentTab < 1 or insState.talentTab > numTabs then
+        insState.talentTab = bestTab
+      end
+      insFrame.talentSummaryLabel:SetText("配点：" .. table.concat(ptsList, " / "))
+    else
+      insState.talentTab = 1
+      insFrame.talentSummaryLabel:SetText("等待天赋数据...")
+    end
+
+    for t = 1, 3 do
+      local tb = insFrame.talentTreeTabs[t]
+      local meta = tabsMeta[t]
+      if meta then
+        tb.label:SetText(string.format("%s (%d)", meta.name, meta.points))
+        tb:SetActive(insState.talentTab == t)
+        tb:Show()
+      else
+        tb:Hide()
+      end
+    end
+
+    -- 渲染选中天赋树的 4 列网格
+    local sf = insFrame.talentScroll
+    local content = sf.content
+    for _, btn in ipairs(insFrame.talentPool) do btn:Hide() end
+
+    if numTabs == 0 then
+      insFrame.talentEmptyHint:SetText("正在向服务器请求目标天赋数据...")
+      insFrame.talentEmptyHint:Show()
+      sf:SetContentHeight(100)
+      refreshInspectTalentDetail(groupIdx, tabsMeta)
+      return
+    end
+
+    local curTab = insState.talentTab
+    local numTalents = safeInspectCall(GetNumTalents, curTab, true, false) or 0
+    if numTalents == 0 then
+      insFrame.talentEmptyHint:SetText("该系暂无可展示的天赋数据")
+      insFrame.talentEmptyHint:Show()
+      sf:SetContentHeight(100)
+      refreshInspectTalentDetail(groupIdx, tabsMeta)
+      return
+    end
+    insFrame.talentEmptyHint:Hide()
+
+    local cw = math.max(460, (sf:GetWidth() or 540) - 16)
+    local colW = math.floor(cw / 4)
+    local rowH = 84
+    local maxTier = 1
+
+    for i = 1, numTalents do
+      local tname, ticon, tier, col, rank, maxRank = safeInspectCall(GetTalentInfo, curTab, i, true, false, groupIdx)
+      tier = tier or 1
+      col = col or 1
+      rank = rank or 0
+      maxRank = maxRank or 1
+      if tier > maxTier then maxTier = tier end
+
+      local node = insFrame.talentPool[i]
+      if not node then
+        node = CreateFrame("Button", nil, content)
+        node:SetSize(colW - 6, rowH - 4)
+        node:RegisterForClicks("LeftButtonUp")
+        local slot = UI.CreateItemSlot(node, 52)
+        slot:SetPoint("TOP", node, "TOP", 0, -2)
+        slot:EnableMouse(false)
+        node.slot = slot
+
+        local nm = node:CreateFontString(nil, "OVERLAY")
+        UI.SetFont(nm, 11, "")
+        nm:SetPoint("TOP", slot, "BOTTOM", 0, -3)
+        nm:SetWidth(colW - 8)
+        nm:SetJustifyH("CENTER")
+        nm:SetWordWrap(false)
+        node.nameText = nm
+
+        node:SetScript("OnClick", function(self)
+          UI.HideCompare()
+          insState.selTalent = self._talentIdx
+          refreshInspectTalents()
+        end)
+        insFrame.talentPool[i] = node
+      end
+
+      node._talentIdx = i
+      node:SetSize(colW - 6, rowH - 4)
+      node.nameText:SetWidth(colW - 8)
+      node:ClearAllPoints()
+      local x = (col - 1) * colW + 3
+      local y = -(8 + (tier - 1) * rowH)
+      node:SetPoint("TOPLEFT", content, "TOPLEFT", x, y)
+
+      local slot = node.slot
+      if ticon and ticon ~= "" then
+        slot.icon:SetTexture(ticon)
+        slot.icon:Show()
+      else
+        slot.icon:Hide()
+      end
+      slot.ilvlText:SetText("")
+      slot.countText:SetText(string.format("%d/%d", rank, maxRank))
+      if rank >= maxRank and maxRank > 0 then
+        slot.icon:SetDesaturated(false)
+        slot.icon:SetVertexColor(1, 1, 1)
+        slot:SetBorderColor(1.0, 0.82, 0.12, 1, 2)
+        slot.countText:SetTextColor(1.0, 0.86, 0.15)
+        node.nameText:SetTextColor(1.0, 0.90, 0.45)
+      elseif rank > 0 then
+        slot.icon:SetDesaturated(false)
+        slot.icon:SetVertexColor(1, 1, 1)
+        slot:SetBorderColor(0.20, 0.90, 0.30, 1, 2)
+        slot.countText:SetTextColor(0.30, 1.0, 0.35)
+        node.nameText:SetTextColor(0.88, 0.95, 0.84)
+      else
+        slot.icon:SetDesaturated(true)
+        slot.icon:SetVertexColor(0.45, 0.45, 0.45)
+        slot:SetBorderColor(0.30, 0.28, 0.26, 0.85, 2)
+        slot.countText:SetTextColor(0.55, 0.53, 0.50)
+        node.nameText:SetTextColor(0.55, 0.53, 0.50)
+      end
+      if insState.selTalent == i then
+        slot.selGlow:Show()
+        slot:SetBorderColor(1.0, 0.88, 0.20, 1, 3)
+      else
+        slot.selGlow:Hide()
+      end
+      node.nameText:SetText(tname or "")
+      node:Show()
+    end
+
+    sf:SetContentHeight(maxTier * rowH + 18)
+    refreshInspectTalentDetail(groupIdx, tabsMeta)
+  end
+
+  local function refreshInspect(autoCompare)
+    if not insFrame or not insFrame:IsShown() then return end
+    local unit = insState.unit
+    if not UnitExists(unit) then insFrame:Hide(); return end
+
+    local name = UnitName(unit) or "目标"
+    local lvl = UnitLevel(unit) or "??"
+    local race = UnitRace(unit) or ""
+    local cls = UnitClass(unit) or ""
+    local avgIlvl = calcUnitAvgIlvlAndDur(unit)
+    insFrame.titleText:SetText(string.format("观察：%s · %s级 %s %s  |  平均装等 %d", name, tostring(lvl), race, cls, avgIlvl))
+    if SetPortraitTexture and insFrame.portraitBadge then
+      pcall(SetPortraitTexture, insFrame.portraitBadge.icon, unit)
+    end
+
+    for k, tabBtn in ipairs(insFrame.mainTabs) do
+      tabBtn:SetActive(insState.mainTab == k)
+    end
+    insFrame.equipPane:Hide()
+    insFrame.pvpPane:Hide()
+    insFrame.talentPane:Hide()
+
+    if insState.mainTab == 1 then
+      insFrame.equipPane:Show()
+      pcall(refreshInspectEquip, autoCompare)
+    elseif insState.mainTab == 2 then
+      insFrame.pvpPane:Show()
+      pcall(refreshInspectPvP)
+    else
+      insFrame.talentPane:Show()
+      pcall(refreshInspectTalents)
     end
   end
 
   local function ensureInspect()
     if insFrame then return insFrame end
-    local W, H = UI.SafeSize(960, 650)
+    local W, H = UI.SafeSize(1040, 656)
     local f = CreateFrame("Frame", "AnillaInspectFrame", UIParent)
     f:SetSize(W, H)
-    f:SetPoint("CENTER", UIParent, "CENTER", 0, 6)
+    f:SetPoint("CENTER", UIParent, "CENTER", 0, 14)
     UI.ApplyWindowStyle(f, {
       title = "观察目标",
       portraitTex = "Interface\\Icons\\INV_Misc_Spyglass_03",
       onClose = function(self) self:Hide() end,
     })
 
-    local leftBox = UI.CreateInsetBox(f, false)
-    leftBox:SetPoint("TOPLEFT", f, "TOPLEFT", 12, -66)
-    leftBox:SetPoint("BOTTOMLEFT", f, "BOTTOMLEFT", 12, 12)
+    -- 底部 3 个经典金属梯形大页签：装备 / PvP / 天赋
+    local tabNames = { "装备", "PvP", "天赋" }
+    f.mainTabs = {}
+    for i, lbl in ipairs(tabNames) do
+      local t = UI.CreateTab(f, lbl, 136, 38, function()
+        UI.HideCompare()
+        insState.mainTab = i
+        if i == 2 and RequestInspectHonorData and not (HasInspectHonorData and HasInspectHonorData()) then
+          pcall(RequestInspectHonorData)
+        end
+        refreshInspect(false)
+      end)
+      t:SetPoint("TOPLEFT", f, "BOTTOMLEFT", 20 + (i - 1) * 144, 4)
+      t:SetActive(i == 1)
+      f.mainTabs[i] = t
+    end
+
+    -- ── 页 1：装备与 3D 模型（点击装备自动与自身同部位对比）──
+    local eqPane = CreateFrame("Frame", nil, f)
+    eqPane:SetPoint("TOPLEFT", f, "TOPLEFT", 12, -66)
+    eqPane:SetPoint("BOTTOMRIGHT", f, "BOTTOMRIGHT", -12, 12)
+    f.equipPane = eqPane
+
+    local leftBox = UI.CreateInsetBox(eqPane, false)
+    leftBox:SetPoint("TOPLEFT", eqPane, "TOPLEFT", 0, 0)
+    leftBox:SetPoint("BOTTOMLEFT", eqPane, "BOTTOMLEFT", 0, 0)
     leftBox:SetWidth(520)
+    UI.BindDismissCompare(leftBox, true)
 
     f.slots = {}
     for _, def in ipairs(SLOT_DEFS) do
@@ -1257,38 +1706,286 @@ if UI.ShouldTakeOver("inspectframe") then
         b:SetPoint("BOTTOM", leftBox, "BOTTOM", (def.row - 2) * 60, 10)
       end
       b:SetScript("OnClick", function()
-        insSelSlot = def.id
-        refreshInspect()
+        insState.selSlot = def.id
+        refreshInspect(true)
       end)
       f.slots[def.id] = b
     end
 
     local model = CreateFrame("PlayerModel", "AnillaInspectModel", leftBox)
     model:SetPoint("TOPLEFT", leftBox, "TOPLEFT", 68, -12)
-    model:SetPoint("BOTTOMRIGHT", leftBox, "BOTTOMRIGHT", -68, 72)
+    model:SetPoint("BOTTOMRIGHT", leftBox, "BOTTOMRIGHT", -68, 108)
     model:SetFrameLevel(leftBox:GetFrameLevel() + 2)
     attachDragRotate(model, 0.61)
     f.model = model
 
-    local rightBox = UI.CreateInsetBox(f, false)
+    local rotHint = leftBox:CreateFontString(nil, "OVERLAY")
+    UI.SetFont(rotHint, 12, "")
+    rotHint:SetTextColor(0.72, 0.68, 0.60, 0.85)
+    rotHint:SetPoint("BOTTOM", leftBox, "BOTTOM", 0, 92)
+    rotHint:SetText("单指左右拖动旋转")
+
+    local btnResetRot = UI.CreateButton(leftBox, "重置视角", 98, 26, function()
+      UI.HideCompare()
+      model._rot = 0.61
+      if model.SetRotation then
+        pcall(model.SetRotation, model, 0.61)
+      elseif model.SetFacing then
+        pcall(model.SetFacing, model, 0.61)
+      end
+    end, { fontSize = 12 })
+    btnResetRot:SetPoint("BOTTOM", leftBox, "BOTTOM", 0, 64)
+
+    local rightBox = UI.CreateInsetBox(eqPane, false)
     rightBox:SetPoint("TOPLEFT", leftBox, "TOPRIGHT", 10, 0)
-    rightBox:SetPoint("BOTTOMRIGHT", f, "BOTTOMRIGHT", -12, 12)
-    f.detail = UI.CreateTooltipViewer(rightBox, W - 564, H - 150)
+    rightBox:SetPoint("BOTTOMRIGHT", eqPane, "BOTTOMRIGHT", 0, 0)
+    UI.BindDismissCompare(rightBox, true)
+    f.equipRightBox = rightBox
+
+    local rw = math.max(280, W - 24 - 520 - 10)
+    f.detail = UI.CreateTooltipViewer(rightBox, rw - 16, H - 180)
     f.detail:SetPoint("TOPLEFT", rightBox, "TOPLEFT", 8, -8)
     f.detail:SetPoint("TOPRIGHT", rightBox, "TOPRIGHT", -8, -8)
-    f.detail:SetPoint("BOTTOM", rightBox, "BOTTOM", 0, 62)
+    f.detail:SetPoint("BOTTOM", rightBox, "BOTTOM", 0, 82)
+    UI.BindDismissCompare(f.detail, true)
+    UI.BindDismissCompare(f.detail.scroll, true)
+    UI.BindDismissCompare(f.detail.scroll.content, true)
 
-    local btnCmp = UI.CreateButton(rightBox, "对比我的装备", 170, 42, function()
-      UI.ShowCompare(rightBox, function(tt) tt:SetInventoryItem(insUnit, insSelSlot) end, "LEFT")
-    end, { fontSize = 14 })
-    btnCmp:SetPoint("BOTTOMLEFT", rightBox, "BOTTOMLEFT", 10, 12)
+    local cmpTip = rightBox:CreateFontString(nil, "OVERLAY")
+    UI.SetFont(cmpTip, 12, "")
+    cmpTip:SetTextColor(0.72, 0.68, 0.58)
+    cmpTip:SetPoint("BOTTOMLEFT", rightBox, "BOTTOMLEFT", 12, 60)
+    cmpTip:SetText("轻点左侧装备自动与自身同部位对比")
 
-    local btnTry = UI.CreateButton(rightBox, "试穿外观", 130, 42, function()
-      local link = GetInventoryItemLink(insUnit, insSelSlot)
+    local bw = math.floor((rw - 28) / 2)
+    local btnTry = UI.CreateButton(rightBox, "试穿外观", bw, 42, function()
+      UI.HideCompare()
+      local link = GetInventoryItemLink(insState.unit, insState.selSlot)
       if link and DressUpItemLink then DressUpItemLink(link) end
     end, { fontSize = 14 })
-    btnTry:SetPoint("LEFT", btnCmp, "RIGHT", 10, 0)
+    btnTry:SetPoint("BOTTOMLEFT", rightBox, "BOTTOMLEFT", 10, 12)
+    f.btnTry = btnTry
 
+    local btnChat = UI.CreateButton(rightBox, "发到聊天", bw, 42, function()
+      UI.HideCompare()
+      local link = GetInventoryItemLink(insState.unit, insState.selSlot)
+      if link then UI.InsertChatLink(link) end
+    end, { fontSize = 14 })
+    btnChat:SetPoint("BOTTOMRIGHT", rightBox, "BOTTOMRIGHT", -10, 12)
+    f.btnChat = btnChat
+
+    -- ── 页 2：PvP 荣誉与竞技场战队 ──
+    local pvpPane = CreateFrame("Frame", nil, f)
+    pvpPane:SetPoint("TOPLEFT", f, "TOPLEFT", 12, -66)
+    pvpPane:SetPoint("BOTTOMRIGHT", f, "BOTTOMRIGHT", -12, 12)
+    pvpPane:Hide()
+    f.pvpPane = pvpPane
+
+    local pvpLeftW = math.floor((W - 34) * 0.44)
+    local pvpLeft = UI.CreateInsetBox(pvpPane, false)
+    pvpLeft:SetPoint("TOPLEFT", pvpPane, "TOPLEFT", 0, 0)
+    pvpLeft:SetPoint("BOTTOMLEFT", pvpPane, "BOTTOMLEFT", 0, 0)
+    pvpLeft:SetWidth(pvpLeftW)
+
+    local facTxt = pvpLeft:CreateFontString(nil, "OVERLAY")
+    UI.SetFont(facTxt, 17, "OUTLINE")
+    facTxt:SetPoint("TOPLEFT", pvpLeft, "TOPLEFT", 16, -16)
+    facTxt:SetTextColor(1.0, 0.82, 0.0)
+    facTxt:SetText("PvP 荣誉统计")
+    f.pvpFactionText = facTxt
+
+    local stTxt = pvpLeft:CreateFontString(nil, "OVERLAY")
+    UI.SetFont(stTxt, 12, "")
+    stTxt:SetPoint("TOPLEFT", facTxt, "BOTTOMLEFT", 0, -6)
+    stTxt:SetTextColor(0.82, 0.78, 0.64)
+    stTxt:SetText("")
+    f.pvpStatusText = stTxt
+
+    local lifeCard = UI.CreateInsetBox(pvpLeft, false)
+    lifeCard:SetPoint("TOPLEFT", pvpLeft, "TOPLEFT", 14, -68)
+    lifeCard:SetPoint("TOPRIGHT", pvpLeft, "TOPRIGHT", -14, -68)
+    lifeCard:SetHeight(104)
+    lifeCard:SetBackdropColor(0.14, 0.11, 0.09, 0.96)
+    lifeCard:SetBackdropBorderColor(0.74, 0.62, 0.36, 1)
+
+    local lifeLbl = lifeCard:CreateFontString(nil, "OVERLAY")
+    UI.SetFont(lifeLbl, 14, "OUTLINE")
+    lifeLbl:SetPoint("TOP", lifeCard, "TOP", 0, -16)
+    lifeLbl:SetTextColor(0.92, 0.84, 0.62)
+    lifeLbl:SetText("生涯总荣誉击杀")
+
+    local lifeVal = lifeCard:CreateFontString(nil, "OVERLAY")
+    UI.SetFont(lifeVal, 30, "OUTLINE")
+    lifeVal:SetPoint("BOTTOM", lifeCard, "BOTTOM", 0, 18)
+    lifeVal:SetTextColor(1.0, 0.85, 0.15)
+    lifeVal:SetText("0")
+    f.pvpLifeVal = lifeVal
+
+    f.pvpStatRows = {}
+    for i = 1, 5 do
+      local row = CreateFrame("Frame", nil, pvpLeft)
+      row:SetPoint("TOPLEFT", pvpLeft, "TOPLEFT", 14, -(188 + (i - 1) * 48))
+      row:SetPoint("TOPRIGHT", pvpLeft, "TOPRIGHT", -14, -(188 + (i - 1) * 48))
+      row:SetHeight(42)
+      local bg = row:CreateTexture(nil, "BACKGROUND")
+      bg:SetAllPoints(row)
+      bg:SetTexture("Interface\\Buttons\\WHITE8X8")
+      bg:SetVertexColor(0.12, 0.10, 0.09, 0.85)
+      local lf = row:CreateFontString(nil, "OVERLAY")
+      UI.SetFont(lf, 15, "")
+      lf:SetPoint("LEFT", row, "LEFT", 14, 0)
+      lf:SetTextColor(0.90, 0.86, 0.78)
+      lf:SetText("")
+      local rf = row:CreateFontString(nil, "OVERLAY")
+      UI.SetFont(rf, 16, "OUTLINE")
+      rf:SetPoint("RIGHT", row, "RIGHT", -14, 0)
+      rf:SetTextColor(1, 1, 1)
+      rf:SetText("0")
+      row.left, row.right = lf, rf
+      f.pvpStatRows[i] = row
+    end
+
+    local pvpRight = UI.CreateInsetBox(pvpPane, false)
+    pvpRight:SetPoint("TOPLEFT", pvpLeft, "TOPRIGHT", 10, 0)
+    pvpRight:SetPoint("BOTTOMRIGHT", pvpPane, "BOTTOMRIGHT", 0, 0)
+
+    local arHdr = pvpRight:CreateFontString(nil, "OVERLAY")
+    UI.SetFont(arHdr, 16, "OUTLINE")
+    arHdr:SetPoint("TOPLEFT", pvpRight, "TOPLEFT", 16, -16)
+    arHdr:SetTextColor(1.0, 0.82, 0.0)
+    arHdr:SetText("— 竞技场战队（2v2 / 3v3 / 5v5）—")
+
+    f.arenaCards = {}
+    for i = 1, 3 do
+      local card = UI.CreateInsetBox(pvpRight, false)
+      card:SetPoint("TOPLEFT", pvpRight, "TOPLEFT", 14, -(54 + (i - 1) * 168))
+      card:SetPoint("TOPRIGHT", pvpRight, "TOPRIGHT", -14, -(54 + (i - 1) * 168))
+      card:SetHeight(154)
+      card:SetBackdropColor(0.11, 0.10, 0.09, 0.94)
+
+      local ct = card:CreateFontString(nil, "OVERLAY")
+      UI.SetFont(ct, 16, "OUTLINE")
+      ct:SetPoint("TOPLEFT", card, "TOPLEFT", 16, -16)
+      ct:SetTextColor(1.0, 0.84, 0.15)
+      ct:SetText("")
+
+      local cr = card:CreateFontString(nil, "OVERLAY")
+      UI.SetFont(cr, 17, "OUTLINE")
+      cr:SetPoint("TOPRIGHT", card, "TOPRIGHT", -16, -16)
+      cr:SetTextColor(0.30, 1.0, 0.42)
+      cr:SetText("")
+
+      local l1 = card:CreateFontString(nil, "OVERLAY")
+      UI.SetFont(l1, 14, "")
+      l1:SetPoint("TOPLEFT", card, "TOPLEFT", 16, -58)
+      l1:SetPoint("TOPRIGHT", card, "TOPRIGHT", -16, -58)
+      l1:SetJustifyH("LEFT")
+      l1:SetTextColor(0.92, 0.88, 0.80)
+      l1:SetText("")
+
+      local l2 = card:CreateFontString(nil, "OVERLAY")
+      UI.SetFont(l2, 14, "")
+      l2:SetPoint("TOPLEFT", card, "TOPLEFT", 16, -94)
+      l2:SetPoint("TOPRIGHT", card, "TOPRIGHT", -16, -94)
+      l2:SetJustifyH("LEFT")
+      l2:SetTextColor(0.78, 0.86, 0.96)
+      l2:SetText("")
+
+      card.title, card.rating, card.line1, card.line2 = ct, cr, l1, l2
+      f.arenaCards[i] = card
+    end
+
+    -- ── 页 3：观察目标天赋（三系天赋树 + 双天赋切换 + 详情）──
+    local talPane = CreateFrame("Frame", nil, f)
+    talPane:SetPoint("TOPLEFT", f, "TOPLEFT", 12, -66)
+    talPane:SetPoint("BOTTOMRIGHT", f, "BOTTOMRIGHT", -12, 12)
+    talPane:Hide()
+    f.talentPane = talPane
+
+    local talTop = CreateFrame("Frame", nil, talPane)
+    talTop:SetPoint("TOPLEFT", talPane, "TOPLEFT", 0, 0)
+    talTop:SetPoint("TOPRIGHT", talPane, "TOPRIGHT", 0, 0)
+    talTop:SetHeight(42)
+
+    f.talentTreeTabs = {}
+    for t = 1, 3 do
+      local tb = UI.CreateTab(talTop, "天赋" .. t, 174, 36, function()
+        UI.HideCompare()
+        insState.talentTab = t
+        insState.selTalent = nil
+        refreshInspectTalents()
+      end)
+      tb:SetPoint("TOPLEFT", talTop, "TOPLEFT", (t - 1) * 182, -2)
+      f.talentTreeTabs[t] = tb
+    end
+
+    f.talentGroupBtns = {}
+    for g = 1, 2 do
+      local gb = UI.CreateTab(talTop, g == 1 and "主天赋" or "副天赋", 104, 34, function()
+        UI.HideCompare()
+        insState.talentGroup = g
+        insState.talentTab = nil
+        insState.selTalent = nil
+        refreshInspectTalents()
+      end)
+      gb:SetPoint("TOPRIGHT", talTop, "TOPRIGHT", -(2 - g) * 112, -3)
+      gb:Hide()
+      f.talentGroupBtns[g] = gb
+    end
+
+    local sumLbl = talTop:CreateFontString(nil, "OVERLAY")
+    UI.SetFont(sumLbl, 14, "OUTLINE")
+    sumLbl:SetPoint("RIGHT", talTop, "RIGHT", -8, 0)
+    sumLbl:SetTextColor(1.0, 0.84, 0.25)
+    sumLbl:SetText("")
+    f.talentSummaryLabel = sumLbl
+
+    local talLeftW = math.floor((W - 34) * 0.56)
+    local talLeft = UI.CreateInsetBox(talPane, false)
+    talLeft:SetPoint("TOPLEFT", talPane, "TOPLEFT", 0, -46)
+    talLeft:SetPoint("BOTTOMLEFT", talPane, "BOTTOMLEFT", 0, 0)
+    talLeft:SetWidth(talLeftW)
+
+    f.talentScroll = UI.CreateScrollBox(talLeft, talLeftW - 10, H - 140)
+    f.talentScroll:SetPoint("TOPLEFT", talLeft, "TOPLEFT", 5, -5)
+    f.talentScroll:SetPoint("BOTTOMRIGHT", talLeft, "BOTTOMRIGHT", -5, 5)
+    f.talentPool = {}
+
+    local talEmpty = talLeft:CreateFontString(nil, "OVERLAY")
+    UI.SetFont(talEmpty, 15, "")
+    talEmpty:SetPoint("CENTER", talLeft, "CENTER", 0, 0)
+    talEmpty:SetTextColor(0.75, 0.72, 0.64)
+    talEmpty:SetText("")
+    talEmpty:Hide()
+    f.talentEmptyHint = talEmpty
+
+    local talRight = UI.CreateInsetBox(talPane, false)
+    talRight:SetPoint("TOPLEFT", talLeft, "TOPRIGHT", 10, 0)
+    talRight:SetPoint("BOTTOMRIGHT", talPane, "BOTTOMRIGHT", 0, 0)
+
+    local trW = math.max(260, W - 24 - talLeftW - 10)
+    f.talentDetail = UI.CreateTooltipViewer(talRight, trW - 16, H - 190)
+    f.talentDetail:SetPoint("TOPLEFT", talRight, "TOPLEFT", 8, -8)
+    f.talentDetail:SetPoint("TOPRIGHT", talRight, "TOPRIGHT", -8, -8)
+    f.talentDetail:SetPoint("BOTTOM", talRight, "BOTTOM", 0, 62)
+
+    local btnOverview = UI.CreateButton(talRight, "返回配点总览", 180, 40, function()
+      UI.HideCompare()
+      insState.selTalent = nil
+      refreshInspectTalents()
+    end, { fontSize = 14 })
+    btnOverview:SetPoint("BOTTOM", talRight, "BOTTOM", 0, 12)
+    btnOverview:Hide()
+    f.btnTalentOverview = btnOverview
+
+    f:SetScript("OnShow", function()
+      if InspectFrame and InspectFrame:IsShown() then InspectFrame:Hide() end
+      refreshInspect(false)
+    end)
+    f:SetScript("OnHide", function()
+      UI.HideCompare()
+      if ClearInspectPlayer then pcall(ClearInspectPlayer) end
+    end)
     f:Hide()
     UI.RegisterModal(f, { exclusive = true, combatClose = true })
     insFrame = f
@@ -1296,17 +1993,35 @@ if UI.ShouldTakeOver("inspectframe") then
   end
 
   local ievt = CreateFrame("Frame")
+  ievt:RegisterEvent("INSPECT_TALENT_READY")
+  ievt:RegisterEvent("INSPECT_HONOR_UPDATE")
   ievt:RegisterEvent("INSPECT_READY")
-  ievt:SetScript("OnEvent", function()
-    if insFrame and insFrame:IsShown() then refreshInspect() end
+  ievt:RegisterEvent("UNIT_INVENTORY_CHANGED")
+  ievt:SetScript("OnEvent", function(_, event, arg1)
+    if not insFrame or not insFrame:IsShown() then return end
+    if event == "UNIT_INVENTORY_CHANGED" and arg1 and arg1 ~= insState.unit then return end
+    refreshInspect(false)
   end)
 
-  if InspectUnit then
-    _G.InspectUnit = function(unit)
-      insUnit = unit or "target"
-      if NotifyInspect then pcall(NotifyInspect, insUnit) end
-      ensureInspect():Show()
-      refreshInspect()
+  _G.InspectUnit = function(unit)
+    local targetUnit = unit or "target"
+    if CanInspect and not CanInspect(targetUnit, true) then
+      return
+    end
+    insState.unit = targetUnit
+    insState.mainTab = 1
+    insState.selSlot = 1
+    insState.talentGroup = nil
+    insState.talentTab = nil
+    insState.selTalent = nil
+    UI.HideCompare()
+    if NotifyInspect then pcall(NotifyInspect, insState.unit) end
+    if RequestInspectHonorData then pcall(RequestInspectHonorData) end
+    local f = ensureInspect()
+    if f:IsShown() then
+      refreshInspect(false)
+    else
+      f:Show()
     end
   end
 end
