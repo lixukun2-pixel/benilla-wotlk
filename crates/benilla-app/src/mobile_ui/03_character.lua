@@ -34,12 +34,19 @@ local SLOT_DEFS = {
 local SLOT_BY_ID = {}
 for _, def in ipairs(SLOT_DEFS) do SLOT_BY_ID[def.id] = def end
 
-local function attachDragRotate(model)
+local function attachDragRotate(model, defaultRot)
+  local initRot = defaultRot or 0.61
   model:EnableMouse(true)
-  model._rot = 0
+  model._rot = initRot
   model._dragging = false
   model._lastX = 0
+  if model.SetRotation then
+    pcall(model.SetRotation, model, initRot)
+  elseif model.SetFacing then
+    pcall(model.SetFacing, model, initRot)
+  end
   model:SetScript("OnMouseDown", function(self)
+    if UI and UI.HideCompare then UI.HideCompare() end
     self._dragging = true
     self._lastX = select(1, GetCursorPosition()) or 0
   end)
@@ -55,7 +62,7 @@ local function attachDragRotate(model)
     local dx = cx - self._lastX
     if dx ~= 0 then
       self._lastX = cx
-      self._rot = (self._rot or 0) + dx * 0.015
+      self._rot = (self._rot or initRot) + dx * 0.015
       if self.SetRotation then
         pcall(self.SetRotation, self, self._rot)
       elseif self.SetFacing then
@@ -104,7 +111,113 @@ if UI.ShouldTakeOver("characterpanel") then
     selSwap = nil, -- { bag, slot, link }
     selFaction = nil,
     selToken = nil,
+    reopenAfterPlace = false,
+    reopenSince = 0,
+    placedAction = false,
   }
+
+  -- 「放技能栏」抓取已装备物品后自动隐藏角色面板，落槽或取消抓取后自动重开
+  local charPlaceWatch = CreateFrame("Frame")
+  charPlaceWatch:Hide()
+  charPlaceWatch:RegisterEvent("ACTIONBAR_SLOT_CHANGED")
+  charPlaceWatch:RegisterEvent("CURSOR_UPDATE")
+  charPlaceWatch:RegisterEvent("PLAYER_REGEN_DISABLED")
+  local charPlaceAccum = 0
+
+  local function cancelCharPlaceWatch()
+    cState.reopenAfterPlace = false
+    cState.placedAction = false
+    charPlaceWatch:Hide()
+  end
+
+  local function checkReopenCharAfterPlace()
+    if not cState.reopenAfterPlace then
+      charPlaceWatch:Hide()
+      return
+    end
+    if InCombatLockdown and InCombatLockdown() then
+      cancelCharPlaceWatch()
+      return
+    end
+    local now = GetTime and GetTime() or 0
+    if (now - cState.reopenSince) > 30 then
+      cancelCharPlaceWatch()
+      return
+    end
+    if (AnillaBagFrame and AnillaBagFrame:IsShown())
+      or (AnillaBankFrame and AnillaBankFrame:IsShown())
+      or (AnillaMerchantFrame and AnillaMerchantFrame:IsShown())
+      or (AnillaGuildBankFrame and AnillaGuildBankFrame:IsShown())
+    then
+      cancelCharPlaceWatch()
+      return
+    end
+    local carryingAny = (CursorHasItem and CursorHasItem())
+      or (CursorHasSpell and CursorHasSpell())
+      or (CursorHasMacro and CursorHasMacro())
+    if not carryingAny and (now - cState.reopenSince) >= 0.12 then
+      local wasPlaced = cState.placedAction
+      cancelCharPlaceWatch()
+      if cf and not cf:IsShown() then
+        cf:Show()
+      end
+      if wasPlaced then
+        UI.Toast("已放入技能栏", 0.35, 1.0, 0.4)
+      end
+    end
+  end
+
+  charPlaceWatch:SetScript("OnEvent", function(_, event)
+    if not cState.reopenAfterPlace then return end
+    if event == "PLAYER_REGEN_DISABLED" then
+      cancelCharPlaceWatch()
+      return
+    end
+    if event == "ACTIONBAR_SLOT_CHANGED" then
+      cState.placedAction = true
+    end
+    checkReopenCharAfterPlace()
+  end)
+
+  charPlaceWatch:SetScript("OnUpdate", function(_, dt)
+    if not cState.reopenAfterPlace then
+      charPlaceWatch:Hide()
+      return
+    end
+    charPlaceAccum = charPlaceAccum + dt
+    if charPlaceAccum < 0.08 then return end
+    charPlaceAccum = 0
+    checkReopenCharAfterPlace()
+  end)
+
+  -- 底栏页签动态紧凑排布：当前不存在的页签（如无宠物）直接隐藏且不留空位
+  local function layoutMainTabs()
+    if not cf or not cf.mainTabs then return end
+    local hasPet = (HasPetUI and HasPetUI()) and true or false
+    local visible = {
+      [1] = true,
+      [2] = hasPet,
+      [3] = true,
+      [4] = true,
+      [5] = true,
+    }
+    if not visible[cState.mainTab] then
+      cState.mainTab = 1
+    end
+    local visIdx = 0
+    for i = 1, #cf.mainTabs do
+      local t = cf.mainTabs[i]
+      if visible[i] then
+        t:ClearAllPoints()
+        t:SetPoint("TOPLEFT", cf, "BOTTOMLEFT", 20 + visIdx * 134, 4)
+        t:SetActive(cState.mainTab == i)
+        t:Show()
+        visIdx = visIdx + 1
+      else
+        t:Hide()
+      end
+    end
+  end
 
   local function refreshCharRight()
     if not cf then return end
@@ -113,12 +226,17 @@ if UI.ShouldTakeOver("characterpanel") then
     local link = GetInventoryItemLink and GetInventoryItemLink("player", sid)
     if link then
       local lines = UI.ScanTooltip(function(tt) tt:SetInventoryItem("player", sid) end)
-      cf.detailViewer:SetLines(lines)
+      if lines and #lines > 0 then
+        cf.detailViewer:SetLines(lines)
+      else
+        local iname = GetItemInfo and GetItemInfo(link) or link
+        cf.detailViewer:Clear(tostring(iname) .. "\n\n正在读取装备属性详情...")
+      end
     else
-      cf.detailViewer:Clear("当前部位 [" .. (def and def.label or "") .. "] 未装备物品\n\n可从下方「背包同部位替换」直接点击穿戴。")
+      cf.detailViewer:Clear("当前部位 [" .. (def and def.label or "") .. "] 未装备物品\n\n可从下方「背包同部位替换」直接点击对比并穿戴。")
     end
 
-    -- 扫描背包 0..4 同部位备选装（免 Alt 一键换装）
+    -- 扫描背包 0..4 同部位备选装：仅保留当前角色可穿戴的装备，按装等与品质降序排列
     local swaps = {}
     if def and def.locs then
       for b = 0, 4 do
@@ -126,12 +244,53 @@ if UI.ShouldTakeOver("characterpanel") then
         for s = 1, num do
           local tex, _, _, q, _, _, ilink = GetContainerItemInfo(b, s)
           if tex and ilink and GetItemInfo then
-            local _, _, _, ilvl, _, _, _, _, equipLoc = GetItemInfo(ilink)
+            local _, _, iq, ilvl, _, _, _, _, equipLoc = GetItemInfo(ilink)
             if equipLoc and def.locs[equipLoc] then
-              swaps[#swaps + 1] = { bag = b, slot = s, tex = tex, q = q, ilvl = ilvl or 0, link = ilink }
+              local canEquip = true
+              if AnillaCheckCanEquipItem then
+                local ok, res = pcall(AnillaCheckCanEquipItem, ilink, false)
+                if ok then
+                  canEquip = res and true or false
+                end
+              end
+              if canEquip then
+                swaps[#swaps + 1] = {
+                  bag = b,
+                  slot = s,
+                  tex = tex,
+                  q = q or iq or 1,
+                  ilvl = ilvl or 0,
+                  link = ilink,
+                }
+              end
             end
           end
         end
+      end
+    end
+    table.sort(swaps, function(a, b)
+      if (a.ilvl or 0) ~= (b.ilvl or 0) then
+        return (a.ilvl or 0) > (b.ilvl or 0)
+      end
+      if (a.q or 0) ~= (b.q or 0) then
+        return (a.q or 0) > (b.q or 0)
+      end
+      if a.bag ~= b.bag then return a.bag < b.bag end
+      return a.slot < b.slot
+    end)
+
+    -- 校验当前选中的备选装是否仍在有效列表中
+    local selStillValid = false
+    if cState.selSwap then
+      for i = 1, math.min(#swaps, 5) do
+        local sw = swaps[i]
+        if sw.bag == cState.selSwap.bag and sw.slot == cState.selSwap.slot and sw.link == cState.selSwap.link then
+          selStillValid = true
+          break
+        end
+      end
+      if not selStillValid then
+        cState.selSwap = nil
       end
     end
 
@@ -156,7 +315,7 @@ if UI.ShouldTakeOver("characterpanel") then
       end
     end
     if #swaps == 0 then
-      cf.swapHint:SetText("背包中暂无同部位可替换装备")
+      cf.swapHint:SetText("背包中暂无同部位可穿戴装备")
       cf.swapHint:Show()
     else
       cf.swapHint:Hide()
@@ -192,10 +351,12 @@ if UI.ShouldTakeOver("characterpanel") then
         bg:SetTexture("Interface\\Buttons\\WHITE8X8")
         r.bg = bg
         local lf = r:CreateFontString(nil, "OVERLAY")
+        UI.SetFont(lf, 14, "")
         lf:SetPoint("LEFT", r, "LEFT", 8, 0)
         lf:SetJustifyH("LEFT")
         r.left = lf
         local rf = r:CreateFontString(nil, "OVERLAY")
+        UI.SetFont(rf, 14, "")
         rf:SetPoint("RIGHT", r, "RIGHT", -8, 0)
         rf:SetJustifyH("RIGHT")
         r.right = rf
@@ -204,7 +365,9 @@ if UI.ShouldTakeOver("characterpanel") then
       r:ClearAllPoints()
       r:SetPoint("TOPLEFT", content, "TOPLEFT", 2, y)
       r:SetSize(cw, h)
-      r:SetScript("OnClick", nil)
+      r:SetScript("OnClick", function()
+        if UI.IsCompareShown and UI.IsCompareShown() then UI.HideCompare() end
+      end)
       r:Show()
       y = y - (h + 2)
       return r
@@ -216,6 +379,7 @@ if UI.ShouldTakeOver("characterpanel") then
       UI.SetFont(r.left, 14, "OUTLINE")
       r.left:SetTextColor(1.0, 0.82, 0.0)
       r.left:SetText("— " .. text .. " —")
+      UI.SetFont(r.right, 14, "")
       r.right:SetText("")
     end
 
@@ -230,64 +394,89 @@ if UI.ShouldTakeOver("characterpanel") then
       r.right:SetText(tostring(val))
     end
 
+    local function safeCall(fn, ...)
+      if not fn then return nil end
+      local ok, a, b, c, d = pcall(fn, ...)
+      if ok then return a, b, c, d end
+      return nil
+    end
+
     if cState.midTab == 1 then
       -- 一体化全量滑屏属性（淘汰原版 2 个小下拉框）
       addHeader("基础属性")
       local statNames = { "力量", "敏捷", "耐力", "智力", "精神" }
       for i = 1, 5 do
-        local _, eff = UnitStat("player", i)
-        addStat(statNames[i], eff or 0)
+        local _, eff, posB, negB = safeCall(UnitStat, "player", i)
+        if (posB or 0) > 0 and (negB or 0) == 0 then
+          addStat(statNames[i], eff or 0, 0.25, 1.0, 0.25)
+        elseif (negB or 0) < 0 then
+          addStat(statNames[i], eff or 0, 1.0, 0.25, 0.25)
+        else
+          addStat(statNames[i], eff or 0)
+        end
       end
-      local _, effArmor = UnitArmor("player")
+      local _, effArmor = safeCall(UnitArmor, "player")
       addStat("护甲", effArmor or 0)
 
       addHeader("近战 / 物理")
-      local apBase, apPos, apNeg = UnitAttackPower("player")
+      local apBase, apPos, apNeg = safeCall(UnitAttackPower, "player")
       addStat("近战攻强", (apBase or 0) + (apPos or 0) + (apNeg or 0))
       if GetCombatRating then
-        local hitR = GetCombatRating(6) or 0
-        local hitB = GetCombatRatingBonus and GetCombatRatingBonus(6) or 0
+        local hitR = safeCall(GetCombatRating, 6) or 0
+        local hitB = safeCall(GetCombatRatingBonus, 6) or 0
         addStat("物理命中", string.format("%d (%.1f%%)", hitR, hitB))
       end
-      if GetCritChance then addStat("物理爆击", string.format("%.2f%%", GetCritChance() or 0)) end
-      if GetExpertise then addStat("精准等级", GetExpertise() or 0) end
-      if GetArmorPenetration then addStat("护甲穿透", string.format("%.1f%%", GetArmorPenetration() or 0)) end
-      if GetCombatRating then addStat("急速等级", GetCombatRating(18) or 0) end
+      if GetCritChance then addStat("物理爆击", string.format("%.2f%%", safeCall(GetCritChance) or 0)) end
+      if GetExpertise then addStat("精准", safeCall(GetExpertise) or 0) end
+      if GetArmorPenetration then addStat("护甲穿透", string.format("%.1f%%", safeCall(GetArmorPenetration) or 0)) end
+      if GetCombatRating then
+        local hasteR = safeCall(GetCombatRating, 18) or 0
+        local hasteB = safeCall(GetCombatRatingBonus, 18) or 0
+        addStat("急速等级", string.format("%d (%.1f%%)", hasteR, hasteB))
+      end
 
       addHeader("法术属性")
       local maxSp = 0
       if GetSpellBonusDamage then
         for sch = 2, 7 do
-          local v = GetSpellBonusDamage(sch) or 0
+          local v = safeCall(GetSpellBonusDamage, sch) or 0
           if v > maxSp then maxSp = v end
         end
       end
-      local healSp = GetSpellBonusHealing and GetSpellBonusHealing() or 0
+      local healSp = safeCall(GetSpellBonusHealing) or 0
       addStat("法术强度", math.max(maxSp, healSp))
       if GetSpellCritChance then
         local sc = 0
         for sch = 2, 7 do
-          local v = GetSpellCritChance(sch) or 0
+          local v = safeCall(GetSpellCritChance, sch) or 0
           if v > sc then sc = v end
         end
         addStat("法术爆击", string.format("%.2f%%", sc))
       end
       if GetCombatRating then
-        local shR = GetCombatRating(8) or 0
-        local shB = GetCombatRatingBonus and GetCombatRatingBonus(8) or 0
+        local shR = safeCall(GetCombatRating, 8) or 0
+        local shB = safeCall(GetCombatRatingBonus, 8) or 0
         addStat("法术命中", string.format("%d (%.1f%%)", shR, shB))
-        addStat("法术急速", GetCombatRating(20) or 0)
+        local spHasteR = safeCall(GetCombatRating, 20) or 0
+        local spHasteB = safeCall(GetCombatRatingBonus, 20) or 0
+        addStat("法术急速", string.format("%d (%.1f%%)", spHasteR, spHasteB))
       end
 
       addHeader("防御与抗性")
-      if GetDodgeChance then addStat("躲闪", string.format("%.2f%%", GetDodgeChance() or 0)) end
-      if GetParryChance then addStat("招架", string.format("%.2f%%", GetParryChance() or 0)) end
-      if GetBlockChance then addStat("格挡", string.format("%.2f%%", GetBlockChance() or 0)) end
-      if GetCombatRating then addStat("韧性等级", GetCombatRating(15) or 0) end
-      local resNames = { [2] = "火焰抗性", [3] = "自然抗性", [4] = "冰霜抗性", [5] = "暗影抗性", [6] = "奥术抗性" }
-      for k, rn in pairs(resNames) do
-        local _, totalRes = UnitResistance("player", k)
-        addStat(rn, totalRes or 0, 0.45, 0.90, 1.0)
+      if GetDodgeChance then addStat("躲闪", string.format("%.2f%%", safeCall(GetDodgeChance) or 0)) end
+      if GetParryChance then addStat("招架", string.format("%.2f%%", safeCall(GetParryChance) or 0)) end
+      if GetBlockChance then addStat("格挡", string.format("%.2f%%", safeCall(GetBlockChance) or 0)) end
+      if GetCombatRating then addStat("韧性等级", safeCall(GetCombatRating, 15) or 0) end
+      local resList = {
+        { 2, "火焰抗性" },
+        { 3, "自然抗性" },
+        { 4, "冰霜抗性" },
+        { 5, "暗影抗性" },
+        { 6, "奥术抗性" },
+      }
+      for _, item in ipairs(resList) do
+        local _, totalRes = safeCall(UnitResistance, "player", item[1])
+        addStat(item[2], totalRes or 0, 0.45, 0.90, 1.0)
       end
     elseif cState.midTab == 2 then
       -- 称号列表
@@ -417,9 +606,15 @@ if UI.ShouldTakeOver("characterpanel") then
 
     if cf.model and cf.model.SetUnit then
       pcall(cf.model.SetUnit, cf.model, "player")
+      local rot = cf.model._rot or 0.61
+      if cf.model.SetRotation then
+        pcall(cf.model.SetRotation, cf.model, rot)
+      elseif cf.model.SetFacing then
+        pcall(cf.model.SetFacing, cf.model, rot)
+      end
     end
-    refreshCharMid()
-    refreshCharRight()
+    pcall(refreshCharMid)
+    pcall(refreshCharRight)
   end
 
   local function refreshCharSubPage()
@@ -445,8 +640,8 @@ if UI.ShouldTakeOver("characterpanel") then
         r = CreateFrame("Button", nil, content)
         local bg = r:CreateTexture(nil, "BACKGROUND"); bg:SetAllPoints(r); bg:SetTexture("Interface\\Buttons\\WHITE8X8"); r.bg = bg
         local bar = r:CreateTexture(nil, "BORDER"); bar:SetPoint("TOPLEFT", r, "TOPLEFT", 2, -2); bar:SetPoint("BOTTOMLEFT", r, "BOTTOMLEFT", 2, 2); bar:SetTexture("Interface\\Buttons\\WHITE8X8"); bar:Hide(); r.bar = bar
-        local lf = r:CreateFontString(nil, "OVERLAY"); lf:SetPoint("LEFT", r, "LEFT", 12, 0); lf:SetJustifyH("LEFT"); r.left = lf
-        local rf = r:CreateFontString(nil, "OVERLAY"); rf:SetPoint("RIGHT", r, "RIGHT", -12, 0); rf:SetJustifyH("RIGHT"); r.right = rf
+        local lf = r:CreateFontString(nil, "OVERLAY"); UI.SetFont(lf, 14, ""); lf:SetPoint("LEFT", r, "LEFT", 12, 0); lf:SetJustifyH("LEFT"); r.left = lf
+        local rf = r:CreateFontString(nil, "OVERLAY"); UI.SetFont(rf, 14, ""); rf:SetPoint("RIGHT", r, "RIGHT", -12, 0); rf:SetJustifyH("RIGHT"); r.right = rf
         cf.listPool[idx] = r
       end
       r:ClearAllPoints()
@@ -562,6 +757,9 @@ if UI.ShouldTakeOver("characterpanel") then
     elseif cState.mainTab == 5 then
       -- 货币与徽章页
       local n = GetCurrencyListSize and GetCurrencyListSize() or 0
+      if n == 0 then
+        cf.listDetail:Clear("当前暂未获得任何货币、荣誉或徽章。\n\n在地下城、战场或日常任务中获得货币后会显示于此。")
+      end
       for i = 1, n do
         local name, isHdr, isExp, _, isWatched, count, extraType, icon = GetCurrencyListInfo(i)
         if name then
@@ -617,13 +815,25 @@ if UI.ShouldTakeOver("characterpanel") then
       onClose = function(self) self:Hide() end,
     })
 
-    -- 底部 5 个经典魔兽梯形大页签
+    local function hideCompareOnBlankClick()
+      if UI.IsCompareShown and UI.IsCompareShown() then
+        UI.HideCompare()
+      end
+    end
+    f:SetScript("OnMouseDown", hideCompareOnBlankClick)
+    if f.header then
+      f.header:EnableMouse(true)
+      f.header:SetScript("OnMouseDown", hideCompareOnBlankClick)
+    end
+
+    -- 底部 5 个经典魔兽梯形大页签（显示位置由 layoutMainTabs 按可见项左对齐紧排）
     local mainTabNames = { "角色", "宠物", "声望", "技能", "货币" }
     f.mainTabs = {}
     for i, label in ipairs(mainTabNames) do
       local t = UI.CreateTab(f, label, 126, 38, function()
+        UI.HideCompare()
         cState.mainTab = i
-        for k, ot in ipairs(f.mainTabs) do ot:SetActive(k == i) end
+        layoutMainTabs()
         refreshCharSubPage()
       end)
       t:SetPoint("TOPLEFT", f, "BOTTOMLEFT", 20 + (i - 1) * 134, 4)
@@ -643,6 +853,8 @@ if UI.ShouldTakeOver("characterpanel") then
     leftBox:SetPoint("TOPLEFT", paper, "TOPLEFT", 0, 0)
     leftBox:SetPoint("BOTTOMLEFT", paper, "BOTTOMLEFT", 0, 0)
     leftBox:SetWidth(leftW)
+    leftBox:EnableMouse(true)
+    leftBox:SetScript("OnMouseDown", hideCompareOnBlankClick)
 
     -- 19 格 52×52 装备槽
     f.equipBtns = {}
@@ -658,6 +870,7 @@ if UI.ShouldTakeOver("characterpanel") then
         b:SetPoint("BOTTOM", leftBox, "BOTTOM", ox, 10)
       end
       b:SetScript("OnClick", function()
+        UI.HideCompare()
         if CursorHasItem and CursorHasItem() then
           pcall(EquipCursorItem, def.id)
           return
@@ -666,24 +879,40 @@ if UI.ShouldTakeOver("characterpanel") then
         cState.selSwap = nil
         refreshCharPaperDoll()
       end)
-      b:SetScript("OnDragStart", function() pcall(PickupInventoryItem, def.id) end)
+      b:SetScript("OnDragStart", function()
+        UI.HideCompare()
+        pcall(PickupInventoryItem, def.id)
+      end)
       f.equipBtns[def.id] = b
     end
 
     -- 中央 3D 角色模型（单指左右拖动旋转）
     local model = CreateFrame("PlayerModel", "AnillaCharPlayerModel", leftBox)
     model:SetPoint("TOPLEFT", leftBox, "TOPLEFT", 70, -12)
-    model:SetPoint("BOTTOMRIGHT", leftBox, "BOTTOMRIGHT", -70, 112)
-    attachDragRotate(model)
+    model:SetPoint("BOTTOMRIGHT", leftBox, "BOTTOMRIGHT", -70, 124)
+    model:SetFrameLevel(leftBox:GetFrameLevel() + 2)
+    attachDragRotate(model, 0.61)
     f.model = model
 
+    local rotHint = leftBox:CreateFontString(nil, "OVERLAY")
+    UI.SetFont(rotHint, 12, "")
+    rotHint:SetTextColor(0.72, 0.68, 0.60, 0.85)
+    rotHint:SetPoint("BOTTOM", leftBox, "BOTTOM", 0, 108)
+    rotHint:SetText("单指左右拖动旋转")
+
     local btnResetRot = UI.CreateButton(leftBox, "重置视角", 104, 34, function()
-      model._rot = 0
-      if model.SetRotation then pcall(model.SetRotation, model, 0) end
+      UI.HideCompare()
+      model._rot = 0.61
+      if model.SetRotation then
+        pcall(model.SetRotation, model, 0.61)
+      elseif model.SetFacing then
+        pcall(model.SetFacing, model, 0.61)
+      end
     end, { fontSize = 13 })
     btnResetRot:SetPoint("BOTTOM", leftBox, "BOTTOM", -58, 70)
 
     local btnHelmCloak = UI.CreateButton(leftBox, "头盔/披风", 104, 34, function()
+      UI.HideCompare()
       if ShowHelm and ShowingHelm and ShowCloak and ShowingCloak then
         local hOn = ShowingHelm()
         local cOn = ShowingCloak()
@@ -700,12 +929,15 @@ if UI.ShouldTakeOver("characterpanel") then
     midBox:SetPoint("TOPLEFT", leftBox, "TOPRIGHT", 10, 0)
     midBox:SetPoint("BOTTOMLEFT", leftBox, "BOTTOMRIGHT", 10, 0)
     midBox:SetWidth(midW)
+    midBox:EnableMouse(true)
+    midBox:SetScript("OnMouseDown", hideCompareOnBlankClick)
 
     local subNames = { "属性", "称号", "套装" }
     local subW = math.floor((midW - 18) / 3)
     f.midTabs = {}
     for i, lbl in ipairs(subNames) do
       local st = UI.CreateTab(midBox, lbl, subW, 34, function()
+        UI.HideCompare()
         cState.midTab = i
         for k, ot in ipairs(f.midTabs) do ot:SetActive(k == i) end
         refreshCharMid()
@@ -718,18 +950,30 @@ if UI.ShouldTakeOver("characterpanel") then
     f.midScroll = UI.CreateScrollBox(midBox, midW - 10, H - 130)
     f.midScroll:SetPoint("TOPLEFT", midBox, "TOPLEFT", 5, -44)
     f.midScroll:SetPoint("BOTTOMRIGHT", midBox, "BOTTOMRIGHT", -5, 6)
+    f.midScroll:EnableMouse(true)
+    f.midScroll:SetScript("OnMouseDown", hideCompareOnBlankClick)
+    f.midScroll.content:EnableMouse(true)
+    f.midScroll.content:SetScript("OnMouseDown", hideCompareOnBlankClick)
     f.midPool = {}
 
     -- 右栏：槽位属性详情 + 背包同部位替换 + 2×2 操作按钮
     local rightBox = UI.CreateInsetBox(paper, false)
     rightBox:SetPoint("TOPLEFT", midBox, "TOPRIGHT", 10, 0)
     rightBox:SetPoint("BOTTOMRIGHT", paper, "BOTTOMRIGHT", 0, 0)
+    rightBox:EnableMouse(true)
+    rightBox:SetScript("OnMouseDown", hideCompareOnBlankClick)
     local rw = math.max(240, W - 44 - leftW - midW - 20)
 
     f.detailViewer = UI.CreateTooltipViewer(rightBox, rw - 16, H - 280)
     f.detailViewer:SetPoint("TOPLEFT", rightBox, "TOPLEFT", 8, -8)
     f.detailViewer:SetPoint("TOPRIGHT", rightBox, "TOPRIGHT", -8, -8)
     f.detailViewer:SetPoint("BOTTOM", rightBox, "BOTTOM", 0, 188)
+    f.detailViewer:EnableMouse(true)
+    f.detailViewer:SetScript("OnMouseDown", hideCompareOnBlankClick)
+    f.detailViewer.scroll:EnableMouse(true)
+    f.detailViewer.scroll:SetScript("OnMouseDown", hideCompareOnBlankClick)
+    f.detailViewer.scroll.content:EnableMouse(true)
+    f.detailViewer.scroll.content:SetScript("OnMouseDown", hideCompareOnBlankClick)
 
     local swapTitle = rightBox:CreateFontString(nil, "OVERLAY")
     UI.SetFont(swapTitle, 14, "OUTLINE")
@@ -755,10 +999,22 @@ if UI.ShouldTakeOver("characterpanel") then
         cState._sk, cState._st = key, now
         cState.selSwap = sw
         refreshCharRight()
-        UI.ShowCompare(rightBox, function(tt) tt:SetBagItem(sw.bag, sw.slot) end, "LEFT")
         if dbl then
+          local sid = cState.selSlot
+          local isWpn = (sid == 16 or sid == 17 or sid == 18)
+          if InCombatLockdown and InCombatLockdown() and not isWpn then
+            UI.Toast("战斗中仅可更换武器", 1.0, 0.3, 0.25)
+            return
+          end
+          UI.HideCompare()
           pcall(PickupContainerItem, sw.bag, sw.slot)
-          pcall(PickupInventoryItem, cState.selSlot)
+          pcall(PickupInventoryItem, sid)
+          cState.selSwap = nil
+        else
+          UI.ShowCompare(rightBox, function(tt) tt:SetBagItem(sw.bag, sw.slot) end, "LEFT", {
+            link = sw.link,
+            compareOnly = false,
+          })
         end
       end)
       sb:Hide()
@@ -782,6 +1038,7 @@ if UI.ShouldTakeOver("characterpanel") then
     f.btnEquipSwap:SetPoint("BOTTOMLEFT", rightBox, "BOTTOMLEFT", 8, 56)
 
     f.btnUnequip = UI.CreateButton(rightBox, "卸下装备", bw, 40, function()
+      UI.HideCompare()
       local sid = cState.selSlot
       local isWpn = (sid == 16 or sid == 17 or sid == 18)
       if InCombatLockdown and InCombatLockdown() and not isWpn then
@@ -794,14 +1051,31 @@ if UI.ShouldTakeOver("characterpanel") then
     f.btnUnequip:SetPoint("BOTTOMRIGHT", rightBox, "BOTTOMRIGHT", -8, 56)
 
     f.btnLink = UI.CreateButton(rightBox, "发到聊天", bw, 40, function()
+      UI.HideCompare()
       local link = GetInventoryItemLink("player", cState.selSlot)
       if link then UI.InsertChatLink(link) end
     end, { fontSize = 14 })
     f.btnLink:SetPoint("BOTTOMLEFT", rightBox, "BOTTOMLEFT", 8, 10)
 
     f.btnToBar = UI.CreateButton(rightBox, "放技能栏", bw, 40, function()
-      pcall(PickupInventoryItem, cState.selSlot)
-      UI.Toast("已抓起主动装备，请直接点击右侧动作条落槽", 1.0, 0.85, 0.2)
+      local sid = cState.selSlot
+      if not sid then return end
+      local link = GetInventoryItemLink and GetInventoryItemLink("player", sid)
+      if not link then return end
+      UI.HideCompare()
+      if ClearCursor then ClearCursor() end
+      pcall(PickupInventoryItem, sid)
+      if CursorHasItem and CursorHasItem() then
+        cState.reopenAfterPlace = true
+        cState.reopenSince = GetTime and GetTime() or 0
+        cState.placedAction = false
+        charPlaceAccum = 0
+        charPlaceWatch:Show()
+        f:Hide()
+        UI.Toast("已抓起装备，请点击动作条或快捷栏落槽", 1.0, 0.85, 0.2)
+      else
+        UI.Toast("该装备当前无法抓起", 1.0, 0.45, 0.3)
+      end
     end, { fontSize = 14 })
     f.btnToBar:SetPoint("BOTTOMRIGHT", rightBox, "BOTTOMRIGHT", -8, 10)
 
@@ -838,13 +1112,15 @@ if UI.ShouldTakeOver("characterpanel") then
     f.listAction2:Hide()
 
     f:SetScript("OnShow", function()
+      cancelCharPlaceWatch()
       if CharacterFrame and CharacterFrame:IsShown() then CharacterFrame:Hide() end
-      if HasPetUI and HasPetUI() then f.mainTabs[2]:Show() else f.mainTabs[2]:Hide() end
+      layoutMainTabs()
       refreshCharSubPage()
     end)
     f:Hide()
     UI.RegisterModal(f, { exclusive = true, combatClose = true })
     cf = f
+    layoutMainTabs()
     return f
   end
 
@@ -861,9 +1137,13 @@ if UI.ShouldTakeOver("characterpanel") then
     end
     if want then
       cState.mainTab = want
-      for k, ot in ipairs(f.mainTabs) do ot:SetActive(k == want) end
+      layoutMainTabs()
     end
-    f:Show()
+    if f:IsShown() then
+      refreshCharSubPage()
+    else
+      f:Show()
+    end
   end
 
   local origToggleCharacter = _G.ToggleCharacter
@@ -877,12 +1157,27 @@ if UI.ShouldTakeOver("characterpanel") then
   local cevt = CreateFrame("Frame")
   cevt:RegisterEvent("UNIT_INVENTORY_CHANGED")
   cevt:RegisterEvent("PLAYER_EQUIPMENT_CHANGED")
+  cevt:RegisterEvent("BAG_UPDATE")
+  cevt:RegisterEvent("UNIT_PET")
   cevt:RegisterEvent("UPDATE_FACTION")
   cevt:RegisterEvent("SKILL_LINES_CHANGED")
   cevt:RegisterEvent("CURRENCY_DISPLAY_UPDATE")
   cevt:RegisterEvent("PLAYER_DAMAGE_DONE_MODS")
-  cevt:SetScript("OnEvent", function()
-    if cf and cf:IsShown() then refreshCharSubPage() end
+  cevt:RegisterEvent("UNIT_STATS")
+  cevt:RegisterEvent("UNIT_RESISTANCES")
+  cevt:RegisterEvent("UNIT_ATTACK_POWER")
+  cevt:RegisterEvent("COMBAT_RATING_UPDATE")
+  cevt:SetScript("OnEvent", function(_, event, arg1)
+    if not cf or not cf:IsShown() then return end
+    if (event == "UNIT_INVENTORY_CHANGED" or event == "UNIT_PET" or event == "UNIT_STATS" or event == "UNIT_RESISTANCES" or event == "UNIT_ATTACK_POWER")
+      and arg1 and arg1 ~= "player" and arg1 ~= "pet"
+    then
+      return
+    end
+    if event == "UNIT_PET" then
+      layoutMainTabs()
+    end
+    refreshCharSubPage()
   end)
 end
 
@@ -971,7 +1266,8 @@ if UI.ShouldTakeOver("inspectframe") then
     local model = CreateFrame("PlayerModel", "AnillaInspectModel", leftBox)
     model:SetPoint("TOPLEFT", leftBox, "TOPLEFT", 68, -12)
     model:SetPoint("BOTTOMRIGHT", leftBox, "BOTTOMRIGHT", -68, 72)
-    attachDragRotate(model)
+    model:SetFrameLevel(leftBox:GetFrameLevel() + 2)
+    attachDragRotate(model, 0.61)
     f.model = model
 
     local rightBox = UI.CreateInsetBox(f, false)

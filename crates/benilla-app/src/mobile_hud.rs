@@ -2657,6 +2657,7 @@ if not ANILLA_MOBILE_BOOTED then
     if (AnillaBagFrame and AnillaBagFrame:IsShown())
       or (AnillaBankFrame and AnillaBankFrame:IsShown())
       or (AnillaGuildBankFrame and AnillaGuildBankFrame:IsShown())
+      or (AnillaCharacterFrame and AnillaCharacterFrame:IsShown())
     then
       suppressCarry = 1
     else

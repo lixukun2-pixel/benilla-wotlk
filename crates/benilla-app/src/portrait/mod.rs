@@ -112,7 +112,7 @@ const COMPANION_SLOT: &str = "companion";
 /// `Blizzard_AuctionDressUp.xml`). A pane not in this table draws nothing.
 const MODEL_PANE_BOOTHS: [(&str, &str); 11] = [
     ("CharacterModelFrame", PAPERDOLL_SLOT),
-    ("AnillaCharModel", PAPERDOLL_SLOT),
+    ("AnillaCharPlayerModel", PAPERDOLL_SLOT),
     ("TabardModel", TABARD_SLOT),
     ("PetModelFrame", PETDOLL_SLOT),
     ("InspectModelFrame", INSPECT_SLOT),
