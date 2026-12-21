@@ -46,83 +46,55 @@ if UI.ShouldTakeOver("questdialog") then
     end
   end
 
-  local function refreshGossip()
+  local function renderGossipView(titleStr, greetStr, rows)
     if not gf or not gf:IsShown() then return end
-    gf.titleText:SetText(UnitName("npc") or "对话")
-    if SetPortraitTexture and gf.portraitBadge then
-      pcall(SetPortraitTexture, gf.portraitBadge.icon, "npc")
-    end
-    gf.greetText:SetText(GetGossipText and GetGossipText() or "")
-
-    local rows = {}
-    -- 1) 已接/可交任务（GetGossipActiveQuests: 3.3.5a 每条 4 返回值 title, level, isTrivial, isComplete）
-    if GetGossipActiveQuests then
-      local a = { GetGossipActiveQuests() }
-      local step = (#a % 4 == 0 and #a >= 4) and 4 or 3
-      local qIdx = 0
-      for i = 1, #a, step do
-        qIdx = qIdx + 1
-        local title, lvl, _, isComp = a[i], a[i + 1], a[i + 2], a[i + 3]
-        local icon = isComp and "Interface\\GossipFrame\\ActiveQuestIcon" or "Interface\\GossipFrame\\IncompleteQuestIcon"
-        local prefix = isComp and "[可交] " or "[进行中] "
-        local idxCopy = qIdx
-        rows[#rows + 1] = {
-          priority = isComp and 1 or 3,
-          icon = icon,
-          text = prefix .. ((lvl and lvl > 0) and ("[" .. lvl .. "] ") or "") .. tostring(title or ""),
-          onClick = function() pcall(SelectGossipActiveQuest, idxCopy) end,
-        }
-      end
-    end
-    -- 2) 可接任务（GetGossipAvailableQuests: 每条 5 返回值 title, level, isTrivial, isDaily, isRepeatable）
-    if GetGossipAvailableQuests then
-      local v = { GetGossipAvailableQuests() }
-      local step = (#v % 5 == 0 and #v >= 5) and 5 or ((#v % 3 == 0) and 3 or 5)
-      local qIdx = 0
-      for i = 1, #v, step do
-        qIdx = qIdx + 1
-        local title, lvl = v[i], v[i + 1]
-        local idxCopy = qIdx
-        rows[#rows + 1] = {
-          priority = 2,
-          icon = "Interface\\GossipFrame\\AvailableQuestIcon",
-          text = "[可接] " .. ((lvl and lvl > 0) and ("[" .. lvl .. "] ") or "") .. tostring(title or ""),
-          onClick = function() pcall(SelectGossipAvailableQuest, idxCopy) end,
-        }
-      end
-    end
-    -- 3) 普通服务与对话选项（GetGossipOptions: 成对返回 text, kind）
-    if GetGossipOptions then
-      local o = { GetGossipOptions() }
-      local ICON_MAP = {
-        vendor = "Interface\\GossipFrame\\VendorGossipIcon",
-        taxi = "Interface\\GossipFrame\\TaxiGossipIcon",
-        trainer = "Interface\\GossipFrame\\TrainerGossipIcon",
-        banker = "Interface\\GossipFrame\\BankerGossipIcon",
-        binder = "Interface\\GossipFrame\\BinderGossipIcon",
-        battlemaster = "Interface\\GossipFrame\\BattleMasterGossipIcon",
-        healer = "Interface\\GossipFrame\\HealerGossipIcon",
-        tabard = "Interface\\GossipFrame\\TabardGossipIcon",
-        petition = "Interface\\GossipFrame\\PetitionGossipIcon",
-      }
-      local oIdx = 0
-      for i = 1, #o, 2 do
-        oIdx = oIdx + 1
-        local text, kind = o[i], o[i + 1]
-        local idxCopy = oIdx
-        rows[#rows + 1] = {
-          priority = 4,
-          icon = ICON_MAP[kind] or "Interface\\GossipFrame\\GossipGossipIcon",
-          text = tostring(text or ""),
-          onClick = function() pcall(SelectGossipOption, idxCopy) end,
-        }
+    gf.titleText:SetText(titleStr or "对话")
+    if gf.portraitBadge then
+      local hasNpcUnit = UnitExists and UnitExists("npc")
+      if hasNpcUnit and SetPortraitTexture then
+        pcall(SetPortraitTexture, gf.portraitBadge.icon, "npc")
+      else
+        local fallbackIcon = (titleStr and string.find(titleStr, "炉石", 1, true))
+          and "Interface\\Icons\\INV_Misc_Rune_01"
+          or "Interface\\Icons\\INV_Misc_Note_01"
+        if SetPortraitToTexture then
+          pcall(SetPortraitToTexture, gf.portraitBadge.icon, fallbackIcon)
+        else
+          gf.portraitBadge.icon:SetTexture(fallbackIcon)
+        end
       end
     end
 
-    table.sort(rows, function(x, y) return x.priority < y.priority end)
+    -- 按问候语真实高度动态贴合选项区顶部（如仅一行「你好，Lii。」不再浪费大片空白）
+    local paperW = (gf.paper and gf.paper.GetWidth and gf.paper:GetWidth()) or 736
+    if paperW < 200 then paperW = 736 end
+    local gtxt = greetStr or ""
+    gf.greetText:SetWidth(paperW - 32)
+    gf.greetText:SetText(gtxt)
+    local topY = -12
+    if gtxt ~= "" then
+      gf.greetText:Show()
+      local gh = (gf.greetText.GetStringHeight and gf.greetText:GetStringHeight()) or 0
+      if gh < 14 then
+        local nlCount = 1
+        for _ in string.gmatch(gtxt, "\n") do nlCount = nlCount + 1 end
+        local estLines = math.max(nlCount, math.ceil(#gtxt / 60))
+        gh = estLines * 20
+      end
+      gh = math.min(156, math.max(20, gh))
+      topY = -(14 + gh + 12)
+    else
+      gf.greetText:Hide()
+    end
+
+    gf.optScroll:ClearAllPoints()
+    gf.optScroll:SetPoint("TOPLEFT", gf.paper, "TOPLEFT", 10, topY)
+    gf.optScroll:SetPoint("BOTTOMRIGHT", gf.paper, "BOTTOMRIGHT", -10, 10)
+    -- 每次打开或切入子菜单时立即复位滚动位置至顶部，避免残留上次滚动偏移导致子菜单选项藏在上方看不见
+    gf.optScroll:SetVerticalScroll(0)
 
     local sc = gf.optScroll.content
-    local rw = (gf.optScroll:GetWidth() or 680) - 14
+    local rw = math.max(260, (gf.optScroll:GetWidth() or (paperW - 20)) - 14)
     for i, r in ipairs(rows) do
       local btn = gf.optPool[i]
       if not btn then
@@ -152,6 +124,75 @@ if UI.ShouldTakeOver("questdialog") then
     end
     for i = #rows + 1, #gf.optPool do gf.optPool[i]:Hide() end
     gf.optScroll:SetContentHeight(#rows * 54 + 10)
+    gf.optScroll:SetVerticalScroll(0)
+  end
+
+  local function refreshGossip()
+    if not gf or not gf:IsShown() then return end
+    local rows = {}
+    -- 严格遵循 3.3.5a 原版 GossipFrame_Update 顺序与服务端下发原序（绝不做不稳定排序打乱炉石/NPC 菜单）
+    -- 1) 可接任务（GetGossipAvailableQuests: 每条 5 返回值 title, level, isTrivial, isDaily, isRepeatable）
+    if GetGossipAvailableQuests then
+      local v = { GetGossipAvailableQuests() }
+      local step = (#v % 5 == 0 and #v >= 5) and 5 or ((#v % 3 == 0) and 3 or 5)
+      local qIdx = 0
+      for i = 1, #v, step do
+        qIdx = qIdx + 1
+        local title, lvl = v[i], v[i + 1]
+        local idxCopy = qIdx
+        rows[#rows + 1] = {
+          icon = "Interface\\GossipFrame\\AvailableQuestIcon",
+          text = "[可接] " .. ((lvl and lvl > 0) and ("[" .. lvl .. "] ") or "") .. tostring(title or ""),
+          onClick = function() pcall(SelectGossipAvailableQuest, idxCopy) end,
+        }
+      end
+    end
+    -- 2) 已接/可交任务（GetGossipActiveQuests: 3.3.5a 每条 4 返回值 title, level, isTrivial, isComplete）
+    if GetGossipActiveQuests then
+      local a = { GetGossipActiveQuests() }
+      local step = (#a % 4 == 0 and #a >= 4) and 4 or 3
+      local qIdx = 0
+      for i = 1, #a, step do
+        qIdx = qIdx + 1
+        local title, lvl, _, isComp = a[i], a[i + 1], a[i + 2], a[i + 3]
+        local icon = isComp and "Interface\\GossipFrame\\ActiveQuestIcon" or "Interface\\GossipFrame\\IncompleteQuestIcon"
+        local prefix = isComp and "[可交] " or "[进行中] "
+        local idxCopy = qIdx
+        rows[#rows + 1] = {
+          icon = icon,
+          text = prefix .. ((lvl and lvl > 0) and ("[" .. lvl .. "] ") or "") .. tostring(title or ""),
+          onClick = function() pcall(SelectGossipActiveQuest, idxCopy) end,
+        }
+      end
+    end
+    -- 3) 普通服务与对话选项（GetGossipOptions: 成对返回 text, kind，100% 保持服务端原始顺序）
+    if GetGossipOptions then
+      local o = { GetGossipOptions() }
+      local ICON_MAP = {
+        vendor = "Interface\\GossipFrame\\VendorGossipIcon",
+        taxi = "Interface\\GossipFrame\\TaxiGossipIcon",
+        trainer = "Interface\\GossipFrame\\TrainerGossipIcon",
+        banker = "Interface\\GossipFrame\\BankerGossipIcon",
+        binder = "Interface\\GossipFrame\\BinderGossipIcon",
+        battlemaster = "Interface\\GossipFrame\\BattleMasterGossipIcon",
+        healer = "Interface\\GossipFrame\\HealerGossipIcon",
+        tabard = "Interface\\GossipFrame\\TabardGossipIcon",
+        petition = "Interface\\GossipFrame\\PetitionGossipIcon",
+      }
+      local oIdx = 0
+      for i = 1, #o, 2 do
+        oIdx = oIdx + 1
+        local text, kind = o[i], o[i + 1]
+        local idxCopy = oIdx
+        rows[#rows + 1] = {
+          icon = ICON_MAP[kind] or "Interface\\GossipFrame\\GossipGossipIcon",
+          text = tostring(text or ""),
+          onClick = function() pcall(SelectGossipOption, idxCopy) end,
+        }
+      end
+    end
+
+    renderGossipView(UnitName("npc") or "对话", GetGossipText and GetGossipText() or "", rows)
   end
 
   local function ensureGossipFrame()
@@ -172,6 +213,7 @@ if UI.ShouldTakeOver("questdialog") then
     local paper = UI.CreateInsetBox(f, true)
     paper:SetPoint("TOPLEFT", f, "TOPLEFT", 12, -66)
     paper:SetPoint("BOTTOMRIGHT", f, "BOTTOMRIGHT", -12, 66)
+    f.paper = paper
 
     local greet = paper:CreateFontString(nil, "OVERLAY")
     UI.SetFont(greet, 15, "")
@@ -182,8 +224,8 @@ if UI.ShouldTakeOver("questdialog") then
     greet:SetTextColor(INK_R, INK_G, INK_B)
     f.greetText = greet
 
-    f.optScroll = UI.CreateScrollBox(paper, W - 44, H - 270)
-    f.optScroll:SetPoint("TOPLEFT", paper, "TOPLEFT", 10, -138)
+    f.optScroll = UI.CreateScrollBox(paper, W - 44, H - 190)
+    f.optScroll:SetPoint("TOPLEFT", paper, "TOPLEFT", 10, -56)
     f.optScroll:SetPoint("BOTTOMRIGHT", paper, "BOTTOMRIGHT", -10, 10)
     f.optPool = {}
 
@@ -482,18 +524,13 @@ if UI.ShouldTakeOver("questdialog") then
 
   local function refreshQuestGreeting()
     if not gf or not gf:IsShown() then return end
-    gf.titleText:SetText(UnitName("npc") or "任务")
-    if SetPortraitTexture and gf.portraitBadge then
-      pcall(SetPortraitTexture, gf.portraitBadge.icon, "npc")
-    end
-    gf.greetText:SetText(GetGreetingText and GetGreetingText() or "")
     local rows = {}
+    -- 严格遵循 3.3.5a 原版 QuestFrameGreetingPanel 顺序：已接任务（原序） -> 可接任务（原序）
     local nAct = GetNumActiveQuests and GetNumActiveQuests() or 0
     for i = 1, nAct do
       local title, isComp = GetActiveTitle(i)
       local idxCopy = i
       rows[#rows + 1] = {
-        priority = isComp and 1 or 3,
         icon = isComp and "Interface\\GossipFrame\\ActiveQuestIcon" or "Interface\\GossipFrame\\IncompleteQuestIcon",
         text = (isComp and "[可交] " or "[进行中] ") .. tostring(title or ""),
         onClick = function() pcall(SelectActiveQuest, idxCopy) end,
@@ -504,44 +541,12 @@ if UI.ShouldTakeOver("questdialog") then
       local title = GetAvailableTitle(i)
       local idxCopy = i
       rows[#rows + 1] = {
-        priority = 2,
         icon = "Interface\\GossipFrame\\AvailableQuestIcon",
         text = "[可接] " .. tostring(title or ""),
         onClick = function() pcall(SelectAvailableQuest, idxCopy) end,
       }
     end
-    table.sort(rows, function(x, y) return x.priority < y.priority end)
-    local sc = gf.optScroll.content
-    local rw = (gf.optScroll:GetWidth() or 680) - 14
-    for i, r in ipairs(rows) do
-      local btn = gf.optPool[i]
-      if not btn then
-        btn = CreateFrame("Button", nil, sc)
-        btn:SetBackdrop(UI.BACKDROP_INSET)
-        local ic = btn:CreateTexture(nil, "ARTWORK")
-        ic:SetSize(26, 26); ic:SetPoint("LEFT", btn, "LEFT", 12, 0)
-        btn.ic = ic
-        local fs = btn:CreateFontString(nil, "OVERLAY")
-        UI.SetFont(fs, 16, "")
-        fs:SetPoint("LEFT", ic, "RIGHT", 10, 0)
-        fs:SetPoint("RIGHT", btn, "RIGHT", -12, 0)
-        fs:SetJustifyH("LEFT")
-        btn.text = fs
-        gf.optPool[i] = btn
-      end
-      btn:ClearAllPoints()
-      btn:SetSize(rw, 48)
-      btn:SetPoint("TOPLEFT", sc, "TOPLEFT", 2, -(4 + (i - 1) * 54))
-      btn:SetBackdropColor(0.69, 0.55, 0.35, 0.94)
-      btn:SetBackdropBorderColor(0.40, 0.26, 0.12, 1)
-      btn.ic:SetTexture(r.icon)
-      btn.text:SetText(r.text)
-      btn.text:SetTextColor(INK_R, INK_G, INK_B)
-      btn:SetScript("OnClick", r.onClick)
-      btn:Show()
-    end
-    for i = #rows + 1, #gf.optPool do gf.optPool[i]:Hide() end
-    gf.optScroll:SetContentHeight(#rows * 54 + 10)
+    renderGossipView(UnitName("npc") or "任务", GetGreetingText and GetGreetingText() or "", rows)
   end
 
   local qevt = CreateFrame("Frame")
@@ -568,19 +573,25 @@ if UI.ShouldTakeOver("questdialog") then
       hideStockQuest()
       if gf then gf:Hide() end
       qState.mode = "DETAIL"; qState.selChoice = nil; qState.retryLeft = 6; qState.retryAccum = 0
-      ensureQuestFrame():Show()
+      local f = ensureQuestFrame()
+      f:Show()
+      if f.scroll then f.scroll:SetVerticalScroll(0) end
       refreshQuestDialog()
     elseif event == "QUEST_PROGRESS" then
       hideStockQuest()
       if gf then gf:Hide() end
       qState.mode = "PROGRESS"; qState.selChoice = nil; qState.retryLeft = 4; qState.retryAccum = 0
-      ensureQuestFrame():Show()
+      local f = ensureQuestFrame()
+      f:Show()
+      if f.scroll then f.scroll:SetVerticalScroll(0) end
       refreshQuestDialog()
     elseif event == "QUEST_COMPLETE" then
       hideStockQuest()
       if gf then gf:Hide() end
       qState.mode = "COMPLETE"; qState.selChoice = nil; qState.retryLeft = 6; qState.retryAccum = 0
-      ensureQuestFrame():Show()
+      local f = ensureQuestFrame()
+      f:Show()
+      if f.scroll then f.scroll:SetVerticalScroll(0) end
       refreshQuestDialog()
     elseif event == "QUEST_ITEM_UPDATE" then
       if qf and qf:IsShown() then
