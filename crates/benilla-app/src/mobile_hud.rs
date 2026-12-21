@@ -1643,9 +1643,31 @@ if not ANILLA_MOBILE_BOOTED then
     end
   end
 
+  local function isDragonUiTrackerActive()
+    if DragonUIObjectiveTracker and DragonUIObjectiveTracker:IsShown() then
+      return true
+    end
+    if _G.DragonUI and type(_G.DragonUI.IsModuleEnabled) == "function" then
+      local ok, en = pcall(_G.DragonUI.IsModuleEnabled, _G.DragonUI, "questtracker")
+      if ok and en then return true end
+    end
+    return false
+  end
+
   local function positionWatchFrame()
     pcall(function()
-      if WatchFrame and MinimapCluster then
+      if not WatchFrame then return end
+      -- DragonUI 的 DragonUIObjectiveTracker 接管任务追踪时，强制把暴雪原版 WatchFrame
+      -- 及其后续新建的 WatchFrameLine 子帧压回 alpha=0 并移出可视区（不 Hide 以免破坏 POI/任务道具借用），
+      -- 彻底消除屏幕右侧同时出现两个重叠任务追踪栏的问题。
+      if isDragonUiTrackerActive() then
+        if WatchFrame.SetAlpha then WatchFrame:SetAlpha(0) end
+        if WatchFrameLines and WatchFrameLines.SetAlpha then WatchFrameLines:SetAlpha(0) end
+        if WatchFrame.EnableMouse then WatchFrame:EnableMouse(false) end
+        ensurePoint(WatchFrame, "TOPLEFT", UIParent, "TOPLEFT", -2600, 2600)
+        return
+      end
+      if MinimapCluster then
         ensurePoint(WatchFrame, "TOPRIGHT", MinimapCluster, "BOTTOMRIGHT", -56, -8)
       end
     end)

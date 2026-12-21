@@ -338,13 +338,173 @@ function UI.CreateTab(parent, text, w, h, onClick)
   return tab
 end
 
--- 经典内凹底板（暗石板或经典羊皮纸 Parchment）
+-- 做旧发黄羊皮纸装饰渲染器（暴雪 3.3.5a 原生信纸底纹 + 焦黄旧边缘暗角 + 残缺撕裂边角 + 右下角翻卷一角）
+local function applyAgedParchmentStyle(box)
+  box:SetBackdropColor(0.76, 0.62, 0.39, 0.99)
+  box:SetBackdropBorderColor(0.42, 0.28, 0.14, 1)
+
+  -- 1. 暴雪 3.3.5a 原版羊皮纸信纸纤维双拼底纹（左 2/3 + 右 1/3 无缝拼接，染古旧暖黄）
+  local texL = box:CreateTexture(nil, "BACKGROUND")
+  texL:SetPoint("TOPLEFT", box, "TOPLEFT", 3, -3)
+  texL:SetPoint("BOTTOMRIGHT", box, "BOTTOM", 68, 3)
+  texL:SetTexture("Interface\\Stationery\\StationeryTest1")
+  texL:SetTexCoord(0.02, 1.0, 0.02, 0.94)
+  texL:SetVertexColor(0.86, 0.72, 0.45, 0.92)
+
+  local texR = box:CreateTexture(nil, "BACKGROUND")
+  texR:SetPoint("TOPLEFT", texL, "TOPRIGHT", 0, 0)
+  texR:SetPoint("BOTTOMRIGHT", box, "BOTTOMRIGHT", -3, 3)
+  texR:SetTexture("Interface\\Stationery\\StationeryTest2")
+  texR:SetTexCoord(0.0, 0.96, 0.02, 0.94)
+  texR:SetVertexColor(0.86, 0.72, 0.45, 0.92)
+
+  -- 2. 四边多层薄阶梯焦黄做旧暗角（避免单块渐变被压成硬色带，自然渐暗过渡）
+  local bands = {
+    { 4, 0.24 },
+    { 9, 0.13 },
+    { 15, 0.07 },
+    { 22, 0.035 },
+  }
+  for _, b in ipairs(bands) do
+    local sz, a = b[1], b[2]
+    local topB = box:CreateTexture(nil, "BORDER")
+    topB:SetTexture("Interface\\Buttons\\WHITE8X8")
+    topB:SetVertexColor(0.28, 0.16, 0.05, a)
+    topB:SetPoint("TOPLEFT", box, "TOPLEFT", 3, -3)
+    topB:SetPoint("TOPRIGHT", box, "TOPRIGHT", -3, -3)
+    topB:SetHeight(sz)
+
+    local botB = box:CreateTexture(nil, "BORDER")
+    botB:SetTexture("Interface\\Buttons\\WHITE8X8")
+    botB:SetVertexColor(0.26, 0.14, 0.04, a * 1.15)
+    botB:SetPoint("BOTTOMLEFT", box, "BOTTOMLEFT", 3, 3)
+    botB:SetPoint("BOTTOMRIGHT", box, "BOTTOMRIGHT", -3, 3)
+    botB:SetHeight(sz + 2)
+
+    local leftB = box:CreateTexture(nil, "BORDER")
+    leftB:SetTexture("Interface\\Buttons\\WHITE8X8")
+    leftB:SetVertexColor(0.28, 0.16, 0.05, a)
+    leftB:SetPoint("TOPLEFT", box, "TOPLEFT", 3, -3)
+    leftB:SetPoint("BOTTOMLEFT", box, "BOTTOMLEFT", 3, 3)
+    leftB:SetWidth(sz)
+
+    local rightB = box:CreateTexture(nil, "BORDER")
+    rightB:SetTexture("Interface\\Buttons\\WHITE8X8")
+    rightB:SetVertexColor(0.28, 0.16, 0.05, a)
+    rightB:SetPoint("TOPRIGHT", box, "TOPRIGHT", -3, -3)
+    rightB:SetPoint("BOTTOMRIGHT", box, "BOTTOMRIGHT", -3, 3)
+    rightB:SetWidth(sz)
+  end
+
+  -- 3. 极柔和古卷横折痕与茶渍老斑（不干扰正文清晰度）
+  local creaseDark = box:CreateTexture(nil, "BORDER")
+  creaseDark:SetTexture("Interface\\Buttons\\WHITE8X8")
+  creaseDark:SetVertexColor(0.28, 0.16, 0.05, 0.11)
+  creaseDark:SetPoint("LEFT", box, "LEFT", 14, 18)
+  creaseDark:SetPoint("RIGHT", box, "RIGHT", -14, 18)
+  creaseDark:SetHeight(2)
+
+  local creaseLight = box:CreateTexture(nil, "BORDER")
+  creaseLight:SetTexture("Interface\\Buttons\\WHITE8X8")
+  creaseLight:SetVertexColor(0.98, 0.88, 0.64, 0.14)
+  creaseLight:SetPoint("TOPLEFT", creaseDark, "BOTTOMLEFT", 0, 0)
+  creaseLight:SetPoint("TOPRIGHT", creaseDark, "BOTTOMRIGHT", 0, 0)
+  creaseLight:SetHeight(1)
+
+  local stain1 = box:CreateTexture(nil, "BORDER")
+  stain1:SetTexture("Interface\\Buttons\\WHITE8X8")
+  stain1:SetVertexColor(0.38, 0.22, 0.08, 0.07)
+  stain1:SetSize(74, 42)
+  stain1:SetPoint("TOPLEFT", box, "TOPLEFT", 18, -14)
+
+  local stain2 = box:CreateTexture(nil, "BORDER")
+  stain2:SetTexture("Interface\\Buttons\\WHITE8X8")
+  stain2:SetVertexColor(0.36, 0.20, 0.07, 0.065)
+  stain2:SetSize(88, 48)
+  stain2:SetPoint("BOTTOMLEFT", box, "BOTTOMLEFT", 28, 18)
+
+  -- 4. 独立非交互边角做旧层（高于 ScrollFrame，不拦截点击）：模拟残缺磨损缺口 + 右下角立体翻卷一角
+  local decor = CreateFrame("Frame", nil, box)
+  decor:SetAllPoints(box)
+  decor:SetFrameLevel(box:GetFrameLevel() + 4)
+
+  local function addPatch(layer, _sub, r, g, b, a, w, h, pt, relPt, ox, oy)
+    local t = decor:CreateTexture(nil, layer)
+    t:SetTexture("Interface\\Buttons\\WHITE8X8")
+    t:SetVertexColor(r, g, b, a)
+    t:SetSize(w, h)
+    t:SetPoint(pt, decor, relPt, ox, oy)
+    return t
+  end
+
+  -- 4a. 右上角残缺磨损缺口（阶梯撕裂角 + 焦棕烧边）
+  local trNotch = {
+    { 18, 4, -3, -3 },
+    { 13, 4, -3, -7 },
+    { 9,  4, -3, -11 },
+    { 5,  4, -3, -15 },
+  }
+  for _, n in ipairs(trNotch) do
+    addPatch("ARTWORK", 1, 0.30, 0.17, 0.06, 0.82, n[1] + 2, n[2] + 2, "TOPRIGHT", "TOPRIGHT", n[3] - 1, n[4])
+    addPatch("ARTWORK", 2, 0.09, 0.08, 0.072, 0.98, n[1], n[2], "TOPRIGHT", "TOPRIGHT", n[3], n[4])
+  end
+
+  -- 4b. 左下角轻微残缺破边
+  local blNotch = {
+    { 16, 4, 3, 3 },
+    { 11, 4, 3, 7 },
+    { 6,  4, 3, 11 },
+  }
+  for _, n in ipairs(blNotch) do
+    addPatch("ARTWORK", 1, 0.30, 0.17, 0.06, 0.80, n[1] + 2, n[2] + 2, "BOTTOMLEFT", "BOTTOMLEFT", n[3], n[4])
+    addPatch("ARTWORK", 2, 0.09, 0.08, 0.072, 0.98, n[1], n[2], "BOTTOMLEFT", "BOTTOMLEFT", n[3], n[4])
+  end
+
+  -- 4c. 顶边靠左小撕裂缺口（模拟纸边岁月裂缝）
+  addPatch("ARTWORK", 1, 0.28, 0.16, 0.05, 0.85, 8, 5, "TOPLEFT", "TOPLEFT", 142, -3)
+  addPatch("ARTWORK", 2, 0.09, 0.08, 0.072, 0.98, 6, 4, "TOPLEFT", "TOPLEFT", 143, -3)
+  addPatch("ARTWORK", 1, 0.28, 0.16, 0.05, 0.75, 4, 6, "TOPLEFT", "TOPLEFT", 144, -7)
+  addPatch("ARTWORK", 2, 0.09, 0.08, 0.072, 0.96, 2, 5, "TOPLEFT", "TOPLEFT", 145, -7)
+
+  -- 4d. 右下角立体翻卷起来的羊皮纸一角（标准 45° 折纸几何：右下深石镂空三角 + 左上翻折纸背曲面 + 柔和折影）
+  local curlSteps = 9
+  local stepSz = 3
+  local curlSpan = curlSteps * stepSz -- 27px
+  -- 卷角顶边投射在纸面上的微暗阴影
+  addPatch("ARTWORK", 2, 0.20, 0.11, 0.03, 0.34, curlSpan + 2, 3, "BOTTOMRIGHT", "BOTTOMRIGHT", -4, 3 + curlSpan)
+  for s = 0, curlSteps - 1 do
+    local holeW = (curlSteps - s) * stepSz -- s=0 时 27px，s=8 时 3px
+    local yOff = 3 + s * stepSz
+    -- 纸角掀起后露出的深石底板（右下三角，占 [-(3+holeW), -3]）
+    addPatch("ARTWORK", 1, 0.085, 0.075, 0.068, 0.99, holeW, stepSz, "BOTTOMRIGHT", "BOTTOMRIGHT", -3, yOff)
+    -- 翻卷到折痕线左上方的羊皮纸背面（左上三角，右缘贴在 -(3+holeW)，左缘对齐 -(3+curlSpan)）
+    local flapW = s * stepSz
+    if flapW > 0 then
+      local ratio = s / (curlSteps - 1)
+      local cr = 0.66 + ratio * 0.22
+      local cg = 0.51 + ratio * 0.22
+      local cb = 0.28 + ratio * 0.19
+      local foldX = -(3 + holeW)
+      -- 翻折纸背左侧投射到纸面的深棕投影
+      addPatch("ARTWORK", 2, 0.18, 0.10, 0.03, 0.38, 3, stepSz, "BOTTOMRIGHT", "BOTTOMRIGHT", -(3 + curlSpan), yOff)
+      -- 焦棕卷边轮廓
+      addPatch("OVERLAY", 1, 0.34, 0.20, 0.08, 0.90, flapW + 1, stepSz + 1, "BOTTOMRIGHT", "BOTTOMRIGHT", foldX, yOff)
+      -- 翻卷纸背暖黄曲面主体
+      addPatch("OVERLAY", 2, cr, cg, cb, 0.97, flapW, stepSz, "BOTTOMRIGHT", "BOTTOMRIGHT", foldX, yOff)
+      -- 贴近折痕线的纸张圆柱高光反光带
+      local hiW = math.min(flapW, 5)
+      addPatch("OVERLAY", 3, 0.94, 0.84, 0.58, 0.55, hiW, stepSz, "BOTTOMRIGHT", "BOTTOMRIGHT", foldX, yOff)
+    end
+  end
+  box.parchmentDecor = decor
+end
+
+-- 经典内凹底板（暗石板或做旧发黄残缺卷角羊皮纸 Parchment）
 function UI.CreateInsetBox(parent, isParchment)
   local box = CreateFrame("Frame", nil, parent)
   box:SetBackdrop(UI.BACKDROP_INSET)
   if isParchment then
-    box:SetBackdropColor(0.89, 0.82, 0.65, 0.98)
-    box:SetBackdropBorderColor(0.54, 0.44, 0.30, 1)
+    applyAgedParchmentStyle(box)
   else
     box:SetBackdropColor(0.075, 0.068, 0.062, 0.95)
     box:SetBackdropBorderColor(0.42, 0.38, 0.34, 1)
