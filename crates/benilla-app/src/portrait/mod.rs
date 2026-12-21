@@ -110,14 +110,17 @@ const COMPANION_SLOT: &str = "companion";
 /// stock file (`PaperDollFrame.xml`, `TabardFrame.xml`, `PetPaperDollFrame.xml`,
 /// `InspectPaperDollFrame.xml`, `PetStable.xml`, `DressUpFrame.xml`,
 /// `Blizzard_AuctionDressUp.xml`). A pane not in this table draws nothing.
-const MODEL_PANE_BOOTHS: [(&str, &str); 8] = [
+const MODEL_PANE_BOOTHS: [(&str, &str); 11] = [
     ("CharacterModelFrame", PAPERDOLL_SLOT),
+    ("AnillaCharModel", PAPERDOLL_SLOT),
     ("TabardModel", TABARD_SLOT),
     ("PetModelFrame", PETDOLL_SLOT),
     ("InspectModelFrame", INSPECT_SLOT),
+    ("AnillaInspectModel", INSPECT_SLOT),
     ("PetStableModel", STABLE_SLOT),
     ("CompanionModelFrame", COMPANION_SLOT),
     ("DressUpModel", dressup::DRESSUP_SLOT),
+    ("AnillaDressUpModel", dressup::DRESSUP_SLOT),
     // Deviation: the auction house's dressing room shares the one dressing-room booth, because the
     // app's `TryOn`/`Dress` intents are not per-widget; the reference's two widgets each clone
     // their own model.

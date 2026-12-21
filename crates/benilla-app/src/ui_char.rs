@@ -138,7 +138,10 @@ pub(crate) fn sync_char_booth(
     let Some(script) = script else {
         return;
     };
-    if let Some((_, yaw)) = script.shown_model_pane("CharacterModelFrame") {
+    if let Some((_, yaw)) = script
+        .shown_model_pane("AnillaCharModel")
+        .or_else(|| script.shown_model_pane("CharacterModelFrame"))
+    {
         if booth.yaw != yaw {
             booth.yaw = yaw;
         }

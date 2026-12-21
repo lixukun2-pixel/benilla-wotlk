@@ -795,10 +795,7 @@ if UI.ShouldTakeOver("characterpanel") then
 
     f.btnLink = UI.CreateButton(rightBox, "发到聊天", bw, 40, function()
       local link = GetInventoryItemLink("player", cState.selSlot)
-      if link and ChatEdit_InsertLink then
-        if ANILLA_FOCUS_CHAT then ANILLA_FOCUS_CHAT() end
-        ChatEdit_InsertLink(link)
-      end
+      if link then UI.InsertChatLink(link) end
     end, { fontSize = 14 })
     f.btnLink:SetPoint("BOTTOMLEFT", rightBox, "BOTTOMLEFT", 8, 10)
 
@@ -1034,16 +1031,22 @@ if UI.ShouldTakeOver("dressupframe") then
       strata = "DIALOG",
       onClose = function(self) self:Hide() end,
     })
-    local m = CreateFrame("DressUpModel", "AnillaDressUpModel", f)
-    m:SetPoint("TOPLEFT", f, "TOPLEFT", 16, -68)
-    m:SetPoint("BOTTOMRIGHT", f, "BOTTOMRIGHT", -16, 68)
+    local stage = UI.CreateInsetBox(f, false)
+    stage:SetPoint("TOPLEFT", f, "TOPLEFT", 16, -68)
+    stage:SetPoint("BOTTOMRIGHT", f, "BOTTOMRIGHT", -16, 68)
+    stage:SetFrameLevel(f:GetFrameLevel() + 1)
+
+    local m = CreateFrame("DressUpModel", "AnillaDressUpModel", stage)
+    m:SetPoint("TOPLEFT", stage, "TOPLEFT", 6, -6)
+    m:SetPoint("BOTTOMRIGHT", stage, "BOTTOMRIGHT", -6, 6)
+    m:SetFrameLevel(stage:GetFrameLevel() + 2)
     attachDragRotate(m)
     f.model = m
 
     local bReset = UI.CreateButton(f, "重置外观", 156, 44, function()
       if m.Dress then pcall(m.Dress, m) end
-      m._rot = 0
-      if m.SetRotation then pcall(m.SetRotation, m, 0) end
+      m._rot = 0.61
+      if m.SetRotation then pcall(m.SetRotation, m, 0.61) end
     end)
     bReset:SetPoint("BOTTOMLEFT", f, "BOTTOMLEFT", 28, 14)
 
@@ -1063,12 +1066,27 @@ if UI.ShouldTakeOver("dressupframe") then
 
   if DressUpItemLink then
     _G.DressUpItemLink = function(link)
-      if not link then return end
+      if not link then return false end
+      -- 检测当前角色能否穿戴该装备；不可穿戴时触发原版系统语音“我不能使用这个”与红字提示，不唤起试衣间。
+      if AnillaCheckCanEquipItem then
+        local canEquip = AnillaCheckCanEquipItem(link, true)
+        if not canEquip then
+          return false
+        end
+      end
       local f = ensureDressUp()
       local fresh = not f:IsShown()
       f:Show()
-      if fresh and f.model.SetUnit then
-        pcall(f.model.SetUnit, f.model, "player")
+      if fresh then
+        if f.model.SetUnit then
+          pcall(f.model.SetUnit, f.model, "player")
+        elseif f.model.Dress then
+          pcall(f.model.Dress, f.model)
+        end
+        f.model._rot = 0.61
+        if f.model.SetRotation then
+          pcall(f.model.SetRotation, f.model, 0.61)
+        end
       end
       if f.model.TryOn then
         pcall(f.model.TryOn, f.model, link)

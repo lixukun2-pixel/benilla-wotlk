@@ -323,19 +323,23 @@ impl UiScript {
     }
 
     /// Single-pass mobile touch probe at UI coordinates `(x, y)` (y-up):
-    /// returns `(over_ui, scrollable, direct_drag)`.
+    /// returns `(over_ui, scrollable, direct_drag, draggable)`.
     /// - `over_ui`: pointer hits any visible UI frame other than `WorldFrame`.
     /// - `scrollable`: pointer sits over a non-`WorldFrame` frame with mouse-wheel enabled whose
-    ///   ancestor chain carries an `OnMouseWheel` script (e.g. `ScrollFrame` / `ScrollingMessageFrame`).
+    ///   ancestor chain carries an `OnMouseWheel` script AND (for `ScrollFrame`) actually has
+    ///   scrollable overflow (`vertical_scroll_range > 2.0`).
     /// - `direct_drag`: hit frame is a `Slider`, `EditBox`, `ColorSelect`, or 3D `Model` where
     ///   finger dragging must translate directly to left-button drag instead of scrolling.
-    pub fn touch_probe(&self, x: f32, y: f32) -> (bool, bool, bool) {
+    /// - `draggable`: hit frame has registered left-button drag (`RegisterForDrag("LeftButton")`),
+    ///   e.g. bag/equipment/spellbook slots so touch-hold or non-scrolling drag can pick up items.
+    pub fn touch_probe(&self, x: f32, y: f32) -> (bool, bool, bool, bool) {
         use crate::widget::FrameKind;
         let hit_fh = self.hit_test_frame(x, y);
         let wheel_id = self.hit_test_wheel(x, y);
         let model = self.model_ref();
         let mut over_ui = false;
         let mut direct_drag = false;
+        let mut draggable = false;
         if let Some(fh) = hit_fh {
             if let Some(id) = model.frame_to_id.get(&fh).copied() {
                 if !self.is_world_frame(id) {
@@ -352,6 +356,9 @@ impl UiScript {
                                 | FrameKind::ColorSelect
                         );
                     }
+                    draggable = model.drag_registered.get(&fh).is_some_and(|set| {
+                        set.iter().any(|b| b.eq_ignore_ascii_case("LeftButton"))
+                    });
                 }
             }
         }
@@ -365,8 +372,15 @@ impl UiScript {
                             .get(&h)
                             .is_some_and(|s| s.contains("OnMouseWheel"))
                         {
-                            scrollable = true;
-                            break;
+                            let is_sf = model
+                                .arena
+                                .frame(h)
+                                .is_some_and(|f| f.kind == FrameKind::ScrollFrame);
+                            if !is_sf || super::scrollframe::vertical_scroll_range(&model, h) > 2.0
+                            {
+                                scrollable = true;
+                                break;
+                            }
                         }
                         let Some(parent) = model.arena.frame(h).and_then(|f| f.parent) else {
                             break;
@@ -376,7 +390,7 @@ impl UiScript {
                 }
             }
         }
-        (over_ui, scrollable, direct_drag)
+        (over_ui, scrollable, direct_drag, draggable)
     }
 
     /// The name of the frame [`Self::hit_test`] captures at `(x, y)`, for tests and probes.

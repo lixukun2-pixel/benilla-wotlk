@@ -48,6 +48,12 @@ enum Axis {
 /// rect: stock `ItemTextPageScrollChild` is 10×10 around a 270×304 SimpleHTML
 /// (`ItemTextFrame.xml:198`). Each extent is divided by its frame's effective scale, since the
 /// offset is in local units; a range in screen px under-scrolls a scaled frame.
+/// Returns the vertical scroll range of `ScrollFrame` `h` in local units (`0.0` for non-scrollframes
+/// or frames whose content fits inside the viewport).
+pub(super) fn vertical_scroll_range(model: &Model, h: FrameHandle) -> f32 {
+    scroll_range(model, h, Axis::Vertical)
+}
+
 fn scroll_range(model: &Model, h: FrameHandle, axis: Axis) -> f32 {
     let child = match model.arena.frame(h).map(|f| &f.kind_state) {
         Some(KindState::Scroll(s)) => s.child,

@@ -441,6 +441,43 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     Ok(())
 }
 
+/// 移动端专属辅助函数（仅由移动 HUD 初始化时显式安装，不影响桌面默认 3.3.5a 全局表测试）。
+pub(super) fn install_mobile_helpers(lua: &Lua) -> mlua::Result<()> {
+    let g = lua.globals();
+    // AnillaCheckCanEquipItem(item [, emitError]) -> canEquip [, errorKey]
+    // 严格复用 3.3.5a 客户端 `0x6dc3f0` 装备/熟练度/职业/等级校验；
+    // 当 `emitError` 为真且不可穿戴时，同步触发原版系统错误语音（“我不能使用这个”）与红字提示。
+    g.set(
+        "AnillaCheckCanEquipItem",
+        lua.create_function(|lua, (item, emit_error): (Value, Value)| {
+            let emit = bool_arg(&emit_error);
+            let refusal: Option<&'static str> = {
+                let model = lua.app_data_ref::<ModelCell>().expect("model app_data");
+                let id = item_arg(lua, &model, &item)?;
+                if id == 0 {
+                    Some("ERR_NOT_EQUIPPABLE")
+                } else if let Some(t) = item_record(&model, id) {
+                    if t.inventory_type == 0 || t.inventory_type == 18 {
+                        Some("ERR_NOT_EQUIPPABLE")
+                    } else {
+                        super::item_stats::item_use_refusal_by_id(&model, id)
+                    }
+                } else {
+                    None
+                }
+            };
+            if let Some(key) = refusal {
+                if emit {
+                    super::ui_errors::show_now(lua, key);
+                }
+                return Ok((false, Value::String(lua.create_string(key)?)));
+            }
+            Ok((true, Value::Nil))
+        })?,
+    )?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use crate::script::{ItemTemplateView, UiScript};

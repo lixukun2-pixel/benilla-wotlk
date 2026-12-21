@@ -288,11 +288,143 @@ local bagState = {
   filterBag = nil, -- nil=全部, 0..4=单包过滤, -2=钥匙链模式
   selBag = nil,
   selSlot = nil,
-  compareShown = false,
   lastClickKey = nil,
   lastClickTime = 0,
   dirty = false,
+  reopenAfterPlace = false,
+  reopenSince = 0,
+  placedAction = false,
 }
+
+-- 查找距离 (srcBag, srcSlot) 最近的兼容空格（优先同包邻近格，同距优先向后，其次其余兼容包）
+local function findNearestFreeSlot(srcBag, srcSlot, link, bagList)
+  local itemFam = (link and GetItemFamily and GetItemFamily(link)) or 0
+  local function bagAccepts(b)
+    if b == 0 or b == -1 then return true end
+    local _, bagFam = 0, 0
+    if GetContainerNumFreeSlots then
+      _, bagFam = GetContainerNumFreeSlots(b)
+    end
+    bagFam = bagFam or 0
+    if bagFam == 0 then return true end
+    return itemFam > 0 and bit and bit.band and bit.band(itemFam, bagFam) ~= 0
+  end
+
+  -- 1) 优先同包中找最近空格
+  local srcNum = GetContainerNumSlots and GetContainerNumSlots(srcBag) or 0
+  if srcNum > 0 and bagAccepts(srcBag) then
+    local bestSlot, bestScore = nil, 999999
+    for s = 1, srcNum do
+      if s ~= srcSlot then
+        local tex = GetContainerItemInfo(srcBag, s)
+        if not tex then
+          local dist = math.abs(s - srcSlot)
+          -- 同距离优先紧挨右侧（s > srcSlot）
+          local score = dist * 2 + (s > srcSlot and 0 or 1)
+          if score < bestScore then
+            bestScore = score
+            bestSlot = s
+          end
+        end
+      end
+    end
+    if bestSlot then return srcBag, bestSlot end
+  end
+
+  -- 2) 其次在其余兼容背包中按包号距离由近及远查找空格
+  local others = {}
+  for _, b in ipairs(bagList or BAG_IDS) do
+    if b ~= srcBag and bagAccepts(b) then
+      others[#others + 1] = b
+    end
+  end
+  table.sort(others, function(a, b)
+    local da, db = math.abs(a - srcBag), math.abs(b - srcBag)
+    if da ~= db then return da < db end
+    return a < b
+  end)
+  for _, b in ipairs(others) do
+    local num = GetContainerNumSlots and GetContainerNumSlots(b) or 0
+    for s = 1, num do
+      local tex = GetContainerItemInfo(b, s)
+      if not tex then
+        return b, s
+      end
+    end
+  end
+  return nil, nil
+end
+
+-- 「放技能栏」抓取后隐藏背包，放好（或取消抓取）后自动重新展开背包
+local placeWatch = CreateFrame("Frame")
+placeWatch:Hide()
+placeWatch:RegisterEvent("ACTIONBAR_SLOT_CHANGED")
+placeWatch:RegisterEvent("CURSOR_UPDATE")
+placeWatch:RegisterEvent("PLAYER_REGEN_DISABLED")
+local placeCheckAccum = 0
+
+local function cancelPlaceWatch()
+  bagState.reopenAfterPlace = false
+  bagState.placedAction = false
+  placeWatch:Hide()
+end
+
+local function checkReopenBagAfterPlace()
+  if not bagState.reopenAfterPlace then
+    placeWatch:Hide()
+    return
+  end
+  if InCombatLockdown and InCombatLockdown() then
+    cancelPlaceWatch()
+    return
+  end
+  local now = GetTime and GetTime() or 0
+  if (now - bagState.reopenSince) > 30 then
+    cancelPlaceWatch()
+    return
+  end
+  if (AnillaBankFrame and AnillaBankFrame:IsShown())
+    or (AnillaMerchantFrame and AnillaMerchantFrame:IsShown())
+    or (AnillaGuildBankFrame and AnillaGuildBankFrame:IsShown())
+  then
+    cancelPlaceWatch()
+    return
+  end
+  local carryingAny = (CursorHasItem and CursorHasItem())
+    or (CursorHasSpell and CursorHasSpell())
+    or (CursorHasMacro and CursorHasMacro())
+  if not carryingAny and (now - bagState.reopenSince) >= 0.12 then
+    local wasPlaced = bagState.placedAction
+    cancelPlaceWatch()
+    if UI.OpenBags then UI.OpenBags() end
+    if wasPlaced then
+      UI.Toast("已放入技能栏", 0.35, 1.0, 0.4)
+    end
+  end
+end
+
+placeWatch:SetScript("OnEvent", function(_, event)
+  if not bagState.reopenAfterPlace then return end
+  if event == "PLAYER_REGEN_DISABLED" then
+    cancelPlaceWatch()
+    return
+  end
+  if event == "ACTIONBAR_SLOT_CHANGED" then
+    bagState.placedAction = true
+  end
+  checkReopenBagAfterPlace()
+end)
+
+placeWatch:SetScript("OnUpdate", function(_, dt)
+  if not bagState.reopenAfterPlace then
+    placeWatch:Hide()
+    return
+  end
+  placeCheckAccum = placeCheckAccum + dt
+  if placeCheckAccum < 0.08 then return end
+  placeCheckAccum = 0
+  checkReopenBagAfterPlace()
+end)
 
 local function updateBagDetail()
   if not bagFrame then return end
@@ -483,7 +615,6 @@ local function refreshBagGrid()
         bagState.lastClickTime = now
 
         bagState.selBag, bagState.selSlot = b, s
-        bagState.compareShown = false
         UI.HideCompare()
         refreshBagGrid()
         if isDouble and not (InCombatLockdown and InCombatLockdown()) then
@@ -495,12 +626,19 @@ local function refreshBagGrid()
       end)
       btn:SetScript("OnDragStart", function(self)
         if self._bag ~= nil and self._slot ~= nil then
-          pcall(PickupContainerItem, self._bag, self._slot)
+          local tex = GetContainerItemInfo(self._bag, self._slot)
+          if tex then
+            UI.HideCompare()
+            pcall(PickupContainerItem, self._bag, self._slot)
+          end
         end
       end)
       btn:SetScript("OnReceiveDrag", function(self)
         if self._bag ~= nil and self._slot ~= nil then
+          UI.HideCompare()
           pcall(PickupContainerItem, self._bag, self._slot)
+          bagState.selBag, bagState.selSlot = self._bag, self._slot
+          refreshBagGrid()
         end
       end)
       bagFrame.slotPool[i] = btn
@@ -714,9 +852,12 @@ local function ensureBagFrame()
   gridBox:SetPoint("TOPLEFT", f, "TOPLEFT", 12, -100)
   gridBox:SetPoint("BOTTOMLEFT", f, "BOTTOMLEFT", 12, 74)
   gridBox:SetWidth(leftW)
+  gridBox:EnableMouse(true)
   local sf = UI.CreateScrollBox(gridBox, leftW - 10, H - 186)
   sf:SetPoint("TOPLEFT", gridBox, "TOPLEFT", 5, -5)
   sf:SetPoint("BOTTOMRIGHT", gridBox, "BOTTOMRIGHT", -5, 5)
+  sf:EnableMouse(true)
+  sf.content:EnableMouse(true)
   f.gridScroll = sf
   f.slotPool = {}
 
@@ -724,8 +865,23 @@ local function ensureBagFrame()
   local rightBox = UI.CreateInsetBox(f, false)
   rightBox:SetPoint("TOPLEFT", gridBox, "TOPRIGHT", 10, 34)
   rightBox:SetPoint("BOTTOMRIGHT", f, "BOTTOMRIGHT", -12, 74)
+  rightBox:EnableMouse(true)
   local rw = rightBox:GetWidth()
   if not rw or rw < 240 then rw = 330 end
+
+  -- 点击背包内任意空白区域即可关闭装备对比浮卡（子按钮与物品格会先消费点击，互不冲突）
+  local function hideCompareOnBlankClick()
+    if UI.IsCompareShown() then
+      UI.HideCompare()
+    end
+  end
+  f:SetScript("OnMouseDown", hideCompareOnBlankClick)
+  f.header:EnableMouse(true)
+  f.header:SetScript("OnMouseDown", hideCompareOnBlankClick)
+  gridBox:SetScript("OnMouseDown", hideCompareOnBlankClick)
+  sf:SetScript("OnMouseDown", hideCompareOnBlankClick)
+  sf.content:SetScript("OnMouseDown", hideCompareOnBlankClick)
+  rightBox:SetScript("OnMouseDown", hideCompareOnBlankClick)
 
   local dIcon = rightBox:CreateTexture(nil, "ARTWORK")
   dIcon:SetSize(48, 48)
@@ -753,16 +909,21 @@ local function ensureBagFrame()
   viewer:SetPoint("TOPLEFT", rightBox, "TOPLEFT", 10, -68)
   viewer:SetPoint("TOPRIGHT", rightBox, "TOPRIGHT", -10, -68)
   viewer:SetPoint("BOTTOM", rightBox, "BOTTOM", 0, 232)
+  viewer:EnableMouse(true)
+  viewer:SetScript("OnMouseDown", hideCompareOnBlankClick)
+  viewer.scroll:EnableMouse(true)
+  viewer.scroll:SetScript("OnMouseDown", hideCompareOnBlankClick)
+  viewer.scroll.content:EnableMouse(true)
+  viewer.scroll.content:SetScript("OnMouseDown", hideCompareOnBlankClick)
   f.detailViewer = viewer
 
   local btnCmp = UI.CreateButton(rightBox, "对比当前装备", 148, 34, function()
     if bagState.selBag == nil or bagState.selSlot == nil then return end
-    if bagState.compareShown then
-      bagState.compareShown = false
+    if UI.IsCompareShown() then
       UI.HideCompare()
     else
-      bagState.compareShown = true
-      UI.ShowCompare(rightBox, function(tt) tt:SetBagItem(bagState.selBag, bagState.selSlot) end, "LEFT")
+      local link = GetContainerItemLink and GetContainerItemLink(bagState.selBag, bagState.selSlot) or nil
+      UI.ShowCompare(rightBox, function(tt) tt:SetBagItem(bagState.selBag, bagState.selSlot) end, "LEFT", { link = link, compareOnly = true })
     end
   end, { fontSize = 13 })
   btnCmp:SetPoint("BOTTOMRIGHT", rightBox, "BOTTOMRIGHT", -10, 192)
@@ -805,9 +966,21 @@ local function ensureBagFrame()
   -- 2×3 次级操作按钮
   local secW = math.floor((rw - 28) / 2)
   local btnToBar = UI.CreateButton(rightBox, "放技能栏", secW, 38, function()
-    if bagState.selBag ~= nil and bagState.selSlot ~= nil then
-      pcall(PickupContainerItem, bagState.selBag, bagState.selSlot)
-      UI.Toast("已抓起物品，请直接点击右侧技能栏落槽", 1.0, 0.85, 0.2)
+    local b, s = bagState.selBag, bagState.selSlot
+    if b == nil or s == nil then return end
+    UI.HideCompare()
+    if ClearCursor then ClearCursor() end
+    pcall(PickupContainerItem, b, s)
+    if CursorHasItem and CursorHasItem() then
+      bagState.reopenAfterPlace = true
+      bagState.reopenSince = GetTime and GetTime() or 0
+      bagState.placedAction = false
+      placeCheckAccum = 0
+      placeWatch:Show()
+      f:Hide()
+      UI.Toast("已抓起物品，请点击动作条或快捷栏落槽", 1.0, 0.85, 0.2)
+    else
+      UI.Toast("该物品当前无法抓起", 1.0, 0.45, 0.3)
     end
   end, { fontSize = 14 })
   btnToBar:SetPoint("BOTTOMLEFT", rightBox, "BOTTOMLEFT", 10, 96)
@@ -815,21 +988,32 @@ local function ensureBagFrame()
   local btnSplit = UI.CreateButton(rightBox, "拆分数量", secW, 38, function()
     local b, s = bagState.selBag, bagState.selSlot
     if b == nil or s == nil then return end
-    local _, cnt = GetContainerItemInfo(b, s)
+    local _, cnt, _, _, _, _, link = GetContainerItemInfo(b, s)
     if (cnt or 1) <= 1 then return end
+    UI.HideCompare()
     UI.OpenSplit(cnt - 1, "拆分物品", "确定拆分", function(qty)
+      local dstBag, dstSlot = findNearestFreeSlot(b, s, link, BAG_IDS)
+      if not dstBag or not dstSlot then
+        UI.Toast("背包没有空位，无法拆分", 1.0, 0.35, 0.25)
+        return
+      end
+      if ClearCursor then ClearCursor() end
       pcall(SplitContainerItem, b, s, qty)
-      UI.Toast("已拆分 " .. qty .. " 个到光标，请点一个空格放置", 1.0, 0.85, 0.2)
+      pcall(PickupContainerItem, dstBag, dstSlot)
+      UI.Toast("已拆分 " .. qty .. " 个并放入附近空位", 0.35, 1.0, 0.4)
     end)
   end, { fontSize = 14 })
   btnSplit:SetPoint("BOTTOMRIGHT", rightBox, "BOTTOMRIGHT", -10, 96)
 
   local btnChat = UI.CreateButton(rightBox, "发到聊天", secW, 38, function()
     if bagState.selBag ~= nil and bagState.selSlot ~= nil then
-      local link = GetContainerItemLink(bagState.selBag, bagState.selSlot)
-      if link and ChatEdit_InsertLink then
-        if ANILLA_FOCUS_CHAT then ANILLA_FOCUS_CHAT() end
-        ChatEdit_InsertLink(link)
+      local link = GetContainerItemLink and GetContainerItemLink(bagState.selBag, bagState.selSlot) or nil
+      if not link then
+        link = select(7, GetContainerItemInfo(bagState.selBag, bagState.selSlot))
+      end
+      if link then
+        UI.HideCompare()
+        UI.InsertChatLink(link)
       end
     end
   end, { fontSize = 14 })
@@ -837,16 +1021,23 @@ local function ensureBagFrame()
 
   local btnDress = UI.CreateButton(rightBox, "试穿外观", secW, 38, function()
     if bagState.selBag ~= nil and bagState.selSlot ~= nil then
-      local link = GetContainerItemLink(bagState.selBag, bagState.selSlot)
-      if link and DressUpItemLink then DressUpItemLink(link) end
+      local link = GetContainerItemLink and GetContainerItemLink(bagState.selBag, bagState.selSlot) or nil
+      if not link then
+        link = select(7, GetContainerItemInfo(bagState.selBag, bagState.selSlot))
+      end
+      if link and DressUpItemLink then
+        UI.HideCompare()
+        DressUpItemLink(link)
+      end
     end
   end, { fontSize = 14 })
   btnDress:SetPoint("BOTTOMRIGHT", rightBox, "BOTTOMRIGHT", -10, 52)
 
   local btnMove = UI.CreateButton(rightBox, "抓起移动", secW, 38, function()
     if bagState.selBag ~= nil and bagState.selSlot ~= nil then
+      UI.HideCompare()
       pcall(PickupContainerItem, bagState.selBag, bagState.selSlot)
-      UI.Toast("请点击目标空格或背包位放置", 0.85, 0.9, 1.0)
+      UI.Toast("请点击目标空格或直接拖动换位", 0.85, 0.9, 1.0)
     end
   end, { fontSize = 14 })
   btnMove:SetPoint("BOTTOMLEFT", rightBox, "BOTTOMLEFT", 10, 8)
@@ -856,6 +1047,7 @@ local function ensureBagFrame()
     if b == nil or s == nil then return end
     local _, _, _, q, _, _, link = GetContainerItemInfo(b, s)
     if not link then return end
+    UI.HideCompare()
     pcall(PickupContainerItem, b, s)
     if StaticPopup_Show then
       if q and q >= 3 then
@@ -876,6 +1068,8 @@ local function ensureBagFrame()
   foot:SetHeight(58)
   foot:SetPoint("BOTTOMLEFT", f, "BOTTOMLEFT", 12, 10)
   foot:SetPoint("BOTTOMRIGHT", f, "BOTTOMRIGHT", -12, 10)
+  foot:EnableMouse(true)
+  foot:SetScript("OnMouseDown", hideCompareOnBlankClick)
   f.bagBtns = {}
   local bagLabels = { [0] = "行囊", [1] = "包1", [2] = "包2", [3] = "包3", [4] = "包4" }
   for idx = 0, 4 do
@@ -908,6 +1102,12 @@ local function ensureBagFrame()
       if idx > 0 then
         local inv = ContainerIDToInventoryID and ContainerIDToInventoryID(idx)
         if inv then pcall(PickupBagFromSlot, inv) end
+      end
+    end)
+    bb:SetScript("OnReceiveDrag", function()
+      if idx > 0 and CursorHasItem and CursorHasItem() then
+        local inv = ContainerIDToInventoryID and ContainerIDToInventoryID(idx)
+        if inv then pcall(PutItemInBag, inv) end
       end
     end)
     f.bagBtns[idx] = bb
@@ -1268,7 +1468,12 @@ local function ensureBankFrame()
 
   f.btnInspect = UI.CreateButton(qBar, "查看属性", 112, 42, function()
     if bankState.selBag ~= nil and bankState.selSlot ~= nil then
-      UI.ShowCompare(qBar, function(tt) tt:SetBagItem(bankState.selBag, bankState.selSlot) end, "LEFT")
+      if UI.IsCompareShown() then
+        UI.HideCompare()
+      else
+        local link = GetContainerItemLink and GetContainerItemLink(bankState.selBag, bankState.selSlot) or nil
+        UI.ShowCompare(qBar, function(tt) tt:SetBagItem(bankState.selBag, bankState.selSlot) end, "LEFT", link)
+      end
     end
   end, { fontSize = 14 })
   f.btnInspect:SetPoint("RIGHT", qBar, "RIGHT", -12, 0)
@@ -1276,10 +1481,19 @@ local function ensureBankFrame()
   f.btnSplit = UI.CreateButton(qBar, "拆分", 92, 42, function()
     local b, s = bankState.selBag, bankState.selSlot
     if b == nil or s == nil then return end
-    local _, cnt = GetContainerItemInfo(b, s)
+    local _, cnt, _, _, _, _, link = GetContainerItemInfo(b, s)
     if (cnt or 1) <= 1 then return end
+    local targetBags = (bankState.selSide == "bank") and BANK_IDS or BAG_IDS
     UI.OpenSplit(cnt - 1, "拆分物品", "确定拆分", function(qty)
+      local dstBag, dstSlot = findNearestFreeSlot(b, s, link, targetBags)
+      if not dstBag or not dstSlot then
+        UI.Toast("没有空位，无法拆分", 1.0, 0.35, 0.25)
+        return
+      end
+      if ClearCursor then ClearCursor() end
       pcall(SplitContainerItem, b, s, qty)
+      pcall(PickupContainerItem, dstBag, dstSlot)
+      UI.Toast("已拆分 " .. qty .. " 个并放入附近空位", 0.35, 1.0, 0.4)
     end)
   end, { fontSize = 14 })
   f.btnSplit:SetPoint("RIGHT", f.btnInspect, "LEFT", -8, 0)

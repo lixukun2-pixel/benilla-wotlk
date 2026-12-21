@@ -213,11 +213,11 @@ function UI.ApplyWindowStyle(frame, opts)
   -- 左上经典圆形徽章/头像嵌槽
   if opts.portrait ~= false then
     local badge = CreateFrame("Frame", nil, frame)
-    badge:SetSize(58, 58)
+    badge:SetSize(56, 56)
     badge:SetPoint("TOPLEFT", frame, "TOPLEFT", -10, 10)
     badge:SetFrameLevel(frame:GetFrameLevel() + 6)
     local ptex = badge:CreateTexture(nil, "ARTWORK")
-    ptex:SetSize(44, 44)
+    ptex:SetSize(42, 42)
     ptex:SetPoint("CENTER", badge, "CENTER", 0, 0)
     if opts.portraitTex then
       if SetPortraitToTexture then
@@ -227,9 +227,11 @@ function UI.ApplyWindowStyle(frame, opts)
       end
     end
     local ring = badge:CreateTexture(nil, "OVERLAY")
-    ring:SetSize(66, 66)
-    ring:SetPoint("CENTER", badge, "CENTER", 1, -1)
+    ring:SetSize(56, 56)
+    ring:SetPoint("CENTER", badge, "CENTER", 0, 0)
     ring:SetTexture("Interface\\Minimap\\MiniMap-TrackingBorder")
+    -- 3.3.5a MiniMap-TrackingBorder 为 64x64 贴图，金属圆环位于左上 [1..36]×[1..36]，精准裁剪同心包裹徽章
+    ring:SetTexCoord(0.015625, 0.5625, 0.015625, 0.5625)
     badge.icon = ptex
     frame.portraitBadge = badge
   end
@@ -386,14 +388,34 @@ function UI.CreateItemSlot(parent, size, opts)
   end
   btn:SetBorderColor(0.38, 0.35, 0.31, 0.95, 2)
 
-  -- 选中亮黄高光框
-  local sel = btn:CreateTexture(nil, "OVERLAY")
-  sel:SetAllPoints(btn)
-  sel:SetTexture("Interface\\Buttons\\UI-ActionButton-Border")
-  sel:SetBlendMode("ADD")
-  sel:SetVertexColor(1.0, 0.85, 0.15, 0.95)
-  sel:Hide()
-  btn.selGlow = sel
+  -- 选中亮黄外框（4 条紧贴外沿的高亮边线，内部 100% 透明不遮挡物品图标中心）
+  local function makeSelEdge()
+    local t = btn:CreateTexture(nil, "OVERLAY")
+    t:SetTexture("Interface\\Buttons\\WHITE8X8")
+    t:SetVertexColor(1.0, 0.86, 0.14, 1.0)
+    t:Hide()
+    return t
+  end
+  local sTop, sBot, sLeft, sRight = makeSelEdge(), makeSelEdge(), makeSelEdge(), makeSelEdge()
+  sTop:SetPoint("TOPLEFT", btn, "TOPLEFT", 0, 0); sTop:SetPoint("TOPRIGHT", btn, "TOPRIGHT", 0, 0); sTop:SetHeight(3)
+  sBot:SetPoint("BOTTOMLEFT", btn, "BOTTOMLEFT", 0, 0); sBot:SetPoint("BOTTOMRIGHT", btn, "BOTTOMRIGHT", 0, 0); sBot:SetHeight(3)
+  sLeft:SetPoint("TOPLEFT", btn, "TOPLEFT", 0, 0); sLeft:SetPoint("BOTTOMLEFT", btn, "BOTTOMLEFT", 0, 0); sLeft:SetWidth(3)
+  sRight:SetPoint("TOPRIGHT", btn, "TOPRIGHT", 0, 0); sRight:SetPoint("BOTTOMRIGHT", btn, "BOTTOMRIGHT", 0, 0); sRight:SetWidth(3)
+  local selEdges = { sTop, sBot, sLeft, sRight }
+  btn.selGlow = {
+    _shown = false,
+    Show = function(self)
+      self._shown = true
+      for _, t in ipairs(selEdges) do t:Show() end
+    end,
+    Hide = function(self)
+      self._shown = false
+      for _, t in ipairs(selEdges) do t:Hide() end
+    end,
+    IsShown = function(self)
+      return self._shown
+    end,
+  }
 
   -- 冷却转盘
   local cd = CreateFrame("Cooldown", nil, btn, "CooldownFrameTemplate")
@@ -477,7 +499,7 @@ function UI.CreateScrollBox(parent, w, h)
   function sf:SetContentHeight(ch)
     local vw = sf:GetWidth() or w or 300
     child:SetWidth(math.max(40, vw - 12))
-    child:SetHeight(math.max(ch or 10, (sf:GetHeight() or 100) + 1))
+    child:SetHeight(math.max(ch or 10, sf:GetHeight() or 100))
     local range = sf:GetVerticalScrollRange() or 0
     local cur = sf:GetVerticalScroll() or 0
     if cur > range then sf:SetVerticalScroll(range) end
@@ -504,12 +526,15 @@ end
 local scanTT = CreateFrame("GameTooltip", "AnillaScanTooltip", UIParent, "GameTooltipTemplate")
 scanTT:SetOwner(UIParent, "ANCHOR_NONE")
 
-local function readScanLines()
+local compareScanTT = CreateFrame("GameTooltip", "AnillaCompareScanTooltip", UIParent, "GameTooltipTemplate")
+compareScanTT:SetOwner(UIParent, "ANCHOR_NONE")
+
+local function readTooltipLines(tt, prefix)
   local lines = {}
-  local n = scanTT:NumLines() or 0
+  local n = tt:NumLines() or 0
   for i = 1, n do
-    local l = _G["AnillaScanTooltipTextLeft" .. i]
-    local r = _G["AnillaScanTooltipTextRight" .. i]
+    local l = _G[prefix .. "TextLeft" .. i]
+    local r = _G[prefix .. "TextRight" .. i]
     local lt = l and l:GetText() or nil
     local rt = r and r:GetText() or nil
     if (lt and lt ~= "") or (rt and rt ~= "") then
@@ -531,7 +556,9 @@ function UI.ScanTooltip(setterFn)
   scanTT:SetOwner(UIParent, "ANCHOR_NONE")
   local ok = pcall(setterFn, scanTT)
   if not ok then return {} end
-  return readScanLines()
+  local res = readTooltipLines(scanTT, "AnillaScanTooltip")
+  scanTT:Hide()
+  return res
 end
 
 -- 在固定详情面板内渲染扫描出来的原生 Tooltip 行（可单指上下滑屏，零溢出）
@@ -614,26 +641,200 @@ function UI.CreateTooltipViewer(parent, w, h)
   return box
 end
 
--- 一键显示/关闭原版装备对比浮卡（智能防裁切，不与 DragonUI 重复对比）
-function UI.ShowCompare(anchor, setterFn, side)
-  if not GameTooltip then return end
-  GameTooltip:SetOwner(anchor or UIParent, side == "LEFT" and "ANCHOR_LEFT" or "ANCHOR_RIGHT")
-  GameTooltip:SetClampedToScreen(true)
-  local ok = pcall(setterFn, GameTooltip)
-  if ok then
-    GameTooltip:Show()
-    if GameTooltip_ShowCompareItem and not UI.IsDuiActive("equipmentcompare") then
-      pcall(GameTooltip_ShowCompareItem, GameTooltip, 1)
+-- 轻量专用原生风装备对比浮卡（零插件 Hook 干扰、零 GameTooltip_ShowCompareItem 重入卡顿）
+local compareCards = {}
+
+local function ensureCompareCard(idx)
+  if compareCards[idx] then return compareCards[idx] end
+  local card = CreateFrame("Frame", "AnillaCompareCard" .. idx, UIParent)
+  card:SetFrameStrata("TOOLTIP")
+  card:SetFrameLevel(40 + idx)
+  card:SetClampedToScreen(true)
+  card:EnableMouse(true)
+  card:SetBackdrop(UI.BACKDROP_TOOLTIP)
+  card:SetBackdropColor(0.05, 0.045, 0.055, 0.97)
+  card:SetBackdropBorderColor(0.76, 0.68, 0.48, 1)
+  card:SetSize(304, 260)
+
+  local hint = card:CreateFontString(nil, "OVERLAY")
+  UI.SetFont(hint, 12, "")
+  hint:SetPoint("BOTTOMRIGHT", card, "BOTTOMRIGHT", -10, 6)
+  hint:SetText("轻点卡片或空白处关闭")
+  hint:SetTextColor(0.65, 0.60, 0.50)
+
+  card.rows = {}
+  card:SetScript("OnMouseDown", function()
+    UI.HideCompare()
+  end)
+  card:Hide()
+  compareCards[idx] = card
+  return card
+end
+
+local function layoutCompareCard(card, lines)
+  local cardW = 304
+  local cw = cardW - 22
+  local y = -10
+  local count = lines and #lines or 0
+  for i = 1, count do
+    local info = lines[i]
+    local row = card.rows[i]
+    if not row then
+      row = CreateFrame("Frame", nil, card)
+      local lf = row:CreateFontString(nil, "OVERLAY")
+      lf:SetJustifyH("LEFT")
+      lf:SetWordWrap(true)
+      local rf = row:CreateFontString(nil, "OVERLAY")
+      rf:SetJustifyH("RIGHT")
+      row.left = lf
+      row.right = rf
+      card.rows[i] = row
     end
-    if ShoppingTooltip1 then ShoppingTooltip1:SetClampedToScreen(true) end
-    if ShoppingTooltip2 then ShoppingTooltip2:SetClampedToScreen(true) end
+    local fsz = (i <= 2) and 15 or 13
+    UI.SetFont(row.left, fsz, i <= 2 and "OUTLINE" or "")
+    UI.SetFont(row.right, 13, "")
+    row:ClearAllPoints()
+    row:SetPoint("TOPLEFT", card, "TOPLEFT", 11, y)
+    row:SetWidth(cw)
+    row.left:ClearAllPoints()
+    row.left:SetPoint("TOPLEFT", row, "TOPLEFT", 0, 0)
+    row.right:ClearAllPoints()
+    row.right:SetPoint("TOPRIGHT", row, "TOPRIGHT", 0, 0)
+    if info.right and info.right ~= "" then
+      row.right:SetText(info.right)
+      row.right:SetTextColor(info.rr, info.rg, info.rb)
+      row.right:Show()
+      local rw = (row.right.GetStringWidth and row.right:GetStringWidth() or 56) + 10
+      row.left:SetWidth(math.max(60, cw - rw))
+    else
+      row.right:SetText("")
+      row.right:Hide()
+      row.left:SetWidth(cw)
+    end
+    row.left:SetText(info.left or "")
+    row.left:SetTextColor(info.lr, info.lg, info.lb)
+    local lh = (row.left.GetStringHeight and row.left:GetStringHeight()) or (fsz + 4)
+    if lh < fsz + 4 then lh = fsz + 4 end
+    row:SetHeight(lh + 2)
+    row:Show()
+    y = y - (lh + 4)
   end
+  for i = count + 1, #card.rows do
+    card.rows[i]:Hide()
+  end
+  local totalH = math.max(96, math.min(640, -y + 30))
+  card:SetSize(cardW, totalH)
+end
+
+function UI.IsCompareShown()
+  for i = 1, 3 do
+    if compareCards[i] and compareCards[i]:IsShown() then
+      return true
+    end
+  end
+  return false
+end
+
+-- 一键显示/关闭原版装备对比浮卡（纯原生 SetHyperlinkCompareItem 扫描 + 专用轻量浮卡，零卡顿不失灵）
+-- opts 可为 nil / link 字符串 / { link = ..., compareOnly = true }
+function UI.ShowCompare(anchor, setterFn, side, opts)
+  UI.HideCompare()
+  local linkHint, compareOnly = nil, false
+  if type(opts) == "table" then
+    linkHint = opts.link
+    compareOnly = opts.compareOnly and true or false
+  elseif type(opts) == "string" then
+    linkHint = opts
+  end
+
+  scanTT:ClearLines()
+  scanTT:SetOwner(UIParent, "ANCHOR_NONE")
+  local ok = pcall(setterFn, scanTT)
+  if not ok then
+    scanTT:Hide()
+    return false
+  end
+  local mainLines = not compareOnly and readTooltipLines(scanTT, "AnillaScanTooltip") or nil
+  local link = linkHint
+  if (not link or link == "") and scanTT.GetItem then
+    local _, l = scanTT:GetItem()
+    link = l
+  end
+
+  local results = {}
+  if not compareOnly and mainLines and #mainLines > 0 then
+    results[#results + 1] = mainLines
+  end
+  if link and link ~= "" and compareScanTT.SetHyperlinkCompareItem then
+    for offset = 1, 2 do
+      compareScanTT:ClearLines()
+      compareScanTT:SetOwner(UIParent, "ANCHOR_NONE")
+      local cok, matched = pcall(compareScanTT.SetHyperlinkCompareItem, compareScanTT, link, offset, false, scanTT)
+      if cok and matched then
+        local lines = readTooltipLines(compareScanTT, "AnillaCompareScanTooltip")
+        if #lines > 0 then
+          results[#results + 1] = lines
+        end
+      end
+      compareScanTT:Hide()
+    end
+  end
+  scanTT:Hide()
+
+  if #results == 0 then
+    if compareOnly then
+      UI.Toast("当前部位未装备物品，无可对比", 0.92, 0.84, 0.58)
+    else
+      UI.Toast("无法读取该物品属性信息", 0.92, 0.80, 0.45)
+    end
+    return false
+  end
+
+  local ref = anchor or UIParent
+  for idx, lines in ipairs(results) do
+    local card = ensureCompareCard(idx)
+    layoutCompareCard(card, lines)
+    card:ClearAllPoints()
+    if side == "LEFT" then
+      if idx == 1 then
+        card:SetPoint("TOPRIGHT", ref, "TOPLEFT", -8, -4)
+      else
+        card:SetPoint("TOPRIGHT", compareCards[idx - 1], "TOPLEFT", -8, 0)
+      end
+    else
+      if idx == 1 then
+        card:SetPoint("TOPLEFT", ref, "TOPRIGHT", 8, -4)
+      else
+        card:SetPoint("TOPLEFT", compareCards[idx - 1], "TOPRIGHT", 8, 0)
+      end
+    end
+    card:Show()
+  end
+  return true
 end
 
 function UI.HideCompare()
-  if GameTooltip then GameTooltip:Hide() end
-  if ShoppingTooltip1 then ShoppingTooltip1:Hide() end
-  if ShoppingTooltip2 then ShoppingTooltip2:Hide() end
+  for i = 1, 3 do
+    if compareCards[i] and compareCards[i]:IsShown() then
+      compareCards[i]:Hide()
+    end
+  end
+  if GameTooltip and GameTooltip:IsShown() then GameTooltip:Hide() end
+  if ShoppingTooltip1 and ShoppingTooltip1:IsShown() then ShoppingTooltip1:Hide() end
+  if ShoppingTooltip2 and ShoppingTooltip2:IsShown() then ShoppingTooltip2:Hide() end
+end
+
+-- 统一发物品链接到聊天输入框（避免 ChatFrame_OpenChat 延迟覆写清空链接）
+function UI.InsertChatLink(link)
+  if not link or link == "" then return false end
+  if ANILLA_INSERT_CHAT_LINK then
+    return ANILLA_INSERT_CHAT_LINK(link)
+  end
+  if ANILLA_FOCUS_CHAT then ANILLA_FOCUS_CHAT() end
+  if ChatEdit_InsertLink then
+    return ChatEdit_InsertLink(link)
+  end
+  return false
 end
 
 --------------------------------------------------------------------------------
@@ -676,6 +877,10 @@ end
 
 backdrop:SetScript("OnClick", function()
   if hasStaticPopupShown() then return end
+  if UI.IsCompareShown() then
+    UI.HideCompare()
+    return
+  end
   if (CursorHasItem and CursorHasItem()) or (CursorHasSpell and CursorHasSpell()) then return end
   for _, entry in ipairs(modalRegistry) do
     if entry.frame and entry.frame:IsShown() and entry.closeOnBackdrop ~= false then
@@ -818,31 +1023,100 @@ if hooksecurefunc then
   end)
 end
 
--- 5b. StaticPopup1~4 放大按钮 + 带输入框时自动上移避让安卓软键盘
+-- 5b. StaticPopup1~4 厚实暗石底板 + 防按钮输入框重叠重排 + 避让安卓软键盘
 local function enhanceStaticPopups()
   for i = 1, 4 do
     local p = _G["StaticPopup" .. i]
     if p and p:IsShown() then
       p:SetClampedToScreen(true)
-      local w = p:GetWidth() or 320
-      if w < 440 then p:SetWidth(440) end
-      local b1 = _G["StaticPopup" .. i .. "Button1"]
-      local b2 = _G["StaticPopup" .. i .. "Button2"]
-      local b3 = _G["StaticPopup" .. i .. "Button3"]
-      for _, b in ipairs({ b1, b2, b3 }) do
+      p:SetFrameStrata("FULLSCREEN_DIALOG")
+      p:SetFrameLevel(90 + i)
+      -- 强制铺实经典魔兽暗石底板，彻底修复原版透明底透出下方背包格的问题
+      p:SetBackdrop(UI.BACKDROP_WINDOW)
+      p:SetBackdropColor(0.08, 0.072, 0.065, 0.97)
+      p:SetBackdropBorderColor(0.78, 0.73, 0.65, 1)
+
+      local popW = math.max(460, p:GetWidth() or 460)
+      p:SetWidth(popW)
+
+      local alertIcon = _G["StaticPopup" .. i .. "AlertIcon"]
+      local hasIcon = alertIcon and alertIcon:IsShown()
+      if hasIcon then
+        alertIcon:SetSize(36, 36)
+        alertIcon:ClearAllPoints()
+        alertIcon:SetPoint("TOPLEFT", p, "TOPLEFT", 22, -24)
+      end
+
+      local txt = _G["StaticPopup" .. i .. "Text"]
+      local textH = 44
+      if txt then
+        UI.SetFont(txt, 15, "")
+        txt:SetTextColor(1.0, 0.94, 0.80)
+        local leftPad = hasIcon and 68 or 26
+        local textW = math.max(260, popW - leftPad - 26)
+        txt:SetWidth(textW)
+        txt:ClearAllPoints()
+        txt:SetPoint("TOP", p, "TOP", hasIcon and 16 or 0, -24)
+        local sh = (txt.GetStringHeight and txt:GetStringHeight()) or 40
+        textH = math.max(36, sh)
+      end
+
+      local visibleBtns = {}
+      for bi = 1, 3 do
+        local b = _G["StaticPopup" .. i .. "Button" .. bi]
         if b and b:IsShown() then
-          b:SetHeight(42)
-          if (b:GetWidth() or 0) < 132 then b:SetWidth(132) end
-          local fs = b:GetFontString()
-          if fs then UI.SetFont(fs, 15, "OUTLINE") end
+          visibleBtns[#visibleBtns + 1] = b
         end
       end
+      local btnH = 40
+      local btnW = (#visibleBtns >= 3) and 126 or 146
+      local btnGap = 18
+      local totalBtnW = #visibleBtns * btnW + math.max(0, #visibleBtns - 1) * btnGap
+      local startX = -totalBtnW / 2 + btnW / 2
+      for idx, b in ipairs(visibleBtns) do
+        b:SetSize(btnW, btnH)
+        b:ClearAllPoints()
+        b:SetPoint("BOTTOM", p, "BOTTOM", startX + (idx - 1) * (btnW + btnGap), 20)
+        local fs = b:GetFontString()
+        if fs then
+          UI.SetFont(fs, 15, "OUTLINE")
+          fs:SetTextColor(1.0, 0.85, 0.15)
+        end
+      end
+
       local eb = _G["StaticPopup" .. i .. "EditBox"]
       local hasInput = eb and eb:IsShown()
       if hasInput then
-        eb:SetHeight(34)
+        -- 隐藏原版三条灰色细边框贴图，换上清晰内凹暗框，避免遮挡文字或与按钮挤压
+        for _, suf in ipairs({ "Left", "Right", "Mid" }) do
+          local st = _G["StaticPopup" .. i .. "EditBox" .. suf]
+          if st and st.Hide then st:Hide() end
+        end
+        eb:SetSize(268, 38)
+        eb:SetBackdrop(UI.BACKDROP_INSET)
+        eb:SetBackdropColor(0.04, 0.038, 0.035, 0.98)
+        eb:SetBackdropBorderColor(0.68, 0.62, 0.50, 1)
+        if eb.SetTextInsets then pcall(eb.SetTextInsets, eb, 12, 12, 0, 0) end
+        UI.SetFont(eb, 16, "")
+        eb:SetTextColor(1, 1, 1)
+        eb:ClearAllPoints()
+        eb:SetPoint("BOTTOM", p, "BOTTOM", 0, 76)
+      end
+
+      local moneyInput = _G["StaticPopup" .. i .. "MoneyInputFrame"]
+      local hasMoney = moneyInput and moneyInput:IsShown()
+      if hasMoney then
+        moneyInput:ClearAllPoints()
+        moneyInput:SetPoint("BOTTOM", p, "BOTTOM", 0, 76)
+      end
+
+      local extraH = (hasInput or hasMoney) and 142 or 92
+      local targetH = math.max(hasInput and 206 or 154, 24 + textH + extraH)
+      p:SetHeight(targetH)
+
+      if hasInput or hasMoney then
         p:ClearAllPoints()
-        p:SetPoint("CENTER", UIParent, "CENTER", 0, 145)
+        p:SetPoint("CENTER", UIParent, "CENTER", 0, 150)
       elseif i == 1 then
         p:ClearAllPoints()
         p:SetPoint("CENTER", UIParent, "CENTER", 0, 48)
@@ -1007,10 +1281,7 @@ if ItemRefTooltip and not ItemRefTooltip.__anillaEnhanced then
   local bLink = UI.CreateButton(bar, "发到聊天", 110, 38, function()
     if ItemRefTooltip.GetItem then
       local _, link = ItemRefTooltip:GetItem()
-      if link and ChatEdit_InsertLink then
-        if ANILLA_FOCUS_CHAT then ANILLA_FOCUS_CHAT() end
-        ChatEdit_InsertLink(link)
-      end
+      if link then UI.InsertChatLink(link) end
     end
   end, { fontSize = 14 })
   bLink:SetPoint("LEFT", bTry, "RIGHT", 8, 0)

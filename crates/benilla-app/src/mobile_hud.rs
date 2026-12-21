@@ -75,13 +75,13 @@ impl StockUiProbe<'_> {
         self.probe_touch(x, y, win_h).0
     }
 
-    /// 零延迟移动端触控联合探测：返回 `(over_ui, scrollable, direct_drag)`。
-    pub fn probe_touch(&self, x: f32, y: f32, win_h: f32) -> (bool, bool, bool) {
+    /// 零延迟移动端触控联合探测：返回 `(over_ui, scrollable, direct_drag, draggable)`。
+    pub fn probe_touch(&self, x: f32, y: f32, win_h: f32) -> (bool, bool, bool, bool) {
         let Some(script) = self.script.as_deref() else {
-            return (false, false, false);
+            return (false, false, false, false);
         };
         if win_h <= 1.0 {
-            return (false, false, false);
+            return (false, false, false, false);
         }
         let seam = crate::ui_script::seam_scale(win_h);
         let (ux, uy) = (x / seam, (win_h - y) / seam);
@@ -415,6 +415,8 @@ pub struct MobileHudSnapshot {
     pub cursor_carrying: bool,
     pub has_pet: bool,
     pub modal_panel_open: bool,
+    /// 当前是否打开了背包/银行/摧毁确认弹窗等不应因光标携物而弹出战斗 HUD 的面板。
+    pub suppress_hud_carry: bool,
     pub faction_horde: bool,
     pub edit_hud_requested: bool,
     pub context_kind: MobileContextKind,
@@ -459,6 +461,7 @@ impl Default for MobileHudSnapshot {
             cursor_carrying: false,
             has_pet: false,
             modal_panel_open: false,
+            suppress_hud_carry: false,
             faction_horde: false,
             edit_hud_requested: false,
             context_kind: MobileContextKind::Attack,
@@ -1904,17 +1907,20 @@ if not ANILLA_MOBILE_BOOTED then
       pcall(function() eb:SetTextInsets(4, 6, 0, 0) end)
     end
 
-    local curLvl = eb.GetFrameLevel and eb:GetFrameLevel() or 2
-    if curLvl < 2 and eb.SetFrameLevel then
-      eb:SetFrameLevel(2)
-      curLvl = 2
+    -- 确保聊天输入条与发送按钮始终位于 DIALOG 层（高过背包/人物等 HIGH 面板），发物品链接时清晰可见
+    if eb.SetFrameStrata then pcall(eb.SetFrameStrata, eb, "DIALOG") end
+    if eb.SetFrameLevel then pcall(eb.SetFrameLevel, eb, 90) end
+    local curLvl = eb.GetFrameLevel and eb:GetFrameLevel() or 90
+    if curLvl < 10 and eb.SetFrameLevel then
+      eb:SetFrameLevel(90)
+      curLvl = 90
     end
 
     -- 为聊天输入条套上与全套移动端 HUD 风格一致的古铜暗金细框底板（作为 eb 子框体随显随隐，平时完全消失）
     if not AnillaChatInputBg then
       local ok, bg = pcall(CreateFrame, "Frame", "AnillaChatInputBg", eb)
       if ok and bg then
-        bg:SetFrameStrata(eb:GetFrameStrata() or "DIALOG")
+        bg:SetFrameStrata("DIALOG")
         bg:SetFrameLevel(curLvl - 1)
         if bg.EnableMouse then bg:EnableMouse(false) end
         bg:SetPoint("TOPLEFT", eb, "TOPLEFT", -10, 4)
@@ -1933,14 +1939,17 @@ if not ANILLA_MOBILE_BOOTED then
         end
         AnillaChatInputBg = bg
       end
+    else
+      if AnillaChatInputBg.SetFrameStrata then pcall(AnillaChatInputBg.SetFrameStrata, AnillaChatInputBg, "DIALOG") end
+      if AnillaChatInputBg.SetFrameLevel then pcall(AnillaChatInputBg.SetFrameLevel, AnillaChatInputBg, curLvl - 1) end
     end
 
     -- 在输入条右侧干净放置一颗同风格古铜「发送」按钮（完全不与原版图标重叠），配合软键盘回车双保险发消息
     if not AnillaChatSendBtn then
       local ok, sendBtn = pcall(CreateFrame, "Button", "AnillaChatSendBtn", eb)
       if ok and sendBtn then
-        sendBtn:SetFrameStrata(eb:GetFrameStrata() or "DIALOG")
-        sendBtn:SetFrameLevel(curLvl + 1)
+        sendBtn:SetFrameStrata("DIALOG")
+        sendBtn:SetFrameLevel(curLvl + 2)
         sendBtn:SetWidth(64)
         sendBtn:SetHeight(26)
         sendBtn:SetPoint("LEFT", eb, "RIGHT", 6, 0)
@@ -1976,6 +1985,9 @@ if not ANILLA_MOBILE_BOOTED then
         end)
         AnillaChatSendBtn = sendBtn
       end
+    else
+      if AnillaChatSendBtn.SetFrameStrata then pcall(AnillaChatSendBtn.SetFrameStrata, AnillaChatSendBtn, "DIALOG") end
+      if AnillaChatSendBtn.SetFrameLevel then pcall(AnillaChatSendBtn.SetFrameLevel, AnillaChatSendBtn, curLvl + 2) end
     end
 
     if eb.HookScript and not eb.__anillaEditHideHook then
@@ -2503,11 +2515,69 @@ if not ANILLA_MOBILE_BOOTED then
         ChatFrame_OpenChat("")
       end
       if eb then
+        configureChatEditBox(eb, uiW, false)
         stripStockEditBoxArt(eb)
         eb:Show()
         eb:SetFocus()
       end
     end)
+  end
+
+  -- 从背包/角色/链接等处「发到聊天」：拉起置顶输入条并插入完整物品链接，
+  -- 清除 3.3.5a ChatFrame_OpenChat 留下的 setText=1 延迟覆写标记，避免下一帧被 ChatEdit_OnUpdate 清空。
+  function ANILLA_INSERT_CHAT_LINK(link)
+    if not link or link == "" then return false end
+    local ok = false
+    pcall(function()
+      local eb = (ChatEdit_GetActiveWindow and ChatEdit_GetActiveWindow())
+        or ChatFrame1EditBox
+        or ChatFrameEditBox
+      if not eb then return end
+      local uiW = readUiSize()
+      local wasOpen = eb:IsShown() and eb.HasFocus and eb:HasFocus()
+      local prevText = (wasOpen and eb.GetText and eb:GetText()) or ""
+
+      if not wasOpen then
+        if ChatFrame_OpenChat then
+          ChatFrame_OpenChat("")
+        elseif ChatEdit_ActivateChat then
+          ChatEdit_ActivateChat(eb)
+        end
+      end
+
+      -- 关键修复：解除 3.3.5a ChatFrame_OpenChat 埋下的下一帧 self:SetText(self.text) 覆写炸弹
+      eb.setText = 0
+      eb.text = nil
+
+      configureChatEditBox(eb, uiW, false)
+      stripStockEditBoxArt(eb)
+      eb:Show()
+      eb:SetFocus()
+
+      local inserted = false
+      if ChatEdit_InsertLink then
+        inserted = ChatEdit_InsertLink(link) and true or false
+      end
+      local cur = (eb.GetText and eb:GetText()) or ""
+      if (not inserted) or not string.find(cur, link, 1, true) then
+        local sep = (prevText ~= "" and string.sub(prevText, -1) ~= " ") and " " or ""
+        local nextText = (wasOpen and prevText ~= "") and (prevText .. sep .. link .. " ") or (link .. " ")
+        if eb.SetText then
+          eb:SetText(nextText)
+        elseif eb.Insert then
+          eb:Insert(link .. " ")
+        end
+      end
+      eb.setText = 0
+      eb.text = nil
+      if eb.SetCursorPosition and eb.GetText then
+        pcall(eb.SetCursorPosition, eb, #(eb:GetText() or ""))
+      end
+      eb:Show()
+      eb:SetFocus()
+      ok = true
+    end)
+    return ok
   end
 
   -- 软键盘被玩家手动收起时自动失焦并隐藏悬浮聊天输入条（仅作用于聊天输入框，不影响登录界面）
@@ -2575,15 +2645,31 @@ if not ANILLA_MOBILE_BOOTED then
     end
 
     local modalOpen = (ANILLA_HAS_MODAL_PANEL and ANILLA_HAS_MODAL_PANEL()) and 1 or 0
+    local suppressCarry = 0
+    if (AnillaBagFrame and AnillaBagFrame:IsShown())
+      or (AnillaBankFrame and AnillaBankFrame:IsShown())
+      or (AnillaGuildBankFrame and AnillaGuildBankFrame:IsShown())
+    then
+      suppressCarry = 1
+    else
+      for pi = 1, 4 do
+        local sp = _G["StaticPopup" .. pi]
+        if sp and sp:IsShown() then
+          suppressCarry = 1
+          break
+        end
+      end
+    end
     out[1] = string.format(
-      "H|%d|%d|%.4f|%d|%d|%s|%d",
+      "H|%d|%d|%.4f|%d|%d|%s|%d|%d",
       (faction == "Horde") and 1 or 0,
       carrying and 1 or 0,
       xp / xpMax,
       rested,
       editReq,
       atkTex,
-      modalOpen
+      modalOpen,
+      suppressCarry
     )
 
     local now = GetTime and GetTime() or 0
@@ -3250,6 +3336,11 @@ pub(crate) fn drive_mobile_hud_in_dispatch(world: &mut World) {
 
     if need_init {
         if let Some(Err(e)) =
+            crate::ui_script::safe_world::lend(world, |s| s.install_mobile_helpers())
+        {
+            warn!("mobile_hud helpers install failed: {e}");
+        }
+        if let Some(Err(e)) =
             crate::ui_script::safe_world::lend(world, |s| s.run(MOBILE_INIT_LUA))
         {
             warn!("mobile_hud init lua failed: {e}");
@@ -3445,8 +3536,12 @@ pub(crate) fn drive_mobile_hud_in_dispatch(world: &mut World) {
             snap.has_target = has_target;
             changed = true;
         }
-        if ecs_carrying && !snap.cursor_carrying {
+        let want_carry = ecs_carrying && !snap.suppress_hud_carry;
+        if want_carry && !snap.cursor_carrying {
             snap.cursor_carrying = true;
+            changed = true;
+        } else if snap.suppress_hud_carry && snap.cursor_carrying {
+            snap.cursor_carrying = false;
             changed = true;
         }
         if snap.has_pet != ecs_has_pet {
@@ -3768,6 +3863,10 @@ fn parse_poll_payload(
                     snap.auto_attack_icon = Some(tex.to_string());
                 }
                 snap.modal_panel_open = parts.next() == Some("1");
+                snap.suppress_hud_carry = parts.next() == Some("1");
+                if snap.suppress_hud_carry {
+                    snap.cursor_carrying = false;
+                }
             }
             "A" => {
                 let Some(slot_idx) = parts.next().and_then(|v| v.parse::<usize>().ok()) else {

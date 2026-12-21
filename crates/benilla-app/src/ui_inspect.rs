@@ -403,11 +403,11 @@ pub(crate) struct InspectPane<'w> {
 impl InspectPane<'_> {
     /// The pane's unit and yaw; the stock `Model_OnLoad`'s 0.61 before the pane exists.
     pub(crate) fn unit_and_yaw(&self) -> (Option<Entity>, f32) {
-        let Some(pane) = self
-            .script
-            .as_deref()
-            .and_then(|s| s.model_pane("InspectModelFrame"))
-        else {
+        let Some(pane) = self.script.as_deref().and_then(|s| {
+            s.shown_model_pane("AnillaInspectModel")
+                .and_then(|_| s.model_pane("AnillaInspectModel"))
+                .or_else(|| s.model_pane("InspectModelFrame"))
+        }) else {
             return (None, 0.61);
         };
         let unit = pane

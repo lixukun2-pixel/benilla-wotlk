@@ -1554,6 +1554,12 @@ impl UiScript {
         self.run_chunk(chunk.as_bytes())
     }
 
+    /// 显式安装移动端触控 UI 专属辅助函数（如 `AnillaCheckCanEquipItem`），
+    /// 仅在移动 HUD 初始化时调用，避免污染标准 3.3.5a 全局命名空间测试。
+    pub fn install_mobile_helpers(&self) -> mlua::Result<()> {
+        item_verbs::install_mobile_helpers(&self.lua)
+    }
+
     /// [`UiScript::run`] over a file's bytes: the reference hands the file to `luaL_loadbuffer`
     /// unconverted, so a cp1252 file's literals keep their bytes. Its compiler's UTF-8 BOM strip
     /// and `#`-line skip apply here ([`crate::source::chunk`]).

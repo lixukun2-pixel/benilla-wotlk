@@ -537,6 +537,7 @@ fn sync_hud_visuals(
         modal_panel_open: hs.is_some_and(|s| s.modal_panel_open),
         ui_scrollable: false,
         ui_direct_drag: false,
+        ui_draggable: false,
     };
 
     let mode = bridge.router.hud_mode(snap);

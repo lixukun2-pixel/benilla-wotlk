@@ -302,8 +302,8 @@ fn drop_rooms(mut rooms: ResMut<DressUpRooms>) {
     rooms.0.clear();
 }
 
-/// The panes the booth draws, the dressing room's and the auction house's, in the order it picks.
-const BOOTH_PANES: [&str; 2] = ["DressUpModel", "AuctionDressUpModel"];
+/// The panes the booth draws, the mobile/stock dressing rooms and the auction house's, in pick order.
+const BOOTH_PANES: [&str; 3] = ["AnillaDressUpModel", "DressUpModel", "AuctionDressUpModel"];
 
 /// The booth's render sync: the shown pane's model and facing, which 12340's model frame draws on
 /// every frame render (`0x960240`); it reads the pane's model and writes no game state.

@@ -27,6 +27,8 @@ const UI_INERTIA_MIN_START_VEL: f32 = 140.0;
 /// 惯性滚动停止速度阈值（逻辑像素/秒）。
 const UI_INERTIA_STOP_VEL: f32 = 45.0;
 const LONG_PRESS_SECS: f64 = 0.45;
+/// 在可滚动网格（如 100 格大背包）中按住可拖拽物品格微停该时长即进入全方向左键抓取拖拽。
+const UI_DRAG_HOLD_SECS: f64 = 0.30;
 const AUTORUN_HOLD_SECS: f64 = 2.0;
 const AUTORUN_MIN_RATIO: f32 = 0.75;
 const AUTORUN_HALF_ANGLE_DEG: f32 = 35.0;
@@ -68,6 +70,8 @@ pub struct ClientSnapshot {
     pub ui_scrollable: bool,
     /// 触摸起始点是否位于滑条、输入框或 3D 旋转模型上（必须直通左键拖动，禁止被滑屏劫持）。
     pub ui_direct_drag: bool,
+    /// 触摸起始点是否位于注册了左键拖拽的 UI 控件上（如背包格子/装备槽/法术书技能格）。
+    pub ui_draggable: bool,
 }
 
 /// 常驻左下角摇杆渲染视觉状态。
@@ -155,6 +159,7 @@ struct PointerFinger {
     long_pressed: bool,
     scrollable: bool,
     direct_drag: bool,
+    draggable: bool,
     scrolling: bool,
     scroll_accum: f32,
     scroll_vel_y: f32,
@@ -459,19 +464,31 @@ impl TouchRouter {
             }
         }
 
-        // 3. 自由区域静止长按 0.45 秒 → 模拟右键点击（滑动滚动态不触发右键）。
+        // 3. 自由区域静止长按：
+        //    - 可滚动区域内带拖拽能力的物品格（如大背包格子）微停 0.30s 自动进入左键抓取拖拽，绝不误触发右键使用；
+        //    - 其余自由区域静止长按 0.45s → 模拟右键点击。
         if !self.edit_mode {
             if let Some(mut p) = self.primary_pointer {
-                if !p.dragging
-                    && !p.scrolling
-                    && !p.long_pressed
-                    && (now_secs - p.start_secs) >= LONG_PRESS_SECS
-                {
-                    p.long_pressed = true;
-                    self.primary_pointer = Some(p);
-                    out.push(TouchAction::MouseMove(p.last_pos));
-                    out.push(TouchAction::MouseDown(MouseBtn::Right));
-                    out.push(TouchAction::MouseUp(MouseBtn::Right));
+                if !p.dragging && !p.scrolling && !p.long_pressed {
+                    let held = now_secs - p.start_secs;
+                    if p.draggable && p.scrollable && held >= UI_DRAG_HOLD_SECS {
+                        p.dragging = true;
+                        p.drag_button = MouseBtn::Left;
+                        self.primary_pointer = Some(p);
+                        self.held_mouse = Some(MouseBtn::Left);
+                        out.push(TouchAction::MouseMove(p.start_pos));
+                        out.push(TouchAction::MouseDown(MouseBtn::Left));
+                        out.push(TouchAction::MouseMove(Point::new(
+                            p.start_pos.x + 6.0,
+                            p.start_pos.y,
+                        )));
+                    } else if held >= LONG_PRESS_SECS {
+                        p.long_pressed = true;
+                        self.primary_pointer = Some(p);
+                        out.push(TouchAction::MouseMove(p.last_pos));
+                        out.push(TouchAction::MouseDown(MouseBtn::Right));
+                        out.push(TouchAction::MouseUp(MouseBtn::Right));
+                    }
                 }
             }
         }
@@ -626,6 +643,7 @@ impl TouchRouter {
                         long_pressed: false,
                         scrollable,
                         direct_drag: client.ui_direct_drag,
+                        draggable: client.ui_draggable,
                         scrolling: false,
                         scroll_accum: 0.0,
                         scroll_vel_y: 0.0,

@@ -208,6 +208,7 @@ fn drive_touch_bridge(
         modal_panel_open,
         ui_scrollable: false,
         ui_direct_drag: false,
+        ui_draggable: false,
     };
 
     let mut actions = Vec::new();
@@ -265,11 +266,12 @@ fn drive_touch_bridge(
     for ev in touches.read() {
         let mut ev_snap = snap;
         if ev.phase == TouchPhase::Started {
-            let (over_ui, scrollable, direct_drag) =
+            let (over_ui, scrollable, direct_drag, draggable) =
                 ui_probe.probe_touch(ev.position.x, ev.position.y, win_h);
             ev_snap.over_ui = over_ui;
             ev_snap.ui_scrollable = scrollable;
             ev_snap.ui_direct_drag = direct_drag;
+            ev_snap.ui_draggable = draggable;
         }
         bridge.router.on_touch(
             to_core_phase(ev.phase),
