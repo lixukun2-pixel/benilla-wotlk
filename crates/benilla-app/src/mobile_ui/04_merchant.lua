@@ -18,8 +18,15 @@ local mState = {
   selIdx = nil,
   selBag = nil,
   selSlot = nil,
-  compareShown = false,
 }
+
+local function clearMerchantSearchFocus()
+  if mf and mf.searchBox and mf.searchBox.ClearFocus then
+    if not mf.searchBox.HasFocus or mf.searchBox:HasFocus() then
+      mf.searchBox:ClearFocus()
+    end
+  end
+end
 
 local function formatMerchantCost(idx)
   local _, _, price, _, _, _, extCost = GetMerchantItemInfo(idx)
@@ -183,10 +190,10 @@ local function refreshMerchant()
       cost:SetJustifyH("LEFT")
       c.costText = cost
       c:SetScript("OnClick", function(self)
+        clearMerchantSearchFocus()
         mState.selKind = self._kind
         mState.selIdx = self._idx
         mState.selBag, mState.selSlot = nil, nil
-        mState.compareShown = false
         UI.HideCompare()
         refreshMerchant()
       end)
@@ -281,6 +288,8 @@ local function refreshMerchant()
     if not btn then
       btn = UI.CreateItemSlot(bc, cell)
       btn:SetScript("OnClick", function(self)
+        clearMerchantSearchFocus()
+        UI.HideCompare()
         local now = GetTime and GetTime() or 0
         local key = self._bag .. ":" .. self._slot
         local dbl = ANILLA_DOUBLE_TAP_ACTION and mState._lk == key and (now - (mState._lt or 0)) <= 0.35
@@ -338,26 +347,93 @@ local function ensureMerchantFrame()
   local leftW = math.floor((W - 34) * 0.56)
   local rightW = W - 34 - leftW
 
-  -- 顶栏搜索 + 只看可用 + 右侧卖灰
-  local search = CreateFrame("EditBox", "AnillaMerchantSearchBox", f.header)
-  search:SetSize(164, 34)
-  search:SetPoint("LEFT", f.header, "LEFT", 240, 0)
-  search:SetAutoFocus(false)
-  search:SetBackdrop(UI.BACKDROP_INSET)
-  search:SetBackdropColor(0.05, 0.045, 0.04, 0.95)
-  search:SetTextInsets(8, 8, 0, 0)
-  UI.SetFont(search, 14, "")
-  search:SetScript("OnTextChanged", function(self) mState.query = self:GetText() or ""; refreshMerchant() end)
-  search:SetScript("OnEscapePressed", function(self) self:ClearFocus() end)
-
+  -- 顶栏：只看可用（对齐左栏右缘）+ 搜索框（含放大镜图标、占位提示与清除/取消光标 ×）+ 标题自动防重叠
   local chkBtn = UI.CreateButton(f.header, "只看可用: 关", 122, 34, function(self)
+    clearMerchantSearchFocus()
     mState.onlyUsable = not mState.onlyUsable
     self:SetText(mState.onlyUsable and "只看可用: 开" or "只看可用: 关")
     refreshMerchant()
   end, { fontSize = 13 })
-  chkBtn:SetPoint("LEFT", search, "RIGHT", 8, 0)
+  chkBtn:SetPoint("RIGHT", f.header, "LEFT", leftW + 4, 0)
+
+  local searchW = math.min(220, math.max(176, leftW - 360))
+  local search = CreateFrame("EditBox", "AnillaMerchantSearchBox", f.header)
+  search:SetSize(searchW, 34)
+  search:SetPoint("RIGHT", chkBtn, "LEFT", -8, 0)
+  search:SetAutoFocus(false)
+  search:SetBackdrop(UI.BACKDROP_INSET)
+  search:SetBackdropColor(0.05, 0.045, 0.04, 0.95)
+  search:SetBackdropBorderColor(0.45, 0.41, 0.36, 1)
+  search:SetTextInsets(28, 30, 0, 0)
+  UI.SetFont(search, 14, "")
+  search:SetTextColor(1, 1, 1)
+
+  -- 限制商人名字右边界位于搜索框左侧，彻底避免长 NPC 名字与搜索框重叠
+  f.titleText:SetPoint("RIGHT", search, "LEFT", -12, 0)
+  f.titleText:SetJustifyH("LEFT")
+  f.titleText:SetWordWrap(false)
+
+  -- 搜索框左侧 3.3.5a 原生放大镜图样
+  local mag = search:CreateTexture(nil, "ARTWORK")
+  mag:SetSize(18, 18)
+  mag:SetPoint("LEFT", search, "LEFT", 7, 0)
+  mag:SetTexture("Interface\\Minimap\\Tracking\\None")
+  mag:SetTexCoord(0.08, 0.92, 0.08, 0.92)
+  mag:SetVertexColor(0.86, 0.80, 0.68, 0.92)
+
+  -- 搜索框占位提示文字
+  local ph = search:CreateFontString(nil, "ARTWORK")
+  UI.SetFont(ph, 13, "")
+  ph:SetPoint("LEFT", search, "LEFT", 28, 0)
+  ph:SetPoint("RIGHT", search, "RIGHT", -30, 0)
+  ph:SetJustifyH("LEFT")
+  ph:SetWordWrap(false)
+  ph:SetText("搜索商品名称...")
+  ph:SetTextColor(0.55, 0.52, 0.47)
+
+  search:SetScript("OnTextChanged", function(self)
+    local txt = self:GetText() or ""
+    mState.query = txt
+    if txt == "" then ph:Show() else ph:Hide() end
+    refreshMerchant()
+  end)
+  search:SetScript("OnEscapePressed", function(self) self:ClearFocus() end)
+  search:SetScript("OnEnterPressed", function(self) self:ClearFocus() end)
+  search:SetScript("OnEditFocusGained", function(self)
+    UI.HideCompare()
+    self:SetBackdropBorderColor(0.86, 0.74, 0.38, 1)
+  end)
+  search:SetScript("OnEditFocusLost", function(self)
+    self:SetBackdropBorderColor(0.45, 0.41, 0.36, 1)
+  end)
+
+  -- 搜索框右侧 × 按钮：清空输入并移除光标焦点（与背包搜索框一致）
+  local clr = CreateFrame("Button", nil, search)
+  clr:SetSize(28, 28)
+  clr:SetPoint("RIGHT", search, "RIGHT", -2, 0)
+  clr:SetFrameLevel(search:GetFrameLevel() + 2)
+  clr:EnableMouse(true)
+  local clrFs = clr:CreateFontString(nil, "OVERLAY")
+  UI.SetFont(clrFs, 15, "OUTLINE")
+  clrFs:SetPoint("CENTER", clr, "CENTER", 0, 0)
+  clrFs:SetText("×")
+  clrFs:SetTextColor(0.85, 0.78, 0.65)
+  clr:SetScript("OnClick", function()
+    search:SetText("")
+    mState.query = ""
+    ph:Show()
+    search:ClearFocus()
+    refreshMerchant()
+  end)
+  f.searchBox = search
+  f.searchPlaceholder = ph
+
+  -- 点击商店窗口或顶栏空白处也能自然取消搜索框光标
+  f:HookScript("OnMouseDown", clearMerchantSearchFocus)
+  if f.header then f.header:HookScript("OnMouseDown", clearMerchantSearchFocus) end
 
   local bSell = UI.CreateButton(f.header, "一键卖灰", 120, 36, function()
+    clearMerchantSearchFocus()
     UI.SellAllJunk()
   end, { fontSize = 14 })
   bSell:SetPoint("RIGHT", f.closeBtn, "LEFT", -10, 0)
@@ -371,12 +447,16 @@ local function ensureMerchantFrame()
 
   -- 左侧商人页签 + 商品列表 + 修理底栏
   f.tabBuy = UI.CreateTab(f, "商品购买", 150, 34, function()
+    clearMerchantSearchFocus()
+    UI.HideCompare()
     mState.tab = 1; f.tabBuy:SetActive(true); f.tabBB:SetActive(false); refreshMerchant()
   end)
   f.tabBuy:SetPoint("TOPLEFT", f, "TOPLEFT", 14, -66)
   f.tabBuy:SetActive(true)
 
   f.tabBB = UI.CreateTab(f, "回购", 120, 34, function()
+    clearMerchantSearchFocus()
+    UI.HideCompare()
     mState.tab = 2; f.tabBuy:SetActive(false); f.tabBB:SetActive(true); refreshMerchant()
   end)
   f.tabBB:SetPoint("LEFT", f.tabBuy, "RIGHT", 6, 0)
@@ -440,14 +520,20 @@ local function ensureMerchantFrame()
   f.detailViewer:SetPoint("BOTTOM", dBox, "BOTTOM", 0, 96)
 
   f.btnCmp = UI.CreateButton(dBox, "对比当前装备", 136, 32, function()
-    if mState.compareShown then mState.compareShown = false; UI.HideCompare(); return end
-    mState.compareShown = true
+    clearMerchantSearchFocus()
+    if UI.IsCompareShown and UI.IsCompareShown() then
+      UI.HideCompare()
+      return
+    end
     if mState.selKind == "buy" and mState.selIdx then
-      UI.ShowCompare(dBox, function(tt) tt:SetMerchantItem(mState.selIdx) end, "LEFT")
+      local link = GetMerchantItemLink and GetMerchantItemLink(mState.selIdx) or nil
+      UI.ShowCompare(dBox, function(tt) tt:SetMerchantItem(mState.selIdx) end, "LEFT", { link = link, compareOnly = true })
     elseif mState.selKind == "buyback" and mState.selIdx then
-      UI.ShowCompare(dBox, function(tt) tt:SetBuybackItem(mState.selIdx) end, "LEFT")
+      local link = GetBuybackItemLink and GetBuybackItemLink(mState.selIdx) or nil
+      UI.ShowCompare(dBox, function(tt) tt:SetBuybackItem(mState.selIdx) end, "LEFT", { link = link, compareOnly = true })
     elseif mState.selKind == "bag" and mState.selBag ~= nil then
-      UI.ShowCompare(dBox, function(tt) tt:SetBagItem(mState.selBag, mState.selSlot) end, "LEFT")
+      local link = GetContainerItemLink and GetContainerItemLink(mState.selBag, mState.selSlot) or nil
+      UI.ShowCompare(dBox, function(tt) tt:SetBagItem(mState.selBag, mState.selSlot) end, "LEFT", { link = link, compareOnly = true })
     end
   end, { fontSize = 13 })
   f.btnCmp:SetPoint("BOTTOMRIGHT", dBox, "BOTTOMRIGHT", -8, 58)
@@ -482,11 +568,15 @@ local function ensureMerchantFrame()
   end, { fontSize = 14 })
   f.btnTry:SetPoint("LEFT", f.btnBulk, "RIGHT", 8, 0)
 
+  f:SetScript("OnHide", function()
+    clearMerchantSearchFocus()
+  end)
   f:Hide()
   UI.RegisterModal(f, {
     exclusive = true,
     combatClose = true,
     onClose = function(self)
+      clearMerchantSearchFocus()
       self:Hide()
       if CloseMerchant then pcall(CloseMerchant) end
     end,
@@ -511,8 +601,14 @@ mevt:SetScript("OnEvent", function(_, event)
       MerchantFrame:SetPoint("TOPLEFT", UIParent, "TOPLEFT", -2000, 2000)
     end
     if UI.CloseBags then UI.CloseBags() end
-    mState.tab = 1; mState.selKind = nil
-    ensureMerchantFrame():Show()
+    mState.tab = 1; mState.selKind = nil; mState.query = ""
+    local f = ensureMerchantFrame()
+    if f.searchBox then
+      f.searchBox:SetText("")
+      f.searchBox:ClearFocus()
+    end
+    if f.searchPlaceholder then f.searchPlaceholder:Show() end
+    f:Show()
     refreshMerchant()
   elseif event == "MERCHANT_CLOSED" then
     if mf then mf:Hide() end
