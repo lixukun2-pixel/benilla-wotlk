@@ -10,6 +10,8 @@ if not UI.ShouldTakeOver("bagster", "DragonUI_BagsterFrame1") then return end
 
 local BAG_IDS = { 0, 1, 2, 3, 4 }
 local BANK_IDS = { -1, 5, 6, 7, 8, 9, 10, 11 }
+local KEYRING_BAG = KEYRING_CONTAINER or -2
+if ANILLA_BAG_MERGE == nil then ANILLA_BAG_MERGE = true end
 local CATS = {
   { id = "all", label = "全部" },
   { id = "gear", label = "装备" },
@@ -538,9 +540,26 @@ local function updateBagDetail()
   if not inCombat then bagFrame.btnDelete:Enable() else bagFrame.btnDelete:Disable() end
 end
 
+local function getKeyRingSlotCount()
+  local n1 = GetKeyRingSize and GetKeyRingSize() or 0
+  local n2 = GetContainerNumSlots and GetContainerNumSlots(KEYRING_BAG) or 0
+  return math.max(n1 or 0, n2 or 0)
+end
+
 local function refreshBagGrid()
   if not bagFrame or not bagFrame:IsShown() then return end
   bagState.dirty = false
+
+  local isMerged = (ANILLA_BAG_MERGE ~= false)
+  if bagFrame.mergeCheckMark then
+    if isMerged then
+      bagFrame.mergeCheckMark:Show()
+      bagFrame.setMergeBoxColor(0.95, 0.80, 0.28, 1)
+    else
+      bagFrame.mergeCheckMark:Hide()
+      bagFrame.setMergeBoxColor(0.58, 0.52, 0.44, 1)
+    end
+  end
 
   -- 统计容量与更新顶栏
   local used, total = 0, 0
@@ -550,11 +569,17 @@ local function refreshBagGrid()
     total = total + n
     used = used + math.max(0, n - free)
   end
-  local titleStr = (bagState.filterBag == KEYRING_CONTAINER)
-    and ("钥匙链 (" .. (GetKeyRingSize and GetKeyRingSize() or 0) .. "格)")
+  local krSlots = getKeyRingSlotCount()
+  local krUsed = 0
+  for s = 1, krSlots do
+    if GetContainerItemInfo(KEYRING_BAG, s) then krUsed = krUsed + 1 end
+  end
+
+  local titleStr = (bagState.filterBag == KEYRING_BAG)
+    and ("钥匙链 " .. krUsed .. "/" .. krSlots)
     or ("背包 " .. used .. "/" .. total)
   bagFrame.titleText:SetText(titleStr)
-  if total - used <= 5 and bagState.filterBag ~= KEYRING_CONTAINER then
+  if total - used <= 5 and bagState.filterBag ~= KEYRING_BAG then
     bagFrame.titleText:SetTextColor(1.0, 0.35, 0.25)
   else
     bagFrame.titleText:SetTextColor(1.0, 0.82, 0.0)
@@ -567,37 +592,24 @@ local function refreshBagGrid()
     bagFrame.btnSellJunk:Hide()
   end
 
-  -- 收集当前需要展示的格子列表
+  -- 收集当前需要展示的格子列表（支持「启用背包整合」连续大网格 / 「未启用整合」按包分组独立显示）
   local scanBags = BAG_IDS
-  if bagState.filterBag == KEYRING_CONTAINER then
-    scanBags = { KEYRING_CONTAINER }
+  if bagState.filterBag == KEYRING_BAG then
+    scanBags = { KEYRING_BAG }
   elseif bagState.filterBag ~= nil then
     scanBags = { bagState.filterBag }
   end
 
-  local entries = {}
   local isFiltered = (bagState.cat ~= "all") or (bagState.query ~= "")
-  for _, b in ipairs(scanBags) do
-    local num = (b == KEYRING_CONTAINER)
-      and (GetKeyRingSize and GetKeyRingSize() or 0)
-      or (GetContainerNumSlots and GetContainerNumSlots(b) or 0)
-    for s = 1, num do
-      local tex, cnt, locked, q, readable, _, link = GetContainerItemInfo(b, s)
-      if not isFiltered or matchesFilter(b, s, link, q, bagState.cat, bagState.query) then
-        entries[#entries + 1] = {
-          bag = b, slot = s, tex = tex, cnt = cnt or 0, locked = locked,
-          q = q, link = link,
-        }
-      end
-    end
-  end
-
+  local splitByBag = (not isMerged) and (bagState.filterBag == nil)
   local cols = 10
   local cell = 56
   local gap = 6
   local content = bagFrame.gridScroll.content
-  for i, e in ipairs(entries) do
-    local btn = bagFrame.slotPool[i]
+  local contentW = math.max(520, (bagFrame.gridScroll:GetWidth() or 640) - 14)
+
+  local function acquireSlotBtn(poolIdx)
+    local btn = bagFrame.slotPool[poolIdx]
     if not btn then
       btn = UI.CreateItemSlot(content, cell)
       btn:SetScript("OnClick", function(self)
@@ -641,16 +653,14 @@ local function refreshBagGrid()
           refreshBagGrid()
         end
       end)
-      bagFrame.slotPool[i] = btn
+      bagFrame.slotPool[poolIdx] = btn
     end
+    return btn
+  end
 
-    local col = (i - 1) % cols
-    local row = math.floor((i - 1) / cols)
-    btn:ClearAllPoints()
-    btn:SetPoint("TOPLEFT", content, "TOPLEFT", 6 + col * (cell + gap), -(6 + row * (cell + gap)))
+  local function populateSlotBtn(btn, e)
     btn._bag = e.bag
     btn._slot = e.slot
-
     if e.tex then
       btn.icon:SetTexture(e.tex)
       btn.icon:Show()
@@ -704,14 +714,161 @@ local function refreshBagGrid()
     btn:Show()
   end
 
-  for i = #entries + 1, #bagFrame.slotPool do
-    bagFrame.slotPool[i]:Hide()
+  local function acquireGroupHeader(gIdx)
+    bagFrame.groupHeaders = bagFrame.groupHeaders or {}
+    local hdr = bagFrame.groupHeaders[gIdx]
+    if not hdr then
+      hdr = CreateFrame("Frame", nil, content)
+      hdr:SetHeight(26)
+      hdr:EnableMouse(true)
+      hdr:SetScript("OnMouseDown", function()
+        if UI.IsCompareShown() then UI.HideCompare() end
+      end)
+      local bg = hdr:CreateTexture(nil, "BACKGROUND")
+      bg:SetAllPoints(hdr)
+      bg:SetTexture("Interface\\Buttons\\WHITE8X8")
+      bg:SetVertexColor(0.15, 0.13, 0.11, 0.92)
+      local line = hdr:CreateTexture(nil, "BORDER")
+      line:SetHeight(1)
+      line:SetPoint("BOTTOMLEFT", hdr, "BOTTOMLEFT", 0, 0)
+      line:SetPoint("BOTTOMRIGHT", hdr, "BOTTOMRIGHT", 0, 0)
+      line:SetTexture("Interface\\Buttons\\WHITE8X8")
+      line:SetVertexColor(0.50, 0.44, 0.34, 0.85)
+      local icon = hdr:CreateTexture(nil, "ARTWORK")
+      icon:SetSize(18, 18)
+      icon:SetPoint("LEFT", hdr, "LEFT", 6, 0)
+      icon:SetTexCoord(0.07, 0.93, 0.07, 0.93)
+      local nameFs = hdr:CreateFontString(nil, "OVERLAY")
+      UI.SetFont(nameFs, 13, "OUTLINE")
+      nameFs:SetPoint("LEFT", icon, "RIGHT", 6, 0)
+      nameFs:SetTextColor(1.0, 0.85, 0.25)
+      local capFs = hdr:CreateFontString(nil, "OVERLAY")
+      UI.SetFont(capFs, 12, "OUTLINE")
+      capFs:SetPoint("RIGHT", hdr, "RIGHT", -8, 0)
+      capFs:SetTextColor(0.84, 0.80, 0.70)
+      hdr.icon = icon
+      hdr.nameFs = nameFs
+      hdr.capFs = capFs
+      bagFrame.groupHeaders[gIdx] = hdr
+    end
+    return hdr
   end
 
-  local rows = math.max(1, math.ceil(#entries / cols))
-  bagFrame.gridScroll:SetContentHeight(rows * (cell + gap) + 12)
+  local usedSlots = 0
+  local usedHeaders = 0
+  local totalH = 12
 
-  -- 更新底栏 5 个包位（行囊 + 包1~4）与钥匙链
+  if splitByBag then
+    -- 未启用背包整合：按行囊 / 包1~包4 各自独立分块展示，带包图标、包名与容量头
+    local y = 4
+    for _, b in ipairs(BAG_IDS) do
+      local num = GetContainerNumSlots and GetContainerNumSlots(b) or 0
+      if num > 0 then
+        local bEntries = {}
+        local bUsed = 0
+        for s = 1, num do
+          local tex, cnt, locked, q, readable, _, link = GetContainerItemInfo(b, s)
+          if tex then bUsed = bUsed + 1 end
+          if not isFiltered or matchesFilter(b, s, link, q, bagState.cat, bagState.query) then
+            bEntries[#bEntries + 1] = {
+              bag = b, slot = s, tex = tex, cnt = cnt or 0, locked = locked,
+              q = q, link = link,
+            }
+          end
+        end
+        if (not isFiltered) or (#bEntries > 0) then
+          usedHeaders = usedHeaders + 1
+          local hdr = acquireGroupHeader(usedHeaders)
+          hdr:ClearAllPoints()
+          hdr:SetPoint("TOPLEFT", content, "TOPLEFT", 6, -y)
+          hdr:SetWidth(contentW - 12)
+          local bTex = "Interface\\Icons\\INV_Misc_Bag_08"
+          local bName = "行囊"
+          if b > 0 then
+            local invSlot = ContainerIDToInventoryID and ContainerIDToInventoryID(b)
+            bTex = (invSlot and GetInventoryItemTexture("player", invSlot)) or bTex
+            local rawName = GetBagName and GetBagName(b) or nil
+            bName = (rawName and rawName ~= "") and ("包" .. b .. " · " .. rawName) or ("包" .. b)
+          end
+          hdr.icon:SetTexture(bTex)
+          hdr.nameFs:SetText(bName)
+          hdr.capFs:SetText(bUsed .. "/" .. num)
+          hdr:Show()
+          y = y + 30
+
+          for idx, e in ipairs(bEntries) do
+            usedSlots = usedSlots + 1
+            local btn = acquireSlotBtn(usedSlots)
+            local col = (idx - 1) % cols
+            local row = math.floor((idx - 1) / cols)
+            btn:ClearAllPoints()
+            btn:SetPoint("TOPLEFT", content, "TOPLEFT", 6 + col * (cell + gap), -(y + row * (cell + gap)))
+            populateSlotBtn(btn, e)
+          end
+          local bRows = math.max(1, math.ceil(#bEntries / cols))
+          y = y + bRows * (cell + gap) + 8
+        end
+      end
+    end
+    totalH = y + 8
+  else
+    -- 启用背包整合（或单包过滤 / 钥匙链视图）：单一连续 10 列网格
+    local entries = {}
+    for _, b in ipairs(scanBags) do
+      local num = (b == KEYRING_BAG)
+        and krSlots
+        or (GetContainerNumSlots and GetContainerNumSlots(b) or 0)
+      for s = 1, num do
+        local tex, cnt, locked, q, readable, _, link = GetContainerItemInfo(b, s)
+        if not isFiltered or matchesFilter(b, s, link, q, bagState.cat, bagState.query) then
+          entries[#entries + 1] = {
+            bag = b, slot = s, tex = tex, cnt = cnt or 0, locked = locked,
+            q = q, link = link,
+          }
+        end
+      end
+    end
+
+    for i, e in ipairs(entries) do
+      usedSlots = usedSlots + 1
+      local btn = acquireSlotBtn(usedSlots)
+      local col = (i - 1) % cols
+      local row = math.floor((i - 1) / cols)
+      btn:ClearAllPoints()
+      btn:SetPoint("TOPLEFT", content, "TOPLEFT", 6 + col * (cell + gap), -(6 + row * (cell + gap)))
+      populateSlotBtn(btn, e)
+    end
+    local rows = math.max(1, math.ceil(#entries / cols))
+    totalH = rows * (cell + gap) + 12
+  end
+
+  for i = usedSlots + 1, #bagFrame.slotPool do
+    bagFrame.slotPool[i]:Hide()
+  end
+  if bagFrame.groupHeaders then
+    for i = usedHeaders + 1, #bagFrame.groupHeaders do
+      bagFrame.groupHeaders[i]:Hide()
+    end
+  end
+
+  if bagFrame.emptyHint then
+    if usedSlots == 0 then
+      if bagState.filterBag == KEYRING_BAG then
+        bagFrame.emptyHint:SetText("钥匙链当前为空\n获得第一把钥匙后将自动启用并存放在此")
+      elseif isFiltered then
+        bagFrame.emptyHint:SetText("当前筛选条件下没有匹配的物品")
+      else
+        bagFrame.emptyHint:SetText("当前背包为空")
+      end
+      bagFrame.emptyHint:Show()
+    else
+      bagFrame.emptyHint:Hide()
+    end
+  end
+
+  bagFrame.gridScroll:SetContentHeight(totalH)
+
+  -- 更新底栏 5 个包位（行囊 + 包1~4）与钥匙链（始终显示钥匙链图标，有钥匙时右下显示数量）
   for idx = 0, 4 do
     local bb = bagFrame.bagBtns[idx]
     if bb then
@@ -736,16 +893,12 @@ local function refreshBagGrid()
     end
   end
   if bagFrame.keyBtn then
-    local hasKey = HasKey and HasKey()
-    if hasKey then
-      bagFrame.keyBtn:Show()
-      if bagState.filterBag == KEYRING_CONTAINER then
-        bagFrame.keyBtn.selGlow:Show()
-      else
-        bagFrame.keyBtn.selGlow:Hide()
-      end
+    bagFrame.keyBtn:Show()
+    bagFrame.keyBtn.countText:SetText(krUsed > 0 and tostring(krUsed) or "")
+    if bagState.filterBag == KEYRING_BAG then
+      bagFrame.keyBtn.selGlow:Show()
     else
-      bagFrame.keyBtn:Hide()
+      bagFrame.keyBtn.selGlow:Hide()
     end
   end
 
@@ -824,10 +977,61 @@ local function ensureBagFrame()
   end, { fontSize = 14 })
   btnSort:SetPoint("RIGHT", f.closeBtn, "LEFT", -10, 0)
 
+  -- 一键整理旁边的「背包整合」方框复选框（勾选打钩启用整合连续网格，取消勾选按背包独立分组展示）
+  local chkMerge = CreateFrame("Button", "AnillaBagMergeCheck", f.header)
+  chkMerge:SetSize(116, 36)
+  chkMerge:SetPoint("RIGHT", btnSort, "LEFT", -10, 0)
+  local chkBox = CreateFrame("Frame", nil, chkMerge)
+  chkBox:SetSize(22, 22)
+  chkBox:SetPoint("LEFT", chkMerge, "LEFT", 4, 0)
+  local chkBg = chkBox:CreateTexture(nil, "BACKGROUND")
+  chkBg:SetAllPoints(chkBox)
+  chkBg:SetTexture("Interface\\Buttons\\WHITE8X8")
+  chkBg:SetVertexColor(0.05, 0.045, 0.04, 0.96)
+  local function makeChkEdge()
+    local t = chkBox:CreateTexture(nil, "BORDER")
+    t:SetTexture("Interface\\Buttons\\WHITE8X8")
+    return t
+  end
+  local cbT, cbB, cbL, cbR = makeChkEdge(), makeChkEdge(), makeChkEdge(), makeChkEdge()
+  cbT:SetPoint("TOPLEFT", chkBox, "TOPLEFT", 0, 0); cbT:SetPoint("TOPRIGHT", chkBox, "TOPRIGHT", 0, 0); cbT:SetHeight(2)
+  cbB:SetPoint("BOTTOMLEFT", chkBox, "BOTTOMLEFT", 0, 0); cbB:SetPoint("BOTTOMRIGHT", chkBox, "BOTTOMRIGHT", 0, 0); cbB:SetHeight(2)
+  cbL:SetPoint("TOPLEFT", chkBox, "TOPLEFT", 0, 0); cbL:SetPoint("BOTTOMLEFT", chkBox, "BOTTOMLEFT", 0, 0); cbL:SetWidth(2)
+  cbR:SetPoint("TOPRIGHT", chkBox, "TOPRIGHT", 0, 0); cbR:SetPoint("BOTTOMRIGHT", chkBox, "BOTTOMRIGHT", 0, 0); cbR:SetWidth(2)
+  local chkEdges = { cbT, cbB, cbL, cbR }
+  f.setMergeBoxColor = function(r, g, b, a)
+    for _, t in ipairs(chkEdges) do t:SetVertexColor(r, g, b, a or 1) end
+  end
+  f.setMergeBoxColor(0.95, 0.80, 0.28, 1)
+  local chkMark = chkBox:CreateTexture(nil, "OVERLAY")
+  chkMark:SetSize(26, 26)
+  chkMark:SetPoint("CENTER", chkBox, "CENTER", 1, 1)
+  chkMark:SetTexture("Interface\\Buttons\\UI-CheckBox-Check")
+  local chkLbl = chkMerge:CreateFontString(nil, "OVERLAY")
+  UI.SetFont(chkLbl, 14, "OUTLINE")
+  chkLbl:SetPoint("LEFT", chkBox, "RIGHT", 6, 0)
+  chkLbl:SetText("背包整合")
+  chkLbl:SetTextColor(1.0, 0.88, 0.35)
+  chkMerge:SetScript("OnClick", function()
+    UI.HideCompare()
+    ANILLA_BAG_MERGE = not (ANILLA_BAG_MERGE ~= false)
+    if not ANILLA_BAG_MERGE and bagState.filterBag ~= nil and bagState.filterBag ~= KEYRING_BAG then
+      bagState.filterBag = nil
+    end
+    refreshBagGrid()
+    UI.Toast(
+      ANILLA_BAG_MERGE and "已启用背包整合" or "已关闭背包整合（分包独立显示）",
+      0.95, 0.86, 0.42
+    )
+  end)
+  f.mergeCheckBtn = chkMerge
+  f.mergeCheckBox = chkBox
+  f.mergeCheckMark = chkMark
+
   local btnSell = UI.CreateButton(f.header, "一键卖灰", 106, 36, function()
     UI.SellAllJunk()
   end, { fontSize = 14 })
-  btnSell:SetPoint("RIGHT", btnSort, "LEFT", -8, 0)
+  btnSell:SetPoint("RIGHT", chkMerge, "LEFT", -8, 0)
   btnSell:Hide()
   f.btnSellJunk = btnSell
 
@@ -858,8 +1062,16 @@ local function ensureBagFrame()
   sf:SetPoint("BOTTOMRIGHT", gridBox, "BOTTOMRIGHT", -5, 5)
   sf:EnableMouse(true)
   sf.content:EnableMouse(true)
+  local emptyHint = gridBox:CreateFontString(nil, "OVERLAY")
+  UI.SetFont(emptyHint, 15, "OUTLINE")
+  emptyHint:SetPoint("CENTER", gridBox, "CENTER", 0, 12)
+  emptyHint:SetJustifyH("CENTER")
+  emptyHint:SetTextColor(0.74, 0.70, 0.60)
+  emptyHint:Hide()
+  f.emptyHint = emptyHint
   f.gridScroll = sf
   f.slotPool = {}
+  f.groupHeaders = {}
 
   -- 右侧固定物品详情与操作栏（336px 宽）
   local rightBox = UI.CreateInsetBox(f, false)
@@ -1113,6 +1325,12 @@ local function ensureBagFrame()
     f.bagBtns[idx] = bb
   end
 
+  local keyDiv = foot:CreateTexture(nil, "ARTWORK")
+  keyDiv:SetSize(2, 38)
+  keyDiv:SetPoint("LEFT", foot, "LEFT", 6 + 5 * 54 + 4, 4)
+  keyDiv:SetTexture("Interface\\Buttons\\WHITE8X8")
+  keyDiv:SetVertexColor(0.45, 0.40, 0.34, 0.75)
+
   local keyBtn = UI.CreateItemSlot(foot, 46)
   keyBtn:SetPoint("LEFT", foot, "LEFT", 6 + 5 * 54 + 14, 4)
   keyBtn.icon:SetTexture("Interface\\Icons\\INV_Misc_Key_04")
@@ -1122,13 +1340,35 @@ local function ensureBagFrame()
   klbl:SetPoint("TOP", keyBtn, "BOTTOM", 0, -1)
   klbl:SetText("钥匙链")
   klbl:SetTextColor(1.0, 0.84, 0.25)
+  local function putCursorInKeyRing()
+    if PutKeyInKeyRing then
+      pcall(PutKeyInKeyRing)
+      return
+    end
+    local n = getKeyRingSlotCount()
+    for s = 1, n do
+      if not GetContainerItemInfo(KEYRING_BAG, s) then
+        pcall(PickupContainerItem, KEYRING_BAG, s)
+        return
+      end
+    end
+  end
   keyBtn:SetScript("OnClick", function()
-    if bagState.filterBag == KEYRING_CONTAINER then
+    if CursorHasItem and CursorHasItem() then
+      putCursorInKeyRing()
+      return
+    end
+    if bagState.filterBag == KEYRING_BAG then
       bagState.filterBag = nil
     else
-      bagState.filterBag = KEYRING_CONTAINER
+      bagState.filterBag = KEYRING_BAG
     end
     refreshBagGrid()
+  end)
+  keyBtn:SetScript("OnReceiveDrag", function()
+    if CursorHasItem and CursorHasItem() then
+      putCursorInKeyRing()
+    end
   end)
   f.keyBtn = keyBtn
 
@@ -1152,6 +1392,12 @@ local function ensureBagFrame()
   UI.RegisterModal(f, { exclusive = true, combatClose = true })
   bagFrame = f
   return f
+end
+
+function UI.RefreshBags()
+  if bagFrame and bagFrame:IsShown() then
+    refreshBagGrid()
+  end
 end
 
 function UI.OpenBags()

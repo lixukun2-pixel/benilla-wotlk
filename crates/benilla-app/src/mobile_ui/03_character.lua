@@ -1020,6 +1020,7 @@ end
 --------------------------------------------------------------------------------
 if UI.ShouldTakeOver("dressupframe") then
   local duFrame = nil
+  local duTriedLinks = {}
   local function ensureDressUp()
     if duFrame then return duFrame end
     local f = CreateFrame("Frame", "AnillaDressUpFrame", UIParent)
@@ -1044,14 +1045,21 @@ if UI.ShouldTakeOver("dressupframe") then
     f.model = m
 
     local bReset = UI.CreateButton(f, "重置外观", 156, 44, function()
+      duTriedLinks = {}
       if m.Dress then pcall(m.Dress, m) end
       m._rot = 0.61
       if m.SetRotation then pcall(m.SetRotation, m, 0.61) end
     end)
     bReset:SetPoint("BOTTOMLEFT", f, "BOTTOMLEFT", 28, 14)
 
+    -- 脱光角色原本穿着的装备，同时保留本次试衣间正在试穿的装备
     local bUndress = UI.CreateButton(f, "脱光试穿", 156, 44, function()
       if m.Undress then pcall(m.Undress, m) end
+      if m.TryOn and #duTriedLinks > 0 then
+        for _, triedLink in ipairs(duTriedLinks) do
+          pcall(m.TryOn, m, triedLink)
+        end
+      end
     end)
     bUndress:SetPoint("BOTTOM", f, "BOTTOM", 0, 14)
 
@@ -1078,6 +1086,7 @@ if UI.ShouldTakeOver("dressupframe") then
       local fresh = not f:IsShown()
       f:Show()
       if fresh then
+        duTriedLinks = {}
         if f.model.SetUnit then
           pcall(f.model.SetUnit, f.model, "player")
         elseif f.model.Dress then
@@ -1088,6 +1097,13 @@ if UI.ShouldTakeOver("dressupframe") then
           pcall(f.model.SetRotation, f.model, 0.61)
         end
       end
+      -- 记录试穿列表（去重并更新到末尾，保证「脱光试穿」能精准保留正在试穿的装备）
+      for idx = #duTriedLinks, 1, -1 do
+        if duTriedLinks[idx] == link then
+          table.remove(duTriedLinks, idx)
+        end
+      end
+      duTriedLinks[#duTriedLinks + 1] = link
       if f.model.TryOn then
         pcall(f.model.TryOn, f.model, link)
       end

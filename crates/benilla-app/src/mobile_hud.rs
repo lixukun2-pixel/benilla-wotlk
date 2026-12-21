@@ -162,6 +162,8 @@ pub struct MobileSettings {
     pub gfx_vsync_mode: u8,
     /// 动态稳帧分辨率（开启后按实时帧耗在 0.50~设定上限之间自动微调 3D 渲染分辨率）。
     pub gfx_drs: bool,
+    /// 背包界面是否启用「背包整合」（true=统一连续大网格，false=按行囊/包1~4分包独立展示）。
+    pub bag_merge: bool,
 }
 
 impl Default for MobileSettings {
@@ -184,6 +186,7 @@ impl Default for MobileSettings {
             gfx_glow: false,
             gfx_vsync_mode: 0,
             gfx_drs: false,
+            bag_merge: true,
         }
     }
 }
@@ -299,7 +302,7 @@ impl MobileSettings {
             "cam_sens_x={:.2}\ncam_sens_y={:.2}\ncam_slop_px={:.0}\ncam_invert_y={}\nperf_overlay={}\n\
              gfx_render_scale={:.2}\ngfx_farclip={:.0}\ngfx_fps_cap={}\ngfx_particle_density={:.1}\n\
              gfx_clutter={}\ngfx_shadow={}\ngfx_base_mip={}\ngfx_tex_filter={}\ngfx_tex_max_dim={}\n\
-             gfx_glow={}\ngfx_vsync_mode={}\ngfx_drs={}\n",
+             gfx_glow={}\ngfx_vsync_mode={}\ngfx_drs={}\nbag_merge={}\n",
             self.cam_sens_x,
             self.cam_sens_y,
             self.cam_slop_px,
@@ -317,6 +320,7 @@ impl MobileSettings {
             u8::from(self.gfx_glow),
             self.gfx_vsync_mode,
             u8::from(self.gfx_drs),
+            u8::from(self.bag_merge),
         )
     }
 
@@ -347,6 +351,7 @@ impl MobileSettings {
                 "gfx_glow" => s.gfx_glow = v == "1",
                 "gfx_vsync_mode" => s.gfx_vsync_mode = v.parse().unwrap_or(s.gfx_vsync_mode),
                 "gfx_drs" => s.gfx_drs = v == "1",
+                "bag_merge" => s.bag_merge = v != "0",
                 _ => {}
             }
         }
@@ -610,6 +615,7 @@ if not ANILLA_MOBILE_BOOTED then
   ANILLA_GFX_GLOW = ANILLA_GFX_GLOW or false
   ANILLA_GFX_VSYNC_MODE = ANILLA_GFX_VSYNC_MODE or 0
   ANILLA_GFX_DRS = ANILLA_GFX_DRS or false
+  if ANILLA_BAG_MERGE == nil then ANILLA_BAG_MERGE = true end
 
   local function safeHide(f)
     if not f then return end
@@ -1363,7 +1369,7 @@ if not ANILLA_MOBILE_BOOTED then
     return dlg
   end
 
-  function ANILLA_SYNC_SETTINGS(sx, sy, slop, inv, perf, rs, fc, fps, pt, cl, sh, mip, fl, td, gl, vm, drs)
+  function ANILLA_SYNC_SETTINGS(sx, sy, slop, inv, perf, rs, fc, fps, pt, cl, sh, mip, fl, td, gl, vm, drs, bm)
     ANILLA_CAM_SENS_X = tonumber(sx) or 1.0
     ANILLA_CAM_SENS_Y = tonumber(sy) or 1.0
     ANILLA_CAM_SLOP = tonumber(slop) or 16
@@ -1386,9 +1392,11 @@ if not ANILLA_MOBILE_BOOTED then
     if gl ~= nil then ANILLA_GFX_GLOW = (gl == 1 or gl == true) end
     if vm ~= nil then ANILLA_GFX_VSYNC_MODE = tonumber(vm) or 0 end
     if drs ~= nil then ANILLA_GFX_DRS = (drs == 1 or drs == true) end
+    if bm ~= nil then ANILLA_BAG_MERGE = (bm == 1 or bm == true) end
     refreshPerfUi()
     refreshCameraDialog()
     refreshGraphicsDialog()
+    if AnillaUI and AnillaUI.RefreshBags then pcall(AnillaUI.RefreshBags) end
   end
 
   -- 3c. 在 ESC 菜单 (GameMenuFrame) 中插入四项移动端功能：「编辑 HUD」「视角设置」「画质与性能」「性能监控」
@@ -2712,7 +2720,7 @@ if not ANILLA_MOBILE_BOOTED then
     end
 
     out[idx] = string.format(
-      "S|%.2f|%.2f|%d|%d|%d|%.2f|%.0f|%d|%.1f|%d|%d|%d|%d|%d|%d|%d|%d",
+      "S|%.2f|%.2f|%d|%d|%d|%.2f|%.0f|%d|%.1f|%d|%d|%d|%d|%d|%d|%d|%d|%d",
       tonumber(ANILLA_CAM_SENS_X) or 1.0,
       tonumber(ANILLA_CAM_SENS_Y) or 1.0,
       tonumber(ANILLA_CAM_SLOP) or 16,
@@ -2729,7 +2737,8 @@ if not ANILLA_MOBILE_BOOTED then
       tonumber(ANILLA_GFX_TEX_MAX_DIM) or 0,
       ANILLA_GFX_GLOW and 1 or 0,
       tonumber(ANILLA_GFX_VSYNC_MODE) or 0,
-      ANILLA_GFX_DRS and 1 or 0
+      ANILLA_GFX_DRS and 1 or 0,
+      (ANILLA_BAG_MERGE ~= false) and 1 or 0
     )
     idx = idx + 1
 
@@ -3360,7 +3369,7 @@ pub(crate) fn drive_mobile_hud_in_dispatch(world: &mut World) {
             .map(|s| s.settings)
         {
             let sync_lua = format!(
-                "if ANILLA_SYNC_SETTINGS then ANILLA_SYNC_SETTINGS({:.2},{:.2},{:.0},{},{},{:.2},{:.0},{},{:.1},{},{},{},{},{},{},{},{}) end",
+                "if ANILLA_SYNC_SETTINGS then ANILLA_SYNC_SETTINGS({:.2},{:.2},{:.0},{},{},{:.2},{:.0},{},{:.1},{},{},{},{},{},{},{},{},{}) end",
                 settings.cam_sens_x,
                 settings.cam_sens_y,
                 settings.cam_slop_px,
@@ -3378,6 +3387,7 @@ pub(crate) fn drive_mobile_hud_in_dispatch(world: &mut World) {
                 u8::from(settings.gfx_glow),
                 settings.gfx_vsync_mode,
                 u8::from(settings.gfx_drs),
+                u8::from(settings.bag_merge),
             );
             let _ = crate::ui_script::safe_world::lend(world, |s| s.run(&sync_lua));
         }
@@ -3941,6 +3951,7 @@ fn parse_poll_payload(
                         gfx_vsync_mode: num()
                             .map_or(cur.gfx_vsync_mode, |v| v.round().max(0.0) as u8),
                         gfx_drs: num().map_or(cur.gfx_drs, |v| v >= 0.5),
+                        bag_merge: num().map_or(cur.bag_merge, |v| v >= 0.5),
                     }
                     .clamped();
                     if snap.settings_loaded && next != snap.settings {
