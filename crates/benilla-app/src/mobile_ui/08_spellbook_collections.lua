@@ -604,8 +604,8 @@ local function refreshSpellBook()
       card.sub:SetText(c.active and "已召唤 · 可拖出图标" or (c.ctype == "MOUNT" and "坐骑 · 拖出图标放动作条" or "小宠物 · 拖出图标放动作条"))
       card.sub:SetTextColor(c.active and 0.1 or 0.36, c.active and 0.52 or 0.25, c.active and 0.1 or 0.14)
       local sel = sbState.selComp and sbState.selComp.idx == c.idx and sbState.selComp.ctype == c.ctype
-      card:SetBackdropColor(sel and 0.99 or 0.95, sel and 0.93 or 0.89, sel and 0.70 or 0.75, sel and 0.92 or 0.76)
-      card:SetBackdropBorderColor(sel and 0.95 or 0.56, sel and 0.74 or 0.43, sel and 0.10 or 0.25, 0.95)
+      card:SetBackdropColor(sel and 0.99 or 0.96, sel and 0.92 or 0.87, sel and 0.66 or 0.67, sel and 0.92 or 0.72)
+      card:SetBackdropBorderColor(sel and 0.94 or 0.58, sel and 0.72 or 0.43, sel and 0.09 or 0.22, 0.95)
       local function selectThis()
         sbState.selComp = c
         refreshSpellBook()
@@ -643,8 +643,8 @@ local function refreshSpellBook()
     card.sub:SetText(subStr)
     card.sub:SetTextColor(0.38, 0.26, 0.14)
     local sel = sbState.selSpell and sbState.selSpell.slot == sp.slot and sbState.selSpell.bookType == sp.bookType
-    card:SetBackdropColor(sel and 0.99 or 0.95, sel and 0.93 or 0.89, sel and 0.70 or 0.75, sel and 0.92 or 0.76)
-    card:SetBackdropBorderColor(sel and 0.95 or 0.56, sel and 0.74 or 0.43, sel and 0.10 or 0.25, 0.95)
+    card:SetBackdropColor(sel and 0.99 or 0.96, sel and 0.92 or 0.87, sel and 0.66 or 0.67, sel and 0.92 or 0.72)
+    card:SetBackdropBorderColor(sel and 0.94 or 0.58, sel and 0.72 or 0.43, sel and 0.09 or 0.22, 0.95)
     local function selectThis()
       sbState.selSpell = sp
       refreshSpellBook()

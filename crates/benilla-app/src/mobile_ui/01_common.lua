@@ -344,13 +344,13 @@ function UI.CreateTab(parent, text, w, h, onClick)
   return tab
 end
 
--- 浅暖柔和羊皮纸渲染器（采用客户端内嵌 1024×768 原创浅象牙米黄手工羊皮纸贴图，明亮通透不盖字，仅 1 个 Quad）
+-- 浅暖柔和羊皮纸渲染器（采用客户端内嵌 1024×768 原创暖黄淡纹手工羊皮纸贴图，明亮通透不盖字，仅 1 个 Quad）
 local function applyAgedParchmentStyle(box)
-  -- 明亮浅暖象牙米黄兜底底色（无贴图环境下亦清晰可读）+ 温润浅金棕边框
-  box:SetBackdropColor(0.95, 0.90, 0.78, 0.98)
-  box:SetBackdropBorderColor(0.54, 0.41, 0.24, 1)
+  -- 明亮暖蜂蜜羊皮黄兜底底色（无贴图环境下亦清晰可读）+ 温润古金棕边框
+  box:SetBackdropColor(0.95, 0.88, 0.69, 0.98)
+  box:SetBackdropBorderColor(0.56, 0.41, 0.21, 1)
 
-  -- 单张高清原创羊皮纸底图（温和手工纸纤维肌理 + 柔和氧化焦边，阅读区高明度绝不遮挡文字）
+  -- 单张高清原创羊皮纸底图（暖黄手工纸纤维 + 四角极淡藤蔓花纹与中央星盘暗纹，阅读区高明度绝不遮挡文字）
   local bg = box:CreateTexture(nil, "BACKGROUND")
   bg:SetPoint("TOPLEFT", box, "TOPLEFT", 3, -3)
   bg:SetPoint("BOTTOMRIGHT", box, "BOTTOMRIGHT", -3, 3)
