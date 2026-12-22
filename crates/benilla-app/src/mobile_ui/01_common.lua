@@ -490,20 +490,24 @@ function UI.CreateItemSlot(parent, size, opts)
   return btn
 end
 
--- 单指滑屏友好 ScrollFrame（启用 OnMouseWheel + 右侧精简滚动指示条）
-function UI.CreateScrollBox(parent, w, h)
+-- 单指滑屏友好 ScrollFrame（启用 OnMouseWheel + 可选隐藏右侧滚动条）
+function UI.CreateScrollBox(parent, w, h, opts)
+  opts = opts or {}
+  local hideScrollbar = opts.hideScrollbar and true or false
   local sf = CreateFrame("ScrollFrame", nil, parent)
   sf:SetSize(w or 300, h or 300)
   sf:EnableMouseWheel(true)
+  sf._hideScrollbar = hideScrollbar
 
+  local padR = hideScrollbar and 0 or 10
   local child = CreateFrame("Frame", nil, sf)
-  child:SetSize((w or 300) - 10, h or 300)
+  child:SetSize(math.max(40, (w or 300) - padR), h or 300)
   sf:SetScrollChild(child)
   sf.content = child
   UI.BindDismissCompare(sf, false)
   UI.BindDismissCompare(child, false)
 
-  -- 右侧经典石铁细轨 + 滑块指示器
+  -- 右侧经典石铁细轨 + 滑块指示器（hideScrollbar=true 时保持永久隐藏，仅保留纯手指滑动）
   local track = CreateFrame("Frame", nil, sf)
   track:SetWidth(8)
   track:SetPoint("TOPRIGHT", sf, "TOPRIGHT", -1, -2)
@@ -516,10 +520,15 @@ function UI.CreateScrollBox(parent, w, h)
   thumb:SetWidth(6)
   thumb:SetTexture("Interface\\Buttons\\WHITE8X8")
   thumb:SetVertexColor(0.62, 0.56, 0.46, 0.92)
+  if hideScrollbar then track:Hide() end
   sf._track = track
   sf._thumb = thumb
 
   local function updateThumb()
+    if sf._hideScrollbar then
+      track:Hide()
+      return
+    end
     local range = sf:GetVerticalScrollRange() or 0
     if range <= 1 then
       track:Hide()
@@ -538,7 +547,8 @@ function UI.CreateScrollBox(parent, w, h)
 
   function sf:SetContentHeight(ch)
     local vw = sf:GetWidth() or w or 300
-    child:SetWidth(math.max(40, vw - 12))
+    local rightMargin = sf._hideScrollbar and 0 or 12
+    child:SetWidth(math.max(40, vw - rightMargin))
     child:SetHeight(math.max(ch or 10, sf:GetHeight() or 100))
     local range = sf:GetVerticalScrollRange() or 0
     local cur = sf:GetVerticalScroll() or 0

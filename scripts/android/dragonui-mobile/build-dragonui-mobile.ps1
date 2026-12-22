@@ -4,12 +4,12 @@
 
 .DESCRIPTION
   裁剪策略（与 DRWOW 手游触控 HUD 零冲突）：
-  - 彻底删除：动作条/经验条体系、微型菜单、聊天改造、ESC 菜单改造、大地图、桌面按键绑定与
+  - 彻底删除：动作条/经验条体系、微型菜单、聊天改造、ESC 菜单改造、桌面按键绑定与
     LibKeyBound、桌面布局编辑器与 PositionPresets、强制 UIScale、开机显存预热 texture_warmup、
     桌面镜头脚本、联网版本广播、个人资源条、近战挥砍条、插件管理器、旧背包换肤及非中文 7 国语言包。
   - 原样无损保留：巨龙时代头像/目标/焦点/小队/宠物/Boss 框体、现代姓名板、施法条、小地图、
-    任务追踪、Buff/Debuff、一体化大背包 Bagster、角色/法术书/天赋/专业/收藏/商人/任务/邮箱/
-    飞行/暗黑模式/装等对比等核心高颜值界面，以及 7 张跨模块共享贴图。
+    现代大地图（含任务侧栏/迷雾/地标/坐标/缩放）、任务追踪、Buff/Debuff、法术书/天赋/专业/
+    收藏/邮箱/飞行/暗黑模式/装等对比等核心高颜值界面，以及跨模块共享贴图。
   - 自动注入 `DragonUI/core/mobile_shim.lua` 兼容垫片，并将 `DragonUI_Options` 窗口缩小至
     740x520 适配手机屏幕。
 
@@ -122,11 +122,10 @@ $removePaths = @(
     "DragonUI\modules\micromenu.lua",
     "DragonUI\modules\professions\prof_microbutton.lua",
     "DragonUI\modules\collections\microbutton.lua",
-    # 聊天 / ESC / 大地图
+    # 聊天 / ESC（保留大地图模块 worldmap，有巨龙 UI 时展示巨龙现代大地图）
     "DragonUI\modules\chatmods.lua",
     "DragonUI\modules\gamemenu.lua",
     "DragonUI\modules\gamemenu_dragons.lua",
-    "DragonUI\modules\worldmap",
     # 桌面按键绑定与编辑器
     "DragonUI\modules\keybinding.lua",
     "DragonUI\modules\keypress.lua",
@@ -194,9 +193,7 @@ $keepActionBarTex = @(
 )
 Get-ChildItem -File (Join-Path $duiRoot "Textures\ActionBars") | Where-Object { $keepActionBarTex -notcontains $_.Name } | Remove-Item -Force
 
-# 白名单清理 Textures/WorldMap（保留被 characterpanel / spellbook 复用的 questlog.blp，以及被 questdialog / GossipFrame 复用的 questbg-parchment.blp）
-$keepWorldMapTex = @("questlog.blp", "questbg-parchment.blp")
-Get-ChildItem -File (Join-Path $duiRoot "Textures\WorldMap") | Where-Object { $keepWorldMapTex -notcontains $_.Name } | Remove-Item -Force
+# 完整保留 Textures/WorldMap 全部贴图（供 DragonUI 现代大地图、任务侧栏、迷雾与图钉完整渲染）
 
 # 4. 更新全部 .toc 与 .xml 清单，并注入 mobile_shim.lua
 Write-Host "==> Updating TOC / XML manifests and injecting mobile_shim.lua..."
@@ -253,7 +250,6 @@ Filter-ManifestLines -FilePath (Join-Path $duiRoot "modules\modules.xml") -DropR
     'file="questdialog\.lua"',
     'file="inspectframe\.lua"',
     'file="dressupframe\.lua"',
-    'file="worldmap\\worldmap\.xml"',
     'file="versioncheck_signature\.lua"',
     'file="versioncheck\.lua"',
     'file="personalresource\.lua"',
@@ -433,6 +429,14 @@ if (Test-Path $buffLuaPath) {
     $bfTxt = $bfTxt -replace 'BuffFrameModule\._FixDebuffPositions = FixDebuffPositions', "BuffFrameModule._FixDebuffPositions = FixDebuffPositions`n    _G.DragonUI_OnMobileBuffLayout = ApplyAuraScales`n    _G.DragonUI_OnMobileDebuffLayout = function() ApplyAuraScales(); if FixDebuffPositions then FixDebuffPositions() end end"
     $bfTxt = $bfTxt -replace '        if IsDebuffFrameDetached\(\) then\r?\n            local w = addon\.db\.profile\.widgets\.debuffs\r?\n            dragonUIDebuffFrame:ClearAllPoints\(\)\r?\n            dragonUIDebuffFrame:SetPoint\(w\.anchor or "TOPRIGHT", UIParent, w\.anchor or "TOPRIGHT",\r?\n                w\.posX or -270, w\.posY or -75\)\r?\n        else', "        if addon.DRWOW_MOBILE and ANILLA_APPLY_STOCK_LAYOUT then`n            -- 手机端由 DRWOW 编辑 HUD 独立定位 DragonUI_Debuffs，保留锚点不复位`n        elseif IsDebuffFrameDetached() then`n            local w = addon.db.profile.widgets.debuffs`n            dragonUIDebuffFrame:ClearAllPoints()`n            dragonUIDebuffFrame:SetPoint(w.anchor or `"TOPRIGHT`", UIParent, w.anchor or `"TOPRIGHT`",`n                w.posX or -270, w.posY or -75)`n        else"
     [System.IO.File]::WriteAllText($buffLuaPath, $bfTxt, (New-Object System.Text.UTF8Encoding($false)))
+}
+
+# 5j. 手机端巨龙大地图居中与屏幕防裁切适配（未手动拖动过位置时默认居中显示，防止贴左上角歪斜或被拖出屏外）
+$wmCorePath = Join-Path $duiRoot "modules\worldmap\core.lua"
+if (Test-Path $wmCorePath) {
+    $wmTxt = [System.IO.File]::ReadAllText($wmCorePath)
+    $wmTxt = $wmTxt -replace '    local f = WorldMapFrame\r?\n    f:SetMovable\(true\)\r?\n    if not WORLDMAP_SETTINGS\.advanced then return end\r?\n    local position = WM:Config\(\)\.position\r?\n    f:ClearAllPoints\(\)\r?\n    if position then\r?\n        f:SetPoint\("TOPLEFT", UIParent, "TOPLEFT", position\.x, position\.y\)\r?\n    else\r?\n        f:SetPoint\("TOPLEFT", UIParent, "TOPLEFT", 0, UIParent:GetAttribute\("TOP_OFFSET"\) or -104\)\r?\n    end', "    local f = WorldMapFrame`n    f:SetMovable(true)`n    if addon.DRWOW_MOBILE and f.SetClampedToScreen then f:SetClampedToScreen(true) end`n    if not WORLDMAP_SETTINGS.advanced then return end`n    local position = WM:Config().position`n    f:ClearAllPoints()`n    if position then`n        f:SetPoint(`"TOPLEFT`", UIParent, `"TOPLEFT`", position.x, position.y)`n    elseif addon.DRWOW_MOBILE then`n        f:SetPoint(`"CENTER`", UIParent, `"CENTER`", 0, 8)`n    else`n        f:SetPoint(`"TOPLEFT`", UIParent, `"TOPLEFT`", 0, UIParent:GetAttribute(`"TOP_OFFSET`") or -104)`n    end"
+    [System.IO.File]::WriteAllText($wmCorePath, $wmTxt, (New-Object System.Text.UTF8Encoding($false)))
 }
 
 # 6. 静态完整性校验：验证全部 .toc 与 .xml 引用的每一个文件都真实存在

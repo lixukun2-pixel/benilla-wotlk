@@ -744,7 +744,24 @@ if not ANILLA_MOBILE_BOOTED then
   end
 
   -- 2. 大地图官方窗口化叠加模式（使用 3.3.5a 原生 miniWorldMap=1 + WorldMap_ToggleSizeDown，
-  --    绝不隐藏 UIParent，绝不黑屏，完整叠加在现有游戏 3D 内容与界面之上）
+  --    绝不隐藏 UIParent，绝不黑屏，完整叠加在现有游戏 3D 内容与界面之上；
+  --    若已启用巨龙 UI 的大地图模块，则自动退让显示巨龙 UI 现代大地图，不强制改写其缩放与锚点）
+  local function isDragonWorldMapActive()
+    local dui = _G.DragonUI
+    if not dui then return false end
+    if dui.DRWOW_STRIPPED_MODULES and dui.DRWOW_STRIPPED_MODULES.worldmap then
+      return false
+    end
+    if dui.WorldMap and type(dui.WorldMap.IsApplied) == "function" and dui.WorldMap.IsApplied() then
+      return true
+    end
+    if type(dui.IsModuleEnabled) == "function" then
+      local ok, enabled = pcall(dui.IsModuleEnabled, dui, "worldmap")
+      if ok and enabled then return true end
+    end
+    return _G.DragonUIWorldMapBorder ~= nil
+  end
+
   local function ensureWindowedWorldMap(preserveHidden)
     pcall(function()
       local wasShown = WorldMapFrame and WorldMapFrame:IsShown()
@@ -768,13 +785,28 @@ if not ANILLA_MOBILE_BOOTED then
   if WorldMapFrame and WorldMapFrame.HookScript and not WorldMapFrame.__anillaMapHook then
     WorldMapFrame.__anillaMapHook = true
     WorldMapFrame:HookScript("OnShow", function()
-      ensureWindowedWorldMap(false)
+      local duiMap = isDragonWorldMapActive()
+      if not duiMap then
+        ensureWindowedWorldMap(false)
+      end
       pcall(function()
         if UIParent and not UIParent:IsShown() then
           UIParent:Show()
         end
         if BlackoutWorld then
           BlackoutWorld:Hide()
+        end
+        if duiMap then
+          -- 巨龙 UI 大地图自带独立窗口尺寸与任务侧栏，严禁施加原生 1.30 缩放或强行覆盖其位置
+          if WorldMapFrame.GetScale and WorldMapFrame.SetScale
+            and (not InCombatLockdown or not InCombatLockdown())
+          then
+            local sc = WorldMapFrame:GetScale() or 1
+            if math.abs(sc - 1.0) > 0.01 then
+              WorldMapFrame:SetScale(1.0)
+            end
+          end
+          return
         end
         if WORLDMAP_SETTINGS and WORLDMAP_WINDOWED_SIZE
           and WORLDMAP_SETTINGS.size == WORLDMAP_WINDOWED_SIZE
@@ -792,14 +824,16 @@ if not ANILLA_MOBILE_BOOTED then
     end)
   end
 
-  -- 点击小地图圆面直接走 3.3.5a 官方 ToggleFrame(WorldMapFrame) 开关窗口化大地图
+  -- 点击小地图圆面直接走 3.3.5a 官方 ToggleFrame(WorldMapFrame) 开关大地图（有巨龙 UI 时直接展示巨龙大地图）
   if Minimap and Minimap.HookScript and not Minimap.__anillaMapClick then
     Minimap.__anillaMapClick = true
     Minimap:HookScript("OnMouseUp", function(_, btn)
       if ANILLA_EDIT_MODE then return end
       if btn and btn ~= "LeftButton" then return end
       pcall(function()
-        ensureWindowedWorldMap(true)
+        if not isDragonWorldMapActive() then
+          ensureWindowedWorldMap(true)
+        end
         if ToggleFrame and WorldMapFrame then
           ToggleFrame(WorldMapFrame)
         elseif ToggleWorldMap then

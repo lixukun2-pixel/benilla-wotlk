@@ -59,12 +59,18 @@ if UI.ShouldTakeOver("loot_skin") then
     end
   end
 
-  local function bindLootDrag(region, targetFrame)
+  local function bindLootDrag(region, targetFrame, onlyWhenNotScrollable)
     if not region or not targetFrame then return end
     if region.EnableMouse then region:EnableMouse(true) end
     if region.RegisterForDrag then region:RegisterForDrag("LeftButton") end
     if region.SetScript then
-      region:SetScript("OnDragStart", function() startLootDrag(targetFrame) end)
+      region:SetScript("OnDragStart", function()
+        if onlyWhenNotScrollable and targetFrame.scroll and targetFrame.scroll.GetVerticalScrollRange then
+          local rng = targetFrame.scroll:GetVerticalScrollRange() or 0
+          if rng > 2 then return end
+        end
+        startLootDrag(targetFrame)
+      end)
       region:SetScript("OnDragStop", function() stopAndSaveLootPos(targetFrame) end)
     end
     if region.HookScript then
@@ -167,7 +173,7 @@ if UI.ShouldTakeOver("loot_skin") then
     lf:SetHeight(math.max(138, 72 + visRows * 66))
 
     local sc = lf.scroll.content
-    local rw = (lf.scroll:GetWidth() or 364) - 14
+    local rw = math.max(180, (lf.scroll:GetWidth() or 364) - 4)
     for i, e in ipairs(entries) do
       local row = lf.pool[i]
       if not row then
@@ -183,7 +189,7 @@ if UI.ShouldTakeOver("loot_skin") then
             toggleLootCompare(p._slot)
           end
         end)
-        bindLootDrag(sl, lf)
+        bindLootDrag(sl, lf, true)
         row.slot = sl
         local nm = row:CreateFontString(nil, "OVERLAY")
         UI.SetFont(nm, 15, "OUTLINE")
@@ -203,7 +209,7 @@ if UI.ShouldTakeOver("loot_skin") then
             pcall(LootSlot, self._slot)
           end
         end)
-        bindLootDrag(row, lf)
+        bindLootDrag(row, lf, true)
         lf.pool[i] = row
       end
       row:ClearAllPoints()
@@ -276,7 +282,7 @@ if UI.ShouldTakeOver("loot_skin") then
     end, { fontSize = 14 })
     btnAll:SetPoint("RIGHT", f.closeBtn, "LEFT", -8, 0)
 
-    f.scroll = UI.CreateScrollBox(f, 364, 290)
+    f.scroll = UI.CreateScrollBox(f, 364, 290, { hideScrollbar = true })
     f.scroll:SetPoint("TOPLEFT", f, "TOPLEFT", 12, -60)
     f.scroll:SetPoint("BOTTOMRIGHT", f, "BOTTOMRIGHT", -12, 10)
     f.pool = {}
@@ -302,6 +308,9 @@ if UI.ShouldTakeOver("loot_skin") then
       if num > 0 then
         activeLootCmpSlot = nil
         local f = ensureLootFrame()
+        if f.scroll and f.scroll.SetVerticalScroll then
+          f.scroll:SetVerticalScroll(0)
+        end
         f:Show()
         refreshLoot()
       end

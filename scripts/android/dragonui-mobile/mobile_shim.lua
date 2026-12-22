@@ -1,7 +1,7 @@
 -- DRWOW Android Mobile Compatibility Shim for DragonUI
 -- Loaded right after core/api.lua inside DragonUI/core/core.xml.
 -- Keeps all retained DragonUI modules error-free after stripping desktop-only
--- action bars, micro menu, chat, ESC menu, world map, keybinds, editor, and warmup.
+-- action bars, micro menu, chat, ESC menu, keybinds, editor, and warmup.
 
 local addon = select(2, ...)
 if not addon then return end
@@ -25,7 +25,6 @@ local STRIPPED_MODULES = {
     micromenu = true,
     chatmods = true,
     gamemenu = true,
-    worldmap = true,
     keybinding = true,
     keypress = true,
     editor_mode = true,
@@ -86,6 +85,12 @@ local function applyMobileDefaults(profile)
             if type(profile.modules[modName]) == "table" then
                 profile.modules[modName].enabled = false
             end
+        end
+        -- 一次性迁移：历史手机版曾将 worldmap 写入 SavedVariables 为 enabled=false，
+        -- 恢复大地图模块后首次加载自动重新开启一次（之后用户在 /dui 手动关闭将被永久尊重）。
+        if type(profile.modules.worldmap) == "table" and not profile._drwowWorldMapRestored then
+            profile._drwowWorldMapRestored = true
+            profile.modules.worldmap.enabled = true
         end
         -- 移动端禁用 O(N^2) 每帧姓名板推挤堆叠，改由 Rust 原生 vplates 60fps 平滑投影排布，消除副本掉帧
         if type(profile.modules.nameplates) == "table" then
@@ -159,7 +164,6 @@ local STUB_REFRESH_FNS = {
     "RefreshMainbars",
     "RefreshButtons",
     "RefreshActionBars",
-    "RefreshWorldMapSystem",
     "RefreshChat",
     "RefreshGCD",
     "RefreshKeybinding",
