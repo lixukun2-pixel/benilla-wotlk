@@ -40,7 +40,7 @@ function UI.IsDuiActive(modKey, frameName)
 end
 _G.ANILLA_IS_DUI_MODULE_ACTIVE = UI.IsDuiActive
 
--- 策略 B 仲裁器：返回 true 表示由原生手游面板接管；返回 false 表示退让给 DragonUI。
+-- 策略 B 仲裁器（P0 核心面板）：返回 true 表示由原生手游面板接管；返回 false 表示退让给 DragonUI。
 function UI.ShouldTakeOver(modKey, frameName)
   if not UI.IsDuiActive(modKey, frameName) then
     return true
@@ -54,6 +54,12 @@ function UI.ShouldTakeOver(modKey, frameName)
     pcall(dui.SetModuleEnabled, dui, modKey, false)
   end
   return true
+end
+
+-- 策略 A 仲裁器（07 天赋 / 08 法术书与收藏 / 09 商业技能 / 10b 邮箱）：
+-- 检测到启用巨龙 UI 对应模块时严格退让显示巨龙界面（返回 true），无巨龙 UI 时返回 false 启用原生手游界面。
+function UI.YieldIfDuiActive(modKey, frameName)
+  return UI.IsDuiActive(modKey, frameName)
 end
 
 --------------------------------------------------------------------------------
@@ -1149,6 +1155,7 @@ local STOCK_MODAL_NAMES = {
   "GossipFrame", "QuestFrame", "InspectFrame", "DressUpFrame",
   "MacroFrame", "GameMenuFrame", "KeyBindingFrame",
   "DragonUI_SpellbookFrame", "DragonUI_BagsterFrame1", "DragonUI_BagsterFrame2",
+  "DragonUICollectionsFrame", "DragonUI_TalentFrame", "DragonUI_ProfessionsFrame",
 }
 
 function _G.ANILLA_HAS_MODAL_PANEL()
@@ -1159,7 +1166,7 @@ function _G.ANILLA_HAS_MODAL_PANEL()
   end
   for _, name in ipairs(STOCK_MODAL_NAMES) do
     local f = _G[name]
-    if f and f.IsShown and f:IsShown() then
+    if f and f.IsShown and f:IsShown() and (not f.GetAlpha or f:GetAlpha() > 0.05) then
       return true
     end
   end

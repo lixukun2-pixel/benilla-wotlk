@@ -167,10 +167,12 @@ end
 -- Controls ----------------------------------------------------------------------------------------
 
 function Book.ArmCaster(button)
-    button:SetAttribute("modifiers", "CHATLINK:link,PICKUPACTION:pick,SELFCAST:self")
-    button:SetAttribute("checkselfcast", true)
-    button:SetAttribute("type1", "spell")
-    button:SetAttribute("self-type*", "spell")
+    -- 移动端禁止在法术书内点击直接施放法术，防止浏览或拖放时误触施法
+    button:SetAttribute("modifiers", "CHATLINK:link,PICKUPACTION:pick")
+    button:SetAttribute("type", nil)
+    button:SetAttribute("type1", nil)
+    button:SetAttribute("type2", nil)
+    button:SetAttribute("self-type*", nil)
 end
 
 local function slotLookup(slotId)
@@ -214,15 +216,12 @@ local function buildSlot(root, slot)
     end)
 
     seat:SetScript("OnClick", function(self, button)
+        -- 移动端法术书点击技能只查看提示/选择，绝不直接释放法术（拖出放到动作条/快捷栏请走 OnDragStart）
         local index, book, cat = slotLookup(self:GetID())
-        if index and book then
+        if index and book and button == "RightButton" and cat == Book.PET and ToggleSpellAutocast then
             local modified = (IsModifiedClick and (IsModifiedClick("CHATLINK") or IsModifiedClick("PICKUPACTION")))
             if not modified then
-                if button == "RightButton" and cat == Book.PET and ToggleSpellAutocast then
-                    pcall(ToggleSpellAutocast, index, book)
-                elseif CastSpell then
-                    pcall(CastSpell, index, book)
-                end
+                pcall(ToggleSpellAutocast, index, book)
             end
         end
         if Book.SlotPostClick then Book.SlotPostClick(self) end

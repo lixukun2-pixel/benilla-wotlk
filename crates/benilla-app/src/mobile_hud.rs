@@ -2474,7 +2474,9 @@ if not ANILLA_MOBILE_BOOTED then
           ToggleFrame(CharacterFrame)
         end
       elseif idx == 1 then
-        if ToggleSpellBook then
+        if AnillaUI and AnillaUI.ToggleSpellBook then
+          AnillaUI.ToggleSpellBook(BOOKTYPE_SPELL or "spell")
+        elseif ToggleSpellBook then
           ToggleSpellBook(BOOKTYPE_SPELL or "spell")
         elseif ToggleFrame and SpellBookFrame then
           ToggleFrame(SpellBookFrame)
@@ -2486,6 +2488,8 @@ if not ANILLA_MOBILE_BOOTED then
           if UIErrorsFrame and UIErrorsFrame.AddMessage then
             UIErrorsFrame:AddMessage("需要达到 " .. minLvl .. " 级才能解锁天赋", 1.0, 0.82, 0.1)
           end
+        elseif AnillaUI and AnillaUI.ToggleTalents then
+          AnillaUI.ToggleTalents()
         elseif ToggleTalentFrame then
           ToggleTalentFrame()
         elseif TalentMicroButton and TalentMicroButton.GetScript then
@@ -3559,7 +3563,7 @@ pub(crate) fn drive_mobile_hud_in_dispatch(world: &mut World) {
         {
             warn!("mobile_hud init lua failed: {e}");
         } else {
-            for &(mod_name, src) in crate::mobile_ui::MOBILE_P0_UI_MODULES {
+            for &(mod_name, src) in crate::mobile_ui::MOBILE_UI_MODULES {
                 if let Some(Err(e)) = crate::ui_script::safe_world::lend(world, |s| s.run(src)) {
                     warn!("mobile_ui {mod_name} init lua failed: {e}");
                 }

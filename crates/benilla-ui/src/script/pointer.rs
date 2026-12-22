@@ -340,6 +340,8 @@ impl UiScript {
         let mut over_ui = false;
         let mut direct_drag = false;
         let mut draggable = false;
+        let mut hit_drag_btn = false;
+        let mut hit_spell_drag = false;
         if let Some(fh) = hit_fh {
             if let Some(id) = model.frame_to_id.get(&fh).copied() {
                 if !self.is_world_frame(id) {
@@ -355,6 +357,20 @@ impl UiScript {
                                 | FrameKind::TabardModel
                                 | FrameKind::ColorSelect
                         );
+                        if frame.kind == FrameKind::Button
+                            && model.drag_registered.get(&fh).is_some_and(|set| {
+                                set.iter().any(|b| b.eq_ignore_ascii_case("LeftButton"))
+                            })
+                        {
+                            hit_drag_btn = true;
+                            if frame
+                                .name
+                                .as_deref()
+                                .is_some_and(|n| n.starts_with("AnillaSpellDrag"))
+                            {
+                                hit_spell_drag = true;
+                            }
+                        }
                     }
                     draggable = model.drag_registered.get(&fh).is_some_and(|set| {
                         set.iter().any(|b| b.eq_ignore_ascii_case("LeftButton"))
@@ -363,10 +379,19 @@ impl UiScript {
             }
         }
         let mut scrollable = false;
+        let mut wheel_is_scroll_frame = false;
         if let Some(id) = wheel_id {
             if !self.is_world_frame(id) {
                 if let Some(mut h) = model.id_to_frame.get(&id).copied() {
                     loop {
+                        if let Some(f) = model.arena.frame(h) {
+                            if matches!(
+                                f.kind,
+                                FrameKind::ScrollFrame | FrameKind::ScrollingMessageFrame
+                            ) {
+                                wheel_is_scroll_frame = true;
+                            }
+                        }
                         if model
                             .scripts
                             .get(&h)
@@ -389,6 +414,11 @@ impl UiScript {
                     }
                 }
             }
+        }
+        // 法术书/收藏等非 ScrollFrame 窗口上的可拖拽技能按钮（如 DragonUI_SpellbookFrame、原生 SpellBookFrame），
+        // 以及原生手游法术书的专用图标拖拽热区（AnillaSpellDrag*），必须直通左键拖拽，禁止被滚轮翻页/滑屏劫持。
+        if hit_spell_drag || (hit_drag_btn && !wheel_is_scroll_frame) {
+            direct_drag = true;
         }
         (over_ui, scrollable, direct_drag, draggable)
     }

@@ -116,10 +116,10 @@
 | `04` | `04-MERCHANT.md` | `MerchantFrame` | **P0** | **高** | `merchant` 模块 | **策略 B** |
 | `05` | `05-LOOT-AND-ROLL.md` | `LootFrame` / `GroupLootFrame1~4` | **P0** | **高** | `loot_skin.lua`、`lootroll.lua` | **策略 B** |
 | `06` | `06-QUEST-AND-GOSSIP.md` | `GossipFrame` / `QuestFrame` / `QuestLogFrame` / `WatchFrame` | **P0** | **高** | `questdialog.lua`、`objectivetracker.lua` | **策略 B**（追踪框双轨） |
-| `07` | `07-TALENTS-AND-GLYPHS.md` | `PlayerTalentFrame` / `GlyphFrame` | **P1** | **极高** | `talents` 模块 | **策略 B** |
-| `08` | `08-SPELLBOOK-AND-COLLECTIONS.md` | `SpellBookFrame` / `PetPaperDollFrameCompanionFrame` | **P1** | **极高** | `spellbook`（`book_secure_mobile.lua`）、`collections` | **策略 B** |
-| `09` | `09-PROFESSIONS-AND-TRAINER.md` | `TradeSkillFrame` / `ClassTrainerFrame` | **P1** | 高（专业） / 极低（训练师） | `professions` 模块 | **策略 B / C** |
-| `10` | `10-AUCTION-AND-MAIL.md` | `AuctionFrame` / `MailFrame` | **P1** | 极低（拍卖） / 高（邮箱） | `mail.lua` | **策略 C / B** |
-| `11` | `11-CHAT-ENHANCEMENT.md` | `ChatFrame1~7` / `ChatFrameEditBox` | **P1** | **无**（精简版已裁 `chatmods`） | 仅未裁剪版含 `chatmods.lua` | **策略 C** |
+| `07` | [07-TALENTS-AND-GLYPHS.md](./07-TALENTS-AND-GLYPHS.md) | `PlayerTalentFrame` / `GlyphFrame` | **P1** | **极高** | `talents` 模块（精简版保留不裁） | **策略 A（有巨龙显巨龙，无巨龙用原生）** |
+| `08` | [08-SPELLBOOK-AND-COLLECTIONS.md](./08-SPELLBOOK-AND-COLLECTIONS.md) | `SpellBookFrame` / `PetPaperDollFrameCompanionFrame` | **P1** | **极高** | `spellbook`（`book_secure_mobile.lua`）、`collections`（精简版保留不裁） | **策略 A（有巨龙显巨龙，无巨龙用原生）** |
+| `09` | [09-PROFESSIONS-AND-TRAINER.md](./09-PROFESSIONS-AND-TRAINER.md) | `TradeSkillFrame` / `ClassTrainerFrame` | **P1** | 高（专业） / 极低（训练师） | `professions` 模块（精简版保留不裁） | **策略 A（专业有巨龙显巨龙）/ 策略 C（训练师）** |
+| `10` | [10-AUCTION-AND-MAIL.md](./10-AUCTION-AND-MAIL.md) | `AuctionFrame` / `MailFrame` | **P1** | 极低（拍卖） / 高（邮箱） | `mail.lua`（精简版保留不裁） | **策略 C（拍卖）/ 策略 A（邮箱有巨龙显巨龙）** |
+| `11` | [11-CHAT-ENHANCEMENT.md](./11-CHAT-ENHANCEMENT.md) | `ChatFrame1~7` / `ChatFrameEditBox` | **暂缓** | **无**（精简版已裁 `chatmods`） | 仅未裁剪版含 `chatmods.lua` | **暂缓（聊天界面后续整体重做）** |
 | `12` | `12-LFG-PVP-SOCIAL.md` | `LFDParentFrame` / `PVPParentFrame` / `WorldStateScoreFrame` / `FriendsFrame` / `GuildFrame` / `RaidFrame` | **P2** | **极低** | 仅 `darkmode.lua`、`autoaccept.lua` | **策略 C** |
 | `13` | `13-UTILITY-PANELS.md` | `TradeFrame` / `ItemSocketingFrame` / `TaxiFrame` / `MacroFrame` / `AchievementFrame` / `InterfaceOptionsFrame` | **P2** | 高（飞行） / 极低（其余） | `taxiframe.lua`、`darkmode.lua` | **策略 B（飞行）/ C** |
