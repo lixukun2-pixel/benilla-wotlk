@@ -114,8 +114,8 @@ if UI.ShouldTakeOver("questdialog") then
       btn:ClearAllPoints()
       btn:SetSize(rw, 48)
       btn:SetPoint("TOPLEFT", sc, "TOPLEFT", 2, -(4 + (i - 1) * 54))
-      btn:SetBackdropColor(0.69, 0.55, 0.35, 0.94)
-      btn:SetBackdropBorderColor(0.40, 0.26, 0.12, 1)
+      btn:SetBackdropColor(0.95, 0.89, 0.75, 0.72)
+      btn:SetBackdropBorderColor(0.58, 0.45, 0.27, 0.92)
       btn.ic:SetTexture(r.icon)
       btn.text:SetText(r.text)
       btn.text:SetTextColor(INK_R, INK_G, INK_B)
@@ -390,11 +390,11 @@ if UI.ShouldTakeOver("questdialog") then
       btn.subText:SetText(buildRewardSubLabel(c.link, c.rtype == "choice" and "可选奖励 · 轻点对比" or "固定奖励 · 轻点对比"))
       btn.subText:SetTextColor(0.28, 0.17, 0.08)
       if c.rtype == "choice" and qState.selChoice == c.idx then
-        btn:SetBackdropColor(0.88, 0.76, 0.46, 0.98)
-        btn:SetBackdropBorderColor(0.95, 0.76, 0.12, 1)
+        btn:SetBackdropColor(0.99, 0.93, 0.72, 0.92)
+        btn:SetBackdropBorderColor(0.92, 0.70, 0.12, 1)
       else
-        btn:SetBackdropColor(0.68, 0.54, 0.34, 0.95)
-        btn:SetBackdropBorderColor(0.40, 0.26, 0.12, 1)
+        btn:SetBackdropColor(0.94, 0.88, 0.74, 0.78)
+        btn:SetBackdropBorderColor(0.56, 0.43, 0.25, 0.95)
       end
       btn:Show()
     end
@@ -896,11 +896,11 @@ local function refreshQuestLog()
         rc.subText:SetTextColor(0.28, 0.17, 0.08)
         local rKey = c.rtype .. ":" .. c.idx
         if qlSelRewardKey == rKey then
-          rc:SetBackdropColor(0.88, 0.76, 0.46, 0.98)
-          rc:SetBackdropBorderColor(0.95, 0.76, 0.12, 1)
+          rc:SetBackdropColor(0.99, 0.93, 0.72, 0.92)
+          rc:SetBackdropBorderColor(0.92, 0.70, 0.12, 1)
         else
-          rc:SetBackdropColor(0.68, 0.54, 0.34, 0.95)
-          rc:SetBackdropBorderColor(0.40, 0.26, 0.12, 1)
+          rc:SetBackdropColor(0.94, 0.88, 0.74, 0.78)
+          rc:SetBackdropBorderColor(0.56, 0.43, 0.25, 0.95)
         end
         rc:Show()
       end

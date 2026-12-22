@@ -19,9 +19,45 @@ pub(crate) const MOBILE_UI_MODULES: &[(&str, &str)] = &[
     ("10_auction_mail", include_str!("10_auction_mail.lua")),
 ];
 
+/// 内嵌新版羊皮纸背景贴图在 `WorldAssets::generated_sprite` 中的永久缓存键。
+pub(crate) const PARCHMENT_BG_KEY: &str = "anilla/parchment-bg";
+
+/// 内嵌新版羊皮纸背景贴图的逻辑尺寸（供 `SetTexture` 尺寸探针返回，避免零尺寸区域误判）。
+pub(crate) const PARCHMENT_BG_SIZE: (u32, u32) = (1024, 768);
+
+/// 1024×768 原创浅暖手工羊皮纸贴图（编译期内嵌，零外置文件部署成本）。
+const PARCHMENT_BG_BYTES: &[u8] = include_bytes!("parchment_bg.jpg");
+
+/// 判断 Lua `SetTexture` 路径是否指向内嵌新版羊皮纸贴图（大小写与斜杠不敏感，零堆分配）。
+pub(crate) fn is_parchment_bg_path(path: &str) -> bool {
+    const TARGET: &[u8] = b"interface\\anilla\\parchmentbg";
+    let bytes = path.as_bytes();
+    if bytes.len() != TARGET.len() {
+        return false;
+    }
+    bytes.iter().zip(TARGET.iter()).all(|(&a, &b)| {
+        let na = if a == b'/' { b'\\' } else { a.to_ascii_lowercase() };
+        na == b
+    })
+}
+
+/// 解码编译期内嵌的新版浅暖羊皮纸贴图（`WorldAssets::generated_sprite` 仅首次调用一次并永久缓存）。
+pub(crate) fn parchment_bg_pixels() -> (u32, u32, Vec<u8>) {
+    match image::load_from_memory_with_format(PARCHMENT_BG_BYTES, image::ImageFormat::Jpeg) {
+        Ok(img) => {
+            let rgba = img.to_rgba8();
+            let (w, h) = rgba.dimensions();
+            (w, h, rgba.into_raw())
+        }
+        Err(_) => (1, 1, vec![244, 231, 199, 255]),
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::MOBILE_UI_MODULES;
+    use super::{
+        MOBILE_UI_MODULES, PARCHMENT_BG_SIZE, is_parchment_bg_path, parchment_bg_pixels,
+    };
 
     #[test]
     fn all_mobile_lua_modules_compile_cleanly_in_lua51() {
@@ -32,5 +68,19 @@ mod tests {
                 .into_function()
                 .unwrap_or_else(|e| panic!("Lua 5.1 compile failed for {name}: {e}"));
         }
+    }
+
+    #[test]
+    fn embedded_parchment_bg_decodes_to_expected_rgba_dimensions() {
+        let (w, h, rgba) = parchment_bg_pixels();
+        assert_eq!((w, h), PARCHMENT_BG_SIZE);
+        assert_eq!(rgba.len(), (w as usize) * (h as usize) * 4);
+    }
+
+    #[test]
+    fn parchment_bg_path_matches_case_and_slash_insensitively() {
+        assert!(is_parchment_bg_path("Interface\\Anilla\\ParchmentBg"));
+        assert!(is_parchment_bg_path("interface/anilla/parchmentbg"));
+        assert!(!is_parchment_bg_path("Interface\\Stationery\\StationeryTest1"));
     }
 }

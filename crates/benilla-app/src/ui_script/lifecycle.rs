@@ -310,6 +310,9 @@ fn install_addon_asset_resolvers(world: &mut World, script: &mut UiScript) {
     let font_chain = chain.clone();
     let font_root = root.clone();
     script.set_texture_probe(Box::new(move |path| {
+        if crate::mobile_ui::is_parchment_bg_path(path) {
+            return true;
+        }
         benilla_assets::sprite_candidates(path).iter().any(|c| {
             chain.lock_recover().contains(c)
                 || root
@@ -322,6 +325,9 @@ fn install_addon_asset_resolvers(world: &mut World, script: &mut UiScript) {
     let sizes: std::cell::RefCell<std::collections::HashMap<String, Option<(u32, u32)>>> =
         std::cell::RefCell::new(std::collections::HashMap::new());
     script.set_texture_size_probe(Box::new(move |path| {
+        if crate::mobile_ui::is_parchment_bg_path(path) {
+            return Some(crate::mobile_ui::PARCHMENT_BG_SIZE);
+        }
         if let Some(cached) = sizes.borrow().get(path) {
             return *cached;
         }

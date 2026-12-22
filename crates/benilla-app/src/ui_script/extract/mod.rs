@@ -1817,7 +1817,14 @@ fn convert_entry(
             // rotated quads need, and tiles only where the XML or `SetTexture(path, true)` asked.
             let handle = match (path.as_deref(), assets.as_mut()) {
                 (Some(p), Some(a)) => {
-                    let resolved = if p == benilla_ui::script::nameplate::BORDER_TEXTURE {
+                    let resolved = if crate::mobile_ui::is_parchment_bg_path(p) {
+                        // 原创内嵌 1024×768 浅暖羊皮纸贴图，首次解码后永久缓存在 WorldAssets。
+                        Some(a.generated_sprite(
+                            crate::mobile_ui::PARCHMENT_BG_KEY,
+                            images,
+                            crate::mobile_ui::parchment_bg_pixels,
+                        ))
+                    } else if p == benilla_ui::script::nameplate::BORDER_TEXTURE {
                         // Where the frame system painted the plate, beside the driver's `vpl` line.
                         if benilla_assets::trace::enabled_for("vpl") {
                             benilla_assets::trace::line(
