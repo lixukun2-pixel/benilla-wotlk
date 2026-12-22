@@ -279,41 +279,73 @@ impl UiScript {
     /// handle set taken earlier (an anonymous frame has no name). Needs [`Self::resolve`] first.
     pub fn hit_test_frame(&self, x: f32, y: f32) -> Option<FrameHandle> {
         let model = self.model_ref();
-        let sorted = order::traversal(&model.arena);
-        let scroll_sources = scroll_clip_sources(&model);
-        order::hit_test(&sorted, |fh| {
+        let frames = order::hit_test_frames(&model.arena);
+        let has_links = !model.link_spans.is_empty();
+        let has_scrolls = !model.arena.scroll_kinds().is_empty();
+        let mut clips_prepared = false;
+        for &fh in frames.iter() {
             // Mouse-enabled, or over one of the frame's hyperlink spans. The chat frame takes no
             // mouse (`[+0xcc] = 0`); the reference gives each span a mouse-enabled hyperlink-button
             // child that routes its scripts to the parent, so a chat window hits only over a link
             // and drags by its tab, not its body.
-            (model.arena.is_mouse_enabled(fh) || link_span_hit(&model, fh, x, y))
-                && model
-                    .resolved
-                    .get(&fh)
-                    .is_some_and(|r| point_in_rect(hit_rect(&model, fh, *r), x, y))
-                && effective_clip(&model, &scroll_sources, fh)
-                    .is_none_or(|c| point_in_rect(c, x, y))
-        })
+            if !model.arena.is_mouse_enabled(fh) && !(has_links && link_span_hit(&model, fh, x, y)) {
+                continue;
+            }
+            if !model
+                .resolved
+                .get(&fh)
+                .is_some_and(|r| point_in_rect(hit_rect(&model, fh, *r), x, y))
+            {
+                continue;
+            }
+            if has_scrolls {
+                let mut clips = model.scroll_clips.borrow_mut();
+                if !clips_prepared {
+                    clips.prepare(&model);
+                    clips_prepared = true;
+                }
+                if !clips.clip_of(&model, fh).is_none_or(|c| point_in_rect(c, x, y)) {
+                    continue;
+                }
+            }
+            return Some(fh);
+        }
+        None
     }
 
     /// [`Self::hit_test`] over the frames that take the wheel: the same rect and clip rules, gated
     /// on the wheel flag alone.
     fn hit_test_wheel(&self, x: f32, y: f32) -> Option<u32> {
         let model = self.model_ref();
-        let sorted = order::traversal(&model.arena);
-        let scroll_sources = scroll_clip_sources(&model);
-        let fh = order::hit_test(&sorted, |fh| {
+        let frames = order::hit_test_frames(&model.arena);
+        let has_scrolls = !model.arena.scroll_kinds().is_empty();
+        let mut clips_prepared = false;
+        for &fh in frames.iter() {
             // The wheel flag alone: the wheel index is separate from the mouse's, so the wheel
             // passes a frame that only takes the mouse, as a scroll pane's chrome does.
-            model.arena.is_mouse_wheel_enabled(fh)
-                && model
-                    .resolved
-                    .get(&fh)
-                    .is_some_and(|r| point_in_rect(hit_rect(&model, fh, *r), x, y))
-                && effective_clip(&model, &scroll_sources, fh)
-                    .is_none_or(|c| point_in_rect(c, x, y))
-        })?;
-        model.frame_to_id.get(&fh).copied()
+            if !model.arena.is_mouse_wheel_enabled(fh) {
+                continue;
+            }
+            if !model
+                .resolved
+                .get(&fh)
+                .is_some_and(|r| point_in_rect(hit_rect(&model, fh, *r), x, y))
+            {
+                continue;
+            }
+            if has_scrolls {
+                let mut clips = model.scroll_clips.borrow_mut();
+                if !clips_prepared {
+                    clips.prepare(&model);
+                    clips_prepared = true;
+                }
+                if !clips.clip_of(&model, fh).is_none_or(|c| point_in_rect(c, x, y)) {
+                    continue;
+                }
+            }
+            return model.frame_to_id.get(&fh).copied();
+        }
+        None
     }
 
     /// [`Self::hit_test_frame`] as a frame id, the id the app and the Lua bindings use.

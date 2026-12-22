@@ -589,7 +589,10 @@ impl super::UiScript {
 
 /// The server clock in unix seconds, read at call time (`0x5e4320`); `None` with no view lent or before the first time response.
 fn server_now() -> Option<f64> {
-    super::read_live(|l| l.server_unix_time()).flatten()
+    match super::read_combat(|c| c.server_unix_time()) {
+        Some(t) => t,
+        None => super::read_live(|l| l.server_unix_time()).flatten(),
+    }
 }
 
 /// Signed seconds left on a row's timer, by the reference's formula at all four of its sites:
@@ -1155,14 +1158,32 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
                 let model = lua
                     .app_data_ref::<crate::script::ModelCell>()
                     .expect("model app_data");
-                let now = server_now();
                 let mut left = Vec::new();
                 let mut due = Vec::new();
-                for e in entries(lua, &model) {
-                    match seconds_left(&e, now) {
-                        Some(s) if s >= 0 => left.push(Value::Integer(s)),
-                        Some(_) if e.complete != 1 => due.push(e.quest_id),
-                        _ => {}
+                // Fast path: check raw player quest-log slots via lightweight `CombatRead` so the
+                // common zero-timed-quests case avoids N× full 150-subsystem `write_live` calls.
+                if let Some(timed) =
+                    super::read_combat(|c| c.timed_quest_rows(&model.quest_log)).flatten()
+                {
+                    if !timed.is_empty() {
+                        let now = server_now();
+                        for idx in timed {
+                            let e = resolve(lua, &model.quest_log[idx]);
+                            match seconds_left(&e, now) {
+                                Some(s) if s >= 0 => left.push(Value::Integer(s)),
+                                Some(_) if e.complete != 1 => due.push(e.quest_id),
+                                _ => {}
+                            }
+                        }
+                    }
+                } else {
+                    let now = server_now();
+                    for e in entries(lua, &model) {
+                        match seconds_left(&e, now) {
+                            Some(s) if s >= 0 => left.push(Value::Integer(s)),
+                            Some(_) if e.complete != 1 => due.push(e.quest_id),
+                            _ => {}
+                        }
                     }
                 }
                 (left, due)
@@ -1192,14 +1213,28 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
             let model = lua
                 .app_data_ref::<crate::script::ModelCell>()
                 .expect("model app_data");
-            let now = server_now();
             let index = t.checked_sub(1).and_then(|n| {
-                entries(lua, &model)
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, e)| live_seconds_left(e, now).is_some())
-                    .nth(n)
-                    .map(|(i, _)| i as i64 + 1)
+                if let Some(timed) =
+                    super::read_combat(|c| c.timed_quest_rows(&model.quest_log)).flatten()
+                {
+                    if timed.is_empty() {
+                        return None;
+                    }
+                    let now = server_now();
+                    timed
+                        .into_iter()
+                        .filter(|&i| live_seconds_left(&resolve(lua, &model.quest_log[i]), now).is_some())
+                        .nth(n)
+                        .map(|i| i as i64 + 1)
+                } else {
+                    let now = server_now();
+                    entries(lua, &model)
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, e)| live_seconds_left(e, now).is_some())
+                        .nth(n)
+                        .map(|(i, _)| i as i64 + 1)
+                }
             });
             Ok(match index {
                 Some(i) => Value::Integer(i),

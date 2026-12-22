@@ -302,6 +302,9 @@ pub struct WorldMapState {
     world_states: HashMap<u32, i32>,
     marker: Option<WorldMapPoiView>,
     landmarks: Vec<Landmark>,
+    /// Indices into `catalog.pois` bucketed by `map_id` (both raw `poi.pos.map` and any
+    /// transformed `t.map`), preserving file order so `landmark_list` skips POIs on other maps.
+    poi_by_map: HashMap<u32, Vec<usize>>,
     /// The floor lookup's last map and its first chunk row (`[0xbe8ef8]`, `[0xbe8efc]`).
     chunk_cache: Cell<(u32, usize)>,
     /// The arrow frames' wrapper ids, built once per session.
@@ -631,13 +634,46 @@ impl WorldMapState {
         true
     }
 
+    /// Precompute `poi_by_map` after installing a new `catalog`.
+    fn index_pois(&mut self) {
+        self.poi_by_map.clear();
+        for (i, poi) in self.catalog.pois.iter().enumerate() {
+            self.poi_by_map.entry(poi.pos.map).or_default().push(i);
+            let (t, _) = self.transform(poi.pos);
+            if t.map != poi.pos.map {
+                self.poi_by_map.entry(t.map).or_default().push(i);
+            }
+        }
+    }
+
     /// The landmark list (`0x546310`'s first half): each `AreaPOI` row past its level, map,
     /// exploration and world-state gates, then the guard marker, ungated.
-    fn rebuild_landmarks(&mut self) {
+    /// Returns `true` if `self.landmarks` changed.
+    fn rebuild_landmarks(&mut self) -> bool {
+        // Determine whether any candidate POI on the displayed map needs a live world-state lookup.
+        let needs_world_state = if self.selection.continent == -1 {
+            self.catalog.pois.iter().any(|p| p.world_state_id != 0)
+        } else if let Some((row_map, _)) = self.row_place(self.current_id()) {
+            self.poi_by_map.get(&row_map).is_some_and(|idxs| {
+                idxs.iter()
+                    .any(|&i| self.catalog.pois[i].world_state_id != 0)
+            })
+        } else {
+            false
+        };
         // One lent view serves every row's read: no value moves while the builder runs.
-        let landmarks = super::read_live(|l| self.landmark_list(&|id| l.world_state(id)))
-            .unwrap_or_else(|| self.landmark_list(&|_| None));
+        let landmarks = if !needs_world_state {
+            self.landmark_list(&|_| None)
+        } else if let Some(list) = super::read_combat(|c| self.landmark_list(&|id| c.world_state(id)))
+        {
+            list
+        } else {
+            super::read_live(|l| self.landmark_list(&|id| l.world_state(id)))
+                .unwrap_or_else(|| self.landmark_list(&|_| None))
+        };
+        let changed = self.landmarks != landmarks;
         self.landmarks = landmarks;
+        changed
     }
 
     /// [`Self::rebuild_landmarks`]' list, over `live` for a world state's value where a view
@@ -646,7 +682,7 @@ impl WorldMapState {
         let degenerate = |(u, v): (f32, f32)| u.abs() < 2.384_185_8e-7 && v.abs() < 2.384_185_8e-7;
         let has_player = self.feed.player.is_some();
         let mut landmarks = Vec::new();
-        for (i, poi) in self.catalog.pois.iter().enumerate() {
+        let mut visit_poi = |i: usize, poi: &WorldMapPoiView| {
             let uv = if self.poi_level_passes(poi) {
                 match self.project(poi.pos) {
                     (uv, false) => uv,
@@ -656,7 +692,7 @@ impl WorldMapState {
                 (0.0, 0.0)
             };
             if degenerate(uv) {
-                continue;
+                return;
             }
             let explored = match poi.explore {
                 WorldMapExploreGate::Open => true,
@@ -672,6 +708,17 @@ impl WorldMapState {
             if explored && state {
                 landmarks.push(Landmark::Poi(i, uv));
             }
+        };
+        if self.selection.continent == -1 {
+            for (i, poi) in self.catalog.pois.iter().enumerate() {
+                visit_poi(i, poi);
+            }
+        } else if let Some((row_map, _)) = self.row_place(self.current_id()) {
+            if let Some(indices) = self.poi_by_map.get(&row_map) {
+                for &i in indices {
+                    visit_poi(i, &self.catalog.pois[i]);
+                }
+            }
         }
         if let Some(marker) = &self.marker {
             if let (uv, false) = self.project(marker.pos) {
@@ -684,8 +731,9 @@ impl WorldMapState {
     }
 
     /// The setter `0x546310`: a zone with a default floor opens as its row; then the landmarks.
-    /// The caller fires `WORLD_MAP_UPDATE`.
-    fn set_map(&mut self, mut c: i32, mut z: i32, mut d: i32) {
+    /// The caller fires `WORLD_MAP_UPDATE`. Returns `true` if `selection` or `landmarks` moved.
+    fn set_map(&mut self, mut c: i32, mut z: i32, mut d: i32) -> bool {
+        let prev_sel = self.selection;
         let s = &mut self.selection;
         if let Some(cont) = usize::try_from(c)
             .ok()
@@ -698,8 +746,8 @@ impl WorldMapState {
             match zone.filter(|r| r.default_dungeon_floor >= 1) {
                 None => {
                     s.continent = c;
-                    self.rebuild_landmarks();
-                    return;
+                    let lm_changed = self.rebuild_landmarks();
+                    return self.selection != prev_sel || lm_changed;
                 }
                 Some(row) => {
                     d = row.default_dungeon_floor;
@@ -712,7 +760,8 @@ impl WorldMapState {
         s.dungeon_map = d;
         s.direct = if c == -2 { z } else { -1 };
         s.continent = c;
-        self.rebuild_landmarks();
+        let lm_changed = self.rebuild_landmarks();
+        self.selection != prev_sel || lm_changed
     }
 
     /// `0x50f490`, the refresh the data edges run: the setter over the current cells.
@@ -1032,6 +1081,7 @@ impl super::UiScript {
     pub fn set_world_map_catalog(&mut self, catalog: WorldMapCatalog) {
         let mut model = self.model_mut();
         model.worldmap.catalog = catalog;
+        model.worldmap.index_pois();
         model.worldmap.chunk_cache.take();
         model.worldmap.refresh();
         signal_update(&mut model);
@@ -1179,18 +1229,27 @@ fn signal_update(model: &mut crate::script::ModelGuard<'_>) {
 }
 
 /// Runs the setter from a Lua verb and fires `WORLD_MAP_UPDATE` before the verb returns, as
-/// `0x546310` signals synchronously.
+/// `0x546310` signals synchronously. Restores `Model::epoch` when neither the map selection nor
+/// its landmarks changed so periodic `SetMapToCurrentZone()` polls do not invalidate UI extract.
 pub(super) fn set_map_now(lua: &Lua, c: i32, z: i32, d: i32) {
-    crate::script::model_mut_of(lua).worldmap.set_map(c, z, d);
+    {
+        let mut model = crate::script::model_mut_of(lua);
+        let quiet = model.epoch();
+        if !model.worldmap.set_map(c, z, d) {
+            model.set_epoch(quiet);
+        }
+    }
     super::tick::fire_event_into(lua, "WORLD_MAP_UPDATE", Vec::new());
 }
 
 impl WorldMapState {
     /// A world state's value at the call, 0 for one never seen (`0x548d10`); the set values stand in where no live view lends the table.
     pub(crate) fn world_state(&self, id: u32) -> i32 {
-        super::read_live(|l| l.world_state(id))
-            .flatten()
-            .unwrap_or_else(|| self.stored_world_state(id))
+        match super::read_combat(|c| c.world_state(id)) {
+            Some(v) => v,
+            None => super::read_live(|l| l.world_state(id)).flatten(),
+        }
+        .unwrap_or_else(|| self.stored_world_state(id))
     }
 
     /// The set value, 0 for one never set: what stands in where no live view lends the table.

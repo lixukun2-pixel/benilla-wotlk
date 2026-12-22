@@ -25,6 +25,16 @@ impl FrameHandle {
     pub fn bits(self) -> u64 {
         (u64::from(self.generation) << 32) | u64::from(self.index)
     }
+
+    #[inline]
+    pub(crate) fn index(self) -> u32 {
+        self.index
+    }
+
+    #[inline]
+    pub(crate) fn generation(self) -> u32 {
+        self.generation
+    }
 }
 
 /// A generational handle to a [`Region`] (a texture or fontstring leaf).
@@ -39,6 +49,16 @@ impl RegionHandle {
     #[inline]
     pub(crate) fn fingerprint_bits(self) -> u64 {
         (u64::from(self.generation) << 32) | u64::from(self.index)
+    }
+
+    #[inline]
+    pub(crate) fn index(self) -> u32 {
+        self.index
+    }
+
+    #[inline]
+    pub(crate) fn generation(self) -> u32 {
+        self.generation
     }
 }
 
@@ -151,6 +171,8 @@ pub struct Glance {
     generation: u32,
     live: bool,
     pub visible: bool,
+    pub mouse_enabled: bool,
+    pub mouse_wheel_enabled: bool,
     pub kind: FrameKind,
     pub strata: Strata,
     pub level: u16,
@@ -321,6 +343,9 @@ pub struct WidgetArena {
     /// Bumped by every show or hide that changed what is visible, a frame's or a region's: a
     /// scroll child's span moves with it (`0x48fea0`).
     visibility_epoch: u64,
+    /// Bumped by any arena mutation that can change [`crate::order::traversal`] (frame visibility,
+    /// strata, level, insertion order, region list, layer, sub-level, or detached state).
+    order_epoch: u64,
 }
 
 impl Default for WidgetArena {
@@ -369,6 +394,7 @@ impl WidgetArena {
             glances: Vec::new(),
             link_epoch: 0,
             visibility_epoch: 0,
+            order_epoch: 1,
         }
     }
 
@@ -423,6 +449,29 @@ impl WidgetArena {
         self.link_epoch
     }
 
+    /// Monotone generation bumped whenever [`crate::order::traversal`]'s output could change.
+    #[inline]
+    pub fn order_epoch(&self) -> u64 {
+        self.order_epoch
+    }
+
+    #[inline]
+    pub(crate) fn bump_order_epoch(&mut self) {
+        self.order_epoch = self.order_epoch.wrapping_add(1);
+    }
+
+    /// Upper bound on live `FrameHandle::index()` values, for dense per-slot scratch tables.
+    #[inline]
+    pub(crate) fn frame_slot_cap(&self) -> usize {
+        self.frames.slots.len()
+    }
+
+    /// Upper bound on live `RegionHandle::index()` values, for dense per-slot scratch tables.
+    #[inline]
+    pub(crate) fn region_slot_cap(&self) -> usize {
+        self.regions.slots.len()
+    }
+
     /// Copy `h`'s visibility and walk key from its node into its glance.
     fn sync_glance(&mut self, h: FrameHandle) {
         let Some(f) = self.frames.get(h.index, h.generation) else {
@@ -430,6 +479,8 @@ impl WidgetArena {
         };
         let g = &mut self.glances[h.index as usize];
         g.visible = f.effective_visible;
+        g.mouse_enabled = f.mouse_enabled;
+        g.mouse_wheel_enabled = f.mouse_wheel_enabled;
         g.strata = f.strata;
         g.level = f.level;
         g.seq = f.insertion_seq;
@@ -462,7 +513,9 @@ impl WidgetArena {
     }
 
     pub fn region_mut(&mut self, h: RegionHandle) -> Option<&mut Region> {
-        self.regions.get_mut(h.index, h.generation)
+        let r = self.regions.get_mut(h.index, h.generation)?;
+        self.order_epoch = self.order_epoch.wrapping_add(1);
+        Some(r)
     }
 
     /// Every live frame, in arena order, not draw order.
@@ -507,6 +560,7 @@ impl WidgetArena {
         }
         self.sync_glance(h);
         self.link_epoch = self.link_epoch.wrapping_add(1);
+        self.bump_order_epoch();
     }
 
     /// A stratum's level bound ([`Self::compress_strata`]).
@@ -661,9 +715,12 @@ impl WidgetArena {
                 | FrameKind::Cooldown
         );
         let visible = frame.effective_visible;
+        let mouse_enabled = frame.mouse_enabled;
+        let mouse_wheel_enabled = frame.mouse_wheel_enabled;
         if visible {
             self.grow_top_level(frame.strata, frame.level);
             self.link_epoch = self.link_epoch.wrapping_add(1);
+            self.bump_order_epoch();
         }
         let glance_order = (frame.strata, frame.level, frame.insertion_seq);
         let (index, generation) = self.frames.insert(frame);
@@ -672,6 +729,8 @@ impl WidgetArena {
             generation,
             live: true,
             visible,
+            mouse_enabled,
+            mouse_wheel_enabled,
             kind,
             strata: glance_order.0,
             level: glance_order.1,
@@ -791,6 +850,7 @@ impl WidgetArena {
             self.glances[h.index as usize].live = false;
             if f.effective_visible {
                 self.link_epoch = self.link_epoch.wrapping_add(1);
+                self.bump_order_epoch();
             }
         }
     }
@@ -827,6 +887,7 @@ impl WidgetArena {
             .expect("live owner")
             .regions
             .push(handle);
+        self.bump_order_epoch();
         Some(handle)
     }
 
@@ -844,6 +905,7 @@ impl WidgetArena {
         if let Some(f) = self.frame_mut(owner) {
             f.next_decl = regions.len() as u32;
         }
+        self.bump_order_epoch();
     }
 
     /// Free one region, as only the SimpleHTML text set does in the client, pool-freeing the last
@@ -860,7 +922,11 @@ impl WidgetArena {
                 f.title_region = None;
             }
         }
-        self.regions.remove(h.index, h.generation).is_some()
+        let removed = self.regions.remove(h.index, h.generation).is_some();
+        if removed {
+            self.bump_order_epoch();
+        }
+        removed
     }
 }
 

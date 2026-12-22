@@ -260,6 +260,8 @@ fn report_gate_miss(
 #[derive(Default)]
 pub(super) struct GateInputs {
     extracted: Vec<benilla_ui::script::ExtractedQuad>,
+    /// Spare extract buffer swapped with `extracted` to reuse capacity across frames.
+    next_extracted: Vec<benilla_ui::script::ExtractedQuad>,
     /// The model's mutation count `extracted` was walked under ([`UiScript::visual_epoch`]):
     /// equal again next frame, the walk is skipped and `extracted` stands.
     epoch: Option<u64>,
@@ -278,25 +280,32 @@ pub(super) struct GateInputs {
     spans: Vec<u32>,
     /// The stitch's ping-pong buffer: last frame's emptied allocation.
     held: Vec<UiQuad>,
-}
-
-/// How this frame's entry list lines up with last frame's.
-struct Alignment {
-    /// Per new entry, the old index whose quads it reuses, or `None` to convert.
-    source: Vec<Option<usize>>,
-    /// Old entries nothing reuses; the splice cannot undo their side effects.
-    dropped: Vec<usize>,
+    /// Reusable splice scratch buffers to avoid per-frame allocator churn.
+    align_source: Vec<Option<usize>>,
+    align_kept: Vec<bool>,
+    align_dropped: Vec<usize>,
+    splice_changed: Vec<usize>,
+    splice_scratch: Vec<UiQuad>,
+    splice_ranges: Vec<std::ops::Range<usize>>,
 }
 
 /// A merge over `z`, a packed [`benilla_ui::order::ZKey`] that an insertion does not shift. Only
 /// fully equal pairs reuse quads, so a mis-pairing costs conversions, never correctness: `z` is
 /// not proven unique or sorted (a ScrollingMessageFrame's line sorts above its BACKGROUND layer).
-fn align_entries(
+fn align_entries_into(
     was: &[benilla_ui::script::ExtractedQuad],
     now: &[benilla_ui::script::ExtractedQuad],
-) -> Alignment {
-    let mut source: Vec<Option<usize>> = Vec::with_capacity(now.len());
-    let mut kept = vec![false; was.len()];
+    source: &mut Vec<Option<usize>>,
+    kept: &mut Vec<bool>,
+    dropped: &mut Vec<usize>,
+) {
+    source.clear();
+    if source.capacity() < now.len() {
+        source.reserve(now.len() - source.len());
+    }
+    kept.clear();
+    kept.resize(was.len(), false);
+    dropped.clear();
     let (mut i, mut j) = (0usize, 0usize);
     while j < now.len() {
         let Some(w) = was.get(i) else {
@@ -322,12 +331,11 @@ fn align_entries(
             }
         }
     }
-    let dropped = kept
-        .iter()
-        .enumerate()
-        .filter_map(|(i, k)| (!k).then_some(i))
-        .collect();
-    Alignment { source, dropped }
+    dropped.extend(
+        kept.iter()
+            .enumerate()
+            .filter_map(|(i, k)| (!k).then_some(i)),
+    );
 }
 
 /// Entry `i`'s quad range under `spans` (the [`GateInputs::spans`] encoding).
@@ -342,6 +350,7 @@ fn span_bounds(spans: &[u32], i: usize) -> (usize, usize) {
 fn splice_simple(eq: &benilla_ui::script::ExtractedQuad) -> bool {
     match &eq.content {
         QuadContent::Frame
+        | QuadContent::Cooldown(_)
         | QuadContent::QuestBlobs(_)
         | QuadContent::Backdrop { .. }
         // At most one quad and one idempotent tile request.
@@ -984,17 +993,16 @@ fn paint_extract(
     let paint_still = prev.paint == Some(paint);
     let verify = ui_verify_enabled();
     let skip_walk = inputs_still && epoch_still && paint_still && !verify;
-    let extracted = if skip_walk {
-        None
-    } else {
+    let mut extracted_buf = std::mem::take(&mut prev.next_extracted);
+    let ran_walk = !skip_walk;
+    if ran_walk {
         // Only paint-only writes since the held list: the script re-extracts their targets into
-        // it, or answers `None` and the walk runs.
-        let patched = (inputs_still
+        // it, or answers `false` and the walk runs.
+        let patched = inputs_still
             && epoch_still
             && !verify
-            && prev.extract_gen == Some(script.extract_generation()))
-        .then(|| script.extract_patched(&prev.extracted))
-        .flatten();
+            && prev.extract_gen == Some(script.extract_generation())
+            && script.extract_patched_into(&prev.extracted, &mut extracted_buf);
         // `WOW_UI_VERIFY=1` checks the patch against the walk on every frame that could patch.
         let checked = (verify
             && inputs_still
@@ -1003,20 +1011,23 @@ fn paint_extract(
             && prev.extract_gen == Some(script.extract_generation()))
         .then(|| script.extract_patched(&prev.extracted))
         .flatten();
-        let full = patched.unwrap_or_else(|| script.extract());
-        if let Some(checked) = checked {
-            report_patch_check(checked == full);
+        if !patched {
+            script.extract_into(&mut extracted_buf);
         }
-        Some(full)
-    };
+        if let Some(checked) = checked {
+            report_patch_check(checked == extracted_buf);
+        }
+    }
     let extract_gen = script.extract_generation();
     let us_exm = lap();
-    let n_extracted = extracted.as_ref().map_or(prev.extracted.len(), Vec::len);
-    if verify && inputs_still && epoch_still && paint_still {
-        if let Some(fresh) = &extracted {
-            if *fresh != prev.extracted {
-                report_epoch_miss(&script, fresh, &prev.extracted);
-            }
+    let n_extracted = if ran_walk {
+        extracted_buf.len()
+    } else {
+        prev.extracted.len()
+    };
+    if verify && inputs_still && epoch_still && paint_still && ran_walk {
+        if extracted_buf != prev.extracted {
+            report_epoch_miss(&script, &extracted_buf, &prev.extracted);
         }
     }
     let ep = [
@@ -1026,9 +1037,10 @@ fn paint_extract(
         epoch_resolve.wrapping_sub(epoch_feeds),
         epoch.wrapping_sub(epoch_resolve),
     ];
-    let settled = inputs_still && (skip_walk || extracted.as_ref() == Some(&prev.extracted));
+    let settled = inputs_still && (skip_walk || extracted_buf == prev.extracted);
     if settled {
         // The held list is this count's list too, so the next quiet frame skips the walk.
+        prev.next_extracted = extracted_buf;
         prev.epoch = Some(epoch);
         prev.paint = Some(paint);
         prev.extract_gen = Some(extract_gen);
@@ -1070,7 +1082,7 @@ fn paint_extract(
         return;
     }
     // Past the gate the walk ran: a skipped walk is settled by construction.
-    let extracted = extracted.expect("a skipped walk settles above");
+    let extracted = extracted_buf;
     if gate_log_enabled() {
         report_gate_miss(
             &script,
@@ -1119,7 +1131,13 @@ fn paint_extract(
         {
             no_splice!("span table stale");
         }
-        let align = align_entries(&prev.extracted, &extracted);
+        align_entries_into(
+            &prev.extracted,
+            &extracted,
+            &mut prev.align_source,
+            &mut prev.align_kept,
+            &mut prev.align_dropped,
+        );
         // A window opening moves many entries, which the full conversion serves. On Android
         // dungeon pulls with 9–15 moving nameplates + party frames routinely exceed 64 changed
         // entries per frame, so allow a wider incremental splice budget before falling back.
@@ -1127,21 +1145,22 @@ fn paint_extract(
         const SPLICE_MAX: usize = 256;
         #[cfg(not(target_os = "android"))]
         const SPLICE_MAX: usize = 64;
-        let changed: Vec<usize> = align
-            .source
-            .iter()
-            .enumerate()
-            .filter_map(|(j, s)| s.is_none().then_some(j))
-            .collect();
-        if changed.len() + align.dropped.len() > SPLICE_MAX {
+        prev.splice_changed.clear();
+        prev.splice_changed.extend(
+            prev.align_source
+                .iter()
+                .enumerate()
+                .filter_map(|(j, s)| s.is_none().then_some(j)),
+        );
+        if prev.splice_changed.len() + prev.align_dropped.len() > SPLICE_MAX {
             no_splice!(
                 "{} entries changed and {} dropped, over the {SPLICE_MAX} bound",
-                changed.len(),
-                align.dropped.len()
+                prev.splice_changed.len(),
+                prev.align_dropped.len()
             );
         }
         // All-equal belongs to the gate above; reaching here means two comparisons disagree.
-        if changed.is_empty() && align.dropped.is_empty() {
+        if prev.splice_changed.is_empty() && prev.align_dropped.is_empty() {
             no_splice!("no entry differs (a comparison razor slipped)");
         }
         // The one `<Minimap>` changing in place re-parks its slot, as a turn does every frame; one
@@ -1149,9 +1168,9 @@ fn paint_extract(
         let is_minimap = |eq: &benilla_ui::script::ExtractedQuad| {
             matches!(eq.content, QuadContent::Minimap { .. })
         };
-        let minimap_moved = changed.iter().any(|&j| is_minimap(&extracted[j]))
-            || align
-                .dropped
+        let minimap_moved = prev.splice_changed.iter().any(|&j| is_minimap(&extracted[j]))
+            || prev
+                .align_dropped
                 .iter()
                 .any(|&i| is_minimap(&prev.extracted[i]));
         if minimap_moved
@@ -1161,10 +1180,11 @@ fn paint_extract(
             no_splice!("a minimap entry came or went");
         }
         // Departing entries too: the splice keeps what their conversion wrote beside the quads.
-        if let Some(eq) = changed
+        if let Some(eq) = prev
+            .splice_changed
             .iter()
             .map(|&j| &extracted[j])
-            .chain(align.dropped.iter().map(|&i| &prev.extracted[i]))
+            .chain(prev.align_dropped.iter().map(|&i| &prev.extracted[i]))
             .find(|eq| !splice_simple(eq) && !is_minimap(eq))
         {
             no_splice!(
@@ -1174,12 +1194,12 @@ fn paint_extract(
             );
         }
         // The scratch side channels are a tripwire: an entry that writes one takes the full path.
-        let mut scratch: Vec<UiQuad> = Vec::new();
-        let mut scratch_ranges: Vec<std::ops::Range<usize>> = Vec::with_capacity(changed.len());
+        prev.splice_scratch.clear();
+        prev.splice_ranges.clear();
         let mut scratch_links = Vec::new();
         let mut scratch_slot = None;
-        for &j in &changed {
-            let at = scratch.len();
+        for &j in &prev.splice_changed {
+            let at = prev.splice_scratch.len();
             convert_entry(
                 extracted[j].clone(),
                 s,
@@ -1192,12 +1212,12 @@ fn paint_extract(
                 &mut booths,
                 text_ui.as_ref(),
                 capture.is_some(),
-                &mut scratch,
+                &mut prev.splice_scratch,
                 &mut scratch_links,
                 &mut scratch_slot,
                 movie.as_deref(),
             );
-            scratch_ranges.push(at..scratch.len());
+            prev.splice_ranges.push(at..prev.splice_scratch.len());
         }
         if !scratch_links.is_empty() || (scratch_slot.is_some() && !minimap_moved) {
             no_splice!("a re-converted entry wrote a side channel");
@@ -1207,21 +1227,25 @@ fn paint_extract(
         }
         // In place: nothing inserted or removed, and each changed entry keeps its quad count.
         let identity = prev.extracted.len() == extracted.len()
-            && align
-                .source
+            && prev
+                .align_source
                 .iter()
                 .enumerate()
                 .all(|(j, s)| s.is_none_or(|i| i == j));
         let counts_stable = identity
-            && changed.iter().zip(&scratch_ranges).all(|(&j, r)| {
-                let (a, b) = span_bounds(&prev.spans, j);
-                b - a == r.len()
-            });
+            && prev
+                .splice_changed
+                .iter()
+                .zip(&prev.splice_ranges)
+                .all(|(&j, r)| {
+                    let (a, b) = span_bounds(&prev.spans, j);
+                    b - a == r.len()
+                });
         let mut dirtied = false;
         if counts_stable {
-            for (&j, r) in changed.iter().zip(&scratch_ranges) {
+            for (&j, r) in prev.splice_changed.iter().zip(&prev.splice_ranges) {
                 let (a, b) = span_bounds(&prev.spans, j);
-                let fresh = &scratch[r.clone()];
+                let fresh = &prev.splice_scratch[r.clone()];
                 if quads.quads[a..b] != *fresh {
                     // A span that moved nothing but tints patches the pooled runs; any other
                     // change rebuilds, which also drops the patches queued before it.
@@ -1251,14 +1275,14 @@ fn paint_extract(
             let mut old = std::mem::take(&mut prev.held);
             std::mem::swap(&mut old, &mut quads.quads);
             quads.quads.clear();
-            quads.quads.reserve(old.len() + scratch.len());
+            quads.quads.reserve(old.len() + prev.splice_scratch.len());
             let mut new_spans: Vec<u32> = Vec::with_capacity(extracted.len());
             {
                 let mut src = old.drain(..);
                 // Quads the drain has yielded; kept runs strictly increase, so one pass does it.
                 let mut cursor = 0usize;
                 let mut ci = 0usize;
-                for s in &align.source {
+                for s in &prev.align_source {
                     match s {
                         Some(i) => {
                             let (a, b) = span_bounds(&prev.spans, *i);
@@ -1269,9 +1293,9 @@ fn paint_extract(
                             cursor = b;
                         }
                         None => {
-                            quads
-                                .quads
-                                .extend_from_slice(&scratch[scratch_ranges[ci].clone()]);
+                            quads.quads.extend_from_slice(
+                                &prev.splice_scratch[prev.splice_ranges[ci].clone()],
+                            );
                             ci += 1;
                         }
                     }
@@ -1286,7 +1310,9 @@ fn paint_extract(
             quads.colour_patch.clear();
             quads.dirty = true;
         }
-        prev.extracted = extracted;
+        let spliced_count = prev.splice_changed.len();
+        let dropped_count = prev.align_dropped.len();
+        prev.next_extracted = std::mem::replace(&mut prev.extracted, extracted);
         prev.epoch = Some(epoch);
         prev.paint = Some(paint);
         prev.extract_gen = Some(extract_gen);
@@ -1326,8 +1352,8 @@ fn paint_extract(
                 solves,
                 derives: script.layout_derivations() - derives_before.unwrap_or(0),
                 skipped: false,
-                spliced: changed.len(),
-                dropped: align.dropped.len(),
+                spliced: spliced_count,
+                dropped: dropped_count,
             };
         }
         if printing {
@@ -1338,8 +1364,8 @@ fn paint_extract(
                  solves={solves} changed={} skip=0 spliced={} dropped={}",
                 quads.quads.len(),
                 u8::from(dirtied),
-                changed.len(),
-                align.dropped.len()
+                spliced_count,
+                dropped_count
             );
         }
         return;
@@ -1348,7 +1374,7 @@ fn paint_extract(
     prev.generation = generation;
     prev.text_ui = text_ui.clone();
     prev.portraits = booths.images.0.clone();
-    prev.extracted = extracted.clone();
+    prev.next_extracted = std::mem::replace(&mut prev.extracted, extracted);
     prev.epoch = Some(epoch);
     prev.paint = Some(paint);
     prev.extract_gen = Some(extract_gen);
@@ -1358,7 +1384,7 @@ fn paint_extract(
     booths.rects.0.clear();
     booths.alphas.0.clear();
     let mut spans: Vec<u32> = Vec::with_capacity(prev.extracted.len());
-    for eq in extracted {
+    for eq in prev.extracted.iter().cloned() {
         convert_entry(
             eq,
             s,

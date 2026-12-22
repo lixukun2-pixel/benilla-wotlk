@@ -4377,6 +4377,9 @@ pub(crate) struct CombatReadView<'w, 's> {
     selection: Option<Res<'w, crate::target::Selection>>,
     interact: Option<Res<'w, crate::ui_session::InteractTarget>>,
     names: Option<Res<'w, crate::names::NameCache>>,
+    clock: Option<Res<'w, crate::net::ServerWallClock>>,
+    world_state_ui: crate::world_state_ui::WorldStateUiLive<'w>,
+    expiries: Option<NonSend<'w, crate::ui_quest_log::QuestExpiries>>,
     units: crate::ui_unit::TokenView<'w, 's>,
     unit_live: crate::ui_unit::held::UnitLive<'w, 's>,
     aura: crate::ui_aura::AuraLive<'w, 's>,
@@ -4483,6 +4486,43 @@ impl CombatRead for CombatReadView<'_, '_> {
 
     fn threat_situation(&self, guid: u64) -> u8 {
         self.threat.situation(guid)
+    }
+
+    fn server_unix_time(&self) -> Option<f64> {
+        self.clock.as_ref()?.now_unix()
+    }
+
+    fn world_state(&self, id: u32) -> Option<i32> {
+        self.world_state_ui.value(id)
+    }
+
+    fn timed_quest_rows(&self, rows: &[benilla_ui::script::QuestLogRow]) -> Option<Vec<usize>> {
+        let units = self
+            .units
+            .at(self.selection.as_deref().and_then(|s| s.guid));
+        let player_guid =
+            crate::ui_unit::tokens::base(&units, benilla_ui::script::UnitBase::Player)?;
+        if player_guid == 0 {
+            return None;
+        }
+        let fields = self.unit(player_guid)?;
+        let expiries = self.expiries.as_deref();
+        let mut timed = Vec::new();
+        for (i, row) in rows.iter().enumerate() {
+            if row.is_header {
+                continue;
+            }
+            if let Some(slot) = fields.player_quest_log(row.slot) {
+                if slot.quest_id == row.quest_id
+                    && slot.timer != 0
+                    && slot.state & benilla_protocol::messages::quest_slot_state::FAIL == 0
+                    && !expiries.is_some_and(|e| e.is_expired(row.quest_id))
+                {
+                    timed.push(i);
+                }
+            }
+        }
+        Some(timed)
     }
 }
 

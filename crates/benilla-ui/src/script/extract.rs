@@ -3,11 +3,10 @@
 
 use crate::layout::Rect;
 use crate::order::{self, ZTarget};
-use crate::widget::{FrameHandle, HandleMap, HandleSet};
+use crate::widget::{FrameHandle, HandleSet};
 
-use super::clip::{effective_clip, scroll_clip_sources};
-use super::model::ExtractIndex;
-use super::{backdrop, colorselect, slider, ExtractedQuad, QuadContent, TexCoords, UiScript};
+use super::clip::ScrollClipCache;
+use super::{backdrop, colorselect, slider, ExtractedQuad, QuadContent, RegionData, TexCoords, UiScript};
 
 impl UiScript {
     /// Every live draw target, visible or not: each frame's slot then its regions, in arena order.
@@ -59,44 +58,41 @@ impl UiScript {
 
     /// The render list in painter order, ascending by `ZKey`; call [`UiScript::resolve`] first.
     pub fn extract(&self) -> Vec<ExtractedQuad> {
+        let mut out = Vec::new();
+        self.extract_into(&mut out);
+        out
+    }
+
+    /// [`Self::extract`] writing into a caller-reused `Vec` to avoid per-frame outer reallocations.
+    pub fn extract_into(&self, out: &mut Vec<ExtractedQuad>) {
         let model = self.model_ref();
         let list = order::traversal(&model.arena);
-        let mut out = Vec::with_capacity(list.len());
+        out.clear();
+        if out.capacity() < list.len() {
+            out.reserve(list.len() - out.len());
+        }
         // Scroll child → its ScrollFrame's rect; a quad clips to every ancestor ScrollFrame's.
-        let scroll_sources = scroll_clip_sources(&model);
-        let mut entries: HandleMap<ZTarget, (u32, u32, order::ZKey)> = HandleMap::default();
+        let mut clips = model.scroll_clips.borrow_mut();
+        clips.prepare(&model);
+        let mut index = model.extract_index.borrow_mut();
+        let stamp = index.begin(model.arena.frame_slot_cap(), model.arena.region_slot_cap());
         let mut unique = true;
         for &(target, zkey) in list.iter() {
             let start = out.len();
-            extract_one(&model, &scroll_sources, target, zkey, &mut out);
-            let span = (start as u32, (out.len() - start) as u32, zkey);
-            unique &= entries.insert(target, span).is_none();
+            extract_one(&model, &mut clips, target, zkey, out);
+            unique &= index.record(stamp, target, start as u32, (out.len() - start) as u32, zkey);
         }
         // The index the patch walk reads: each target's entries in this list, under this count.
-        let generation = model
-            .extract_index
-            .borrow()
-            .as_ref()
-            .map_or(0, |i| i.generation)
-            .wrapping_add(1);
-        *model.extract_index.borrow_mut() = Some(ExtractIndex {
-            generation,
-            epoch: model.epoch(),
-            entries,
-            len: out.len(),
-            unique,
-        });
+        index.generation = index.generation.wrapping_add(1).max(1);
+        index.epoch = model.epoch();
+        index.len = out.len();
+        index.unique = unique;
         model.paint.borrow_mut().clear_marks();
-        out
     }
 
     /// The generation of the last full [`Self::extract`], which [`Self::extract_patched`] patches.
     pub fn extract_generation(&self) -> u64 {
-        self.model_ref()
-            .extract_index
-            .borrow()
-            .as_ref()
-            .map_or(0, |i| i.generation)
+        self.model_ref().extract_index.borrow().generation
     }
 
     /// The count of paint-only writes ([`super::model::ModelCell::paint_mut`]), beside
@@ -109,15 +105,32 @@ impl UiScript {
     /// the targets a paint-only write marked re-extracted. `None` when the walk must run: any
     /// other write since, too many marks, or a target whose entry count moved.
     pub fn extract_patched(&self, prev: &[ExtractedQuad]) -> Option<Vec<ExtractedQuad>> {
+        let mut out = Vec::new();
+        self.extract_patched_into(prev, &mut out).then_some(out)
+    }
+
+    /// [`Self::extract_patched`] writing into a caller-reused buffer; returns `true` on success.
+    pub fn extract_patched_into(
+        &self,
+        prev: &[ExtractedQuad],
+        out: &mut Vec<ExtractedQuad>,
+    ) -> bool {
         let model = self.model_ref();
         let index = model.extract_index.borrow();
-        let index = index.as_ref()?;
-        if !index.unique || index.epoch != model.epoch() || index.len != prev.len() {
-            return None;
+        if index.generation == 0
+            || !index.unique
+            || index.epoch != model.epoch()
+            || index.len != prev.len()
+        {
+            return false;
         }
-        let marks = model.paint.borrow_mut().take_marks()?;
-        let scroll_sources = scroll_clip_sources(&model);
-        let mut out = prev.to_vec();
+        let Some(marks) = model.paint.borrow_mut().take_marks() else {
+            return false;
+        };
+        let mut clips = model.scroll_clips.borrow_mut();
+        clips.prepare(&model);
+        out.clear();
+        out.extend_from_slice(prev);
         let mut seen: HandleSet<ZTarget> = HandleSet::default();
         let mut fresh = Vec::new();
         for target in marks {
@@ -125,17 +138,17 @@ impl UiScript {
                 continue;
             }
             // Not in the last walk's list: not visible, which a paint write cannot change.
-            let Some(&(start, len, zkey)) = index.entries.get(&target) else {
+            let Some((start, len, zkey)) = index.get(target) else {
                 continue;
             };
             fresh.clear();
-            extract_one(&model, &scroll_sources, target, zkey, &mut fresh);
+            extract_one(&model, &mut clips, target, zkey, &mut fresh);
             if fresh.len() != len as usize {
-                return None;
+                return false;
             }
             out[start as usize..(start + len) as usize].clone_from_slice(&fresh);
         }
-        Some(out)
+        true
     }
 }
 
@@ -143,17 +156,18 @@ impl UiScript {
 /// [`UiScript::extract`], shared with the patch walk.
 fn extract_one(
     model: &super::model::Model,
-    scroll_sources: &HandleMap<FrameHandle, Rect>,
+    clips: &mut ScrollClipCache,
     target: ZTarget,
     zkey: order::ZKey,
     out: &mut Vec<ExtractedQuad>,
 ) {
+    static DEFAULT_REGION: std::sync::OnceLock<RegionData> = std::sync::OnceLock::new();
     let (rect, alpha, content, clip, scale) = match target {
         ZTarget::Frame(fh) => {
             let frame = model.arena.frame(fh);
             let alpha = frame.map(|f| f.effective_alpha).unwrap_or(1.0);
             let scale = frame.map(|f| f.effective_scale).unwrap_or(1.0);
-            let clip = effective_clip(model, scroll_sources, fh);
+            let clip = clips.clip_of(model, fh);
             let content = match frame.map(|f| &f.kind_state) {
                 Some(crate::widget::KindState::Minimap(m)) => QuadContent::Minimap {
                     // A cleared player texture draws nothing at any size.
@@ -214,7 +228,7 @@ fn extract_one(
                     return;
                 }
             }
-            let clip = owner.and_then(|o| effective_clip(model, scroll_sources, o));
+            let clip = owner.and_then(|o| clips.clip_of(model, o));
             let mut rect = owner.and_then(|o| model.resolved.get(&o).copied());
             // A StatusBar's fill has no anchors: `bar_fill_rect` places it.
             let mut bar_fill: Option<&crate::widget::StatusBarState> = None;
@@ -336,7 +350,8 @@ fn extract_one(
                 });
                 return;
             }
-            let mut data = data_ref.cloned().unwrap_or_default();
+            // Borrow `RegionData` directly without cloning `anchors`, `font_object`, or unused strings.
+            let data = data_ref.unwrap_or_else(|| DEFAULT_REGION.get_or_init(RegionData::default));
             // Owner's effective alpha; a Texture or FontString keeps its own alpha in
             // `vertex_color[3]` (`0x48c3e0`, `0x48d030`).
             let alpha = owner_frame.map(|f| f.effective_alpha).unwrap_or(1.0);
@@ -344,14 +359,15 @@ fn extract_one(
             // or `region::implicit_creation_anchor`) and a failed resolve latches unresolvable, so
             // an unanchored Lua region draws nowhere, as in the reference. The bar fill and thumbs
             // keep their fraction geometry.
+            let mut tex_coords = data.tex_coords;
             if let Some(sb) = bar_fill {
-                data.tex_coords = Some(bar_fill_uv(data.tex_coords, sb));
+                tex_coords = Some(bar_fill_uv(tex_coords, sb));
             }
             if bar_fill.is_none() && !thumb_fill && !color_thumb {
                 rect = model.region_resolved.get(&rh).copied();
             }
             if data.tile != (false, false) {
-                data.tex_coords = tile_uv(model, &data, rect);
+                tex_coords = tile_uv(model, data, tex_coords, rect);
             }
             // An animation's translation moves the drawn quad only, not the layout rect.
             if let (Some(r), Some(&(dx, dy))) = (rect.as_mut(), model.anims.offsets.get(&rh)) {
@@ -376,15 +392,15 @@ fn extract_one(
             {
                 art
             } else if is_text {
-                let wrap = model.text_wrap(&data);
+                let wrap = model.text_wrap(data);
                 QuadContent::Text {
-                    text: data.text,
+                    text: data.text.clone(),
                     color: data.vertex_color,
                     // The gx translator's answer, not the getter's: a cleared axis draws
                     // CENTER/MIDDLE, where `GetJustifyH` says "UNKNOWN".
                     justify_h: data.justify.paint_h(),
                     justify_v: data.justify.paint_v(),
-                    font: data.font_path,
+                    font: data.font_path.clone(),
                     font_height: data.font_height,
                     text_height: data.text_height,
                     spacing: data.font_spacing,
@@ -403,17 +419,17 @@ fn extract_one(
                 let has_path = data.texture.is_some();
                 let has_texture = has_path || fill.is_some();
                 QuadContent::Texture {
-                    path: data.texture,
+                    path: data.texture.clone(),
                     color: has_texture
                         .then(|| texture_color(fill, data.vertex_color))
                         .flatten(),
                     // The renderer acts on ADD only: the other four `alphaMode` values
                     // answer `GetBlendMode` but draw as straight alpha.
                     additive: data.blend == crate::script::BlendMode::Add,
-                    tex_coords: data.tex_coords,
+                    tex_coords,
                     wrap: data.wrap,
                     circular: data.circular,
-                    portrait_unit: data.portrait_unit,
+                    portrait_unit: data.portrait_unit.clone(),
                     rotation: data.rotation,
                     // Real art only: a solid here is a tint on a white texel, where the
                     // reference's is a texel block it would grey. No stock caller
@@ -500,9 +516,9 @@ fn bar_fill_rect(r: Rect, sb: &crate::widget::StatusBarState) -> Rect {
 fn tile_uv(
     model: &super::Model,
     data: &super::RegionData,
+    base: Option<TexCoords>,
     rect: Option<Rect>,
 ) -> Option<TexCoords> {
-    let base = data.tex_coords;
     let (Some(rect), Some(path)) = (rect, data.texture.as_deref()) else {
         return base;
     };

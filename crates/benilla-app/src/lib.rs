@@ -546,6 +546,18 @@ fn launch(build: BuildId, extend: Option<Extension<'_>>) -> AppExit {
             eprintln!("executor: no render app — ExtractSchedule flip NOT applied");
         }
     }
+    // Opt-in experiment (`WOW_ST_RENDER=1`) to run the `Render` schedule single-threaded on its
+    // dedicated render thread instead of bouncing tiny systems across `Compute Task Pool` (useful
+    // on Android with `WOW_COMPUTE_THREADS=1`). Off by default because macOS `create_surfaces`
+    // routes non-Send work through the multi-threaded executor.
+    if std::env::var_os("WOW_ST_RENDER").is_some_and(|v| v != "0") {
+        if let Some(render_app) = app.get_sub_app_mut(bevy::render::RenderApp) {
+            render_app.edit_schedule(bevy::render::Render, |s| {
+                s.set_executor_kind(bevy::ecs::schedule::ExecutorKind::SingleThreaded);
+            });
+            println!("executor: Render -> single-threaded (WOW_ST_RENDER=1)");
+        }
+    }
 
     // A crate on top of benilla adds its plugins here ([`run_with`]).
     if let Some(extend) = extend {

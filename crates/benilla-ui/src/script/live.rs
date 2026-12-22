@@ -2757,6 +2757,11 @@ pub trait CombatRead {
     fn unit_aura_slots(&self, guid: u64, ui_now: f64) -> Option<Option<super::UnitAuraSlots>>;
     fn threat_list(&self, mob: u64) -> Option<super::ThreatList>;
     fn threat_situation(&self, guid: u64) -> u8;
+    fn server_unix_time(&self) -> Option<f64>;
+    fn world_state(&self, id: u32) -> Option<i32>;
+    /// Indices in `rows` whose player quest-log slot currently carries an active, non-failed,
+    /// non-expired timer; `None` if no player object is available (caller falls back).
+    fn timed_quest_rows(&self, rows: &[super::QuestLogRow]) -> Option<Vec<usize>>;
 }
 
 /// `f` over the host's lightweight combat read view, or `None` when no host combat reader is lent

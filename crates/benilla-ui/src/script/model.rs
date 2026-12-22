@@ -2125,7 +2125,9 @@ pub(crate) struct ModelCell {
     /// Paint-only writes, which leave `epoch` standing: the targets they touched.
     pub(crate) paint: std::cell::RefCell<PaintMarks>,
     /// The last full extract's per-target entry ranges ([`ExtractIndex`]).
-    pub(crate) extract_index: std::cell::RefCell<Option<ExtractIndex>>,
+    pub(crate) extract_index: std::cell::RefCell<ExtractIndex>,
+    /// Reusable dense ScrollFrame clip cache for [`super::UiScript::extract`].
+    pub(crate) scroll_clips: std::cell::RefCell<super::clip::ScrollClipCache>,
 }
 
 /// The most marks one patch walk takes; past it the extract walks in full.
@@ -2155,17 +2157,101 @@ impl PaintMarks {
     }
 }
 
+/// One target's stamped span in the dense [`ExtractIndex`] slot array.
+#[derive(Clone, Copy)]
+pub(crate) struct ExtractSpan {
+    pub(crate) stamp: u64,
+    pub(crate) handle_gen: u32,
+    pub(crate) start: u32,
+    pub(crate) len: u32,
+    pub(crate) zkey: crate::order::ZKey,
+}
+
+impl Default for ExtractSpan {
+    fn default() -> Self {
+        Self {
+            stamp: 0,
+            handle_gen: 0,
+            start: 0,
+            len: 0,
+            zkey: crate::order::ZKey::frame(crate::order::Strata::World, 0, 0),
+        }
+    }
+}
+
 /// Where each draw target's entries sit in the last full extract, under the mutation count it was
-/// walked at, so a paint-only frame re-extracts a few targets into that list.
+/// walked at, so a paint-only frame re-extracts a few targets into that list. Stored in reused
+/// generation-stamped dense slot arrays indexed by handle slot, avoiding per-frame `HandleMap`
+/// allocation and hashing.
+#[derive(Default)]
 pub(crate) struct ExtractIndex {
     pub(crate) generation: u64,
     pub(crate) epoch: u64,
-    /// Target → (first entry, entry count, its draw key).
-    pub(crate) entries:
-        crate::widget::HandleMap<crate::order::ZTarget, (u32, u32, crate::order::ZKey)>,
+    pub(crate) stamp: u64,
+    pub(crate) frames: Vec<ExtractSpan>,
+    pub(crate) regions: Vec<ExtractSpan>,
     pub(crate) len: usize,
     /// No target appeared twice, so each has one range.
     pub(crate) unique: bool,
+}
+
+impl ExtractIndex {
+    pub(crate) fn begin(&mut self, frame_cap: usize, region_cap: usize) -> u64 {
+        self.stamp = self.stamp.wrapping_add(1);
+        if self.stamp == 0 {
+            self.frames.clear();
+            self.regions.clear();
+            self.stamp = 1;
+        }
+        if self.frames.len() < frame_cap {
+            self.frames.resize(frame_cap, ExtractSpan::default());
+        }
+        if self.regions.len() < region_cap {
+            self.regions.resize(region_cap, ExtractSpan::default());
+        }
+        self.stamp
+    }
+
+    #[inline]
+    pub(crate) fn record(
+        &mut self,
+        stamp: u64,
+        target: crate::order::ZTarget,
+        start: u32,
+        len: u32,
+        zkey: crate::order::ZKey,
+    ) -> bool {
+        let (slot, handle_gen) = match target {
+            crate::order::ZTarget::Frame(fh) => (&mut self.frames[fh.index() as usize], fh.generation()),
+            crate::order::ZTarget::Region(rh) => {
+                (&mut self.regions[rh.index() as usize], rh.generation())
+            }
+        };
+        let was_fresh = slot.stamp != stamp || slot.handle_gen != handle_gen;
+        *slot = ExtractSpan {
+            stamp,
+            handle_gen,
+            start,
+            len,
+            zkey,
+        };
+        was_fresh
+    }
+
+    #[inline]
+    pub(crate) fn get(&self, target: crate::order::ZTarget) -> Option<(u32, u32, crate::order::ZKey)> {
+        if self.generation == 0 {
+            return None;
+        }
+        let (slot, handle_gen) = match target {
+            crate::order::ZTarget::Frame(fh) => (self.frames.get(fh.index() as usize)?, fh.generation()),
+            crate::order::ZTarget::Region(rh) => {
+                (self.regions.get(rh.index() as usize)?, rh.generation())
+            }
+        };
+        (slot.stamp == self.stamp && slot.handle_gen == handle_gen)
+            .then_some((slot.start, slot.len, slot.zkey))
+    }
 }
 
 impl ModelCell {
@@ -2175,6 +2261,7 @@ impl ModelCell {
             epoch: 1,
             paint: Default::default(),
             extract_index: Default::default(),
+            scroll_clips: Default::default(),
         }
     }
 

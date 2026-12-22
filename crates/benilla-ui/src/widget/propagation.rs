@@ -51,6 +51,7 @@ impl WidgetArena {
         self.frame_mut(h).unwrap().effective_visible = visible;
         self.sync_glance(h);
         self.note_visibility_change();
+        self.bump_order_epoch();
         if !visible {
             // Unlinked from its level list; a show's link counts in `resequence_to_tail`.
             self.link_epoch = self.link_epoch.wrapping_add(1);
@@ -414,6 +415,7 @@ impl WidgetArena {
             .expect("live new owner")
             .regions
             .push(rh);
+        self.bump_order_epoch();
         true
     }
 
@@ -423,6 +425,7 @@ impl WidgetArena {
     pub fn set_mouse_enabled(&mut self, h: FrameHandle, enabled: bool) {
         if let Some(f) = self.frame_mut(h) {
             f.mouse_enabled = enabled;
+            self.glances[h.index as usize].mouse_enabled = enabled;
         }
     }
 
@@ -442,15 +445,18 @@ impl WidgetArena {
     pub fn set_mouse_wheel_enabled(&mut self, h: FrameHandle, enabled: bool) {
         if let Some(f) = self.frame_mut(h) {
             f.mouse_wheel_enabled = enabled;
+            self.glances[h.index as usize].mouse_wheel_enabled = enabled;
         }
     }
 
+    #[inline]
     pub fn is_mouse_wheel_enabled(&self, h: FrameHandle) -> bool {
-        self.frame(h).is_some_and(|f| f.mouse_wheel_enabled)
+        self.glance(h).is_some_and(|g| g.mouse_wheel_enabled)
     }
 
+    #[inline]
     pub fn is_mouse_enabled(&self, h: FrameHandle) -> bool {
-        self.frame(h).map(|f| f.mouse_enabled).unwrap_or(false)
+        self.glance(h).is_some_and(|g| g.mouse_enabled)
     }
 
     /// `SetClampedToScreen`.

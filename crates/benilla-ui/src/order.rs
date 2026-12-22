@@ -291,11 +291,18 @@ pub enum ZTarget {
 /// The sorted draw list, shared so an unchanged frame hands out the same one.
 pub type DrawList = std::sync::Arc<[(ZTarget, ZKey)]>;
 
-/// [`traversal`]'s memo: the last walk, in arena order, and the sorted list built from it.
+/// [`traversal`]'s memo: the last `order_epoch`, the sorted draw list, and the lazily derived
+/// hit-test frame order (`walk_order` with all regions stripped).
 #[derive(Default, Debug)]
-pub struct OrderCache(std::cell::RefCell<Option<OrderMemo>>);
+pub struct OrderCache(std::cell::RefCell<OrderCacheInner>);
 
-type OrderMemo = (Vec<(ZTarget, ZKey)>, DrawList);
+#[derive(Default, Debug)]
+struct OrderCacheInner {
+    order_epoch: u64,
+    list: Option<DrawList>,
+    hit_frames: Option<std::sync::Arc<[FrameHandle]>>,
+    scratch: Vec<(ZTarget, ZKey)>,
+}
 
 /// Every `(target, key)` of the draw list, in arena order.
 fn walk(arena: &WidgetArena, mut f: impl FnMut(ZTarget, ZKey)) {
@@ -331,33 +338,47 @@ fn walk(arena: &WidgetArena, mut f: impl FnMut(ZTarget, ZKey)) {
 /// effective-visible frames contribute, as the client skips a hidden frame's whole subtree. Every
 /// region of such a frame is listed; hidden ones (`region+0xc4`) are dropped by
 /// [`UiScript::extract`](crate::script::UiScript::extract), and where the client skips them at draw
-/// time is untraced. An unchanged walk returns the last list.
+/// time is untraced. Returns the cached `DrawList` in O(1) whenever `arena.order_epoch()` is
+/// unchanged.
 pub fn traversal(arena: &WidgetArena) -> DrawList {
+    let epoch = arena.order_epoch();
     let mut cache = arena.order_cache.0.borrow_mut();
-    // An exact compare with the last walk, not a hash: a collision would draw in a wrong order.
-    let (mut walked, last) = match cache.take() {
-        Some((prev, list)) => {
-            let mut scratch = Vec::with_capacity(prev.len());
-            walk(arena, |t, k| scratch.push((t, k)));
-            if scratch == prev {
-                *cache = Some((prev, list.clone()));
-                return list;
-            }
-            (scratch, Some(prev))
+    if cache.order_epoch == epoch {
+        if let Some(list) = &cache.list {
+            return list.clone();
         }
-        None => {
-            let mut scratch = Vec::new();
-            walk(arena, |t, k| scratch.push((t, k)));
-            (scratch, None)
-        }
-    };
-    drop(last);
-    let mut out = walked.clone();
-    out.sort_by_key(|&(_, k)| k);
-    let list: DrawList = out.into();
-    walked.shrink_to_fit();
-    *cache = Some((walked, list.clone()));
+    }
+    cache.scratch.clear();
+    walk(arena, |t, k| cache.scratch.push((t, k)));
+    cache.scratch.sort_unstable_by_key(|&(_, k)| k);
+    let list: DrawList = cache.scratch.as_slice().into();
+    cache.order_epoch = epoch;
+    cache.list = Some(list.clone());
+    cache.hit_frames = None;
     list
+}
+
+/// Every effective-visible frame in [`walk_order`] (high-to-low strata/level plane, earlier-linked
+/// first within a plane), cached alongside [`traversal`] so hit-tests skip all Region entries.
+pub fn hit_test_frames(arena: &WidgetArena) -> std::sync::Arc<[FrameHandle]> {
+    let epoch = arena.order_epoch();
+    let mut cache = arena.order_cache.0.borrow_mut();
+    if cache.order_epoch == epoch {
+        if let Some(frames) = &cache.hit_frames {
+            return frames.clone();
+        }
+    } else {
+        cache.scratch.clear();
+        walk(arena, |t, k| cache.scratch.push((t, k)));
+        cache.scratch.sort_unstable_by_key(|&(_, k)| k);
+        cache.order_epoch = epoch;
+        cache.list = Some(cache.scratch.as_slice().into());
+        cache.hit_frames = None;
+    }
+    let list = cache.list.as_ref().expect("populated above");
+    let frames: std::sync::Arc<[FrameHandle]> = walk_order(list).collect();
+    cache.hit_frames = Some(frames.clone());
+    frames
 }
 
 // ── Hit-testing: the mouse-focus capture walk ────────────────────────────────────────────────

@@ -484,6 +484,7 @@ pub struct MobileHudSnapshot {
     drs_ema_ms: f32,
     drs_last_frame: Option<Instant>,
     drs_last_adjust: Option<Instant>,
+    drs_stable_streak: u8,
 }
 
 impl Default for MobileHudSnapshot {
@@ -529,6 +530,7 @@ impl Default for MobileHudSnapshot {
             drs_ema_ms: 16.6,
             drs_last_frame: None,
             drs_last_adjust: None,
+            drs_stable_streak: 0,
         }
     }
 }
@@ -4020,6 +4022,7 @@ fn apply_mobile_graphics_settings(world: &mut World, s: MobileSettings) {
     if let Some(mut snap) = world.get_resource_mut::<MobileHudSnapshot>() {
         snap.drs_active_scale = s.gfx_render_scale;
         snap.drs_last_adjust = Some(Instant::now());
+        snap.drs_stable_streak = 0;
     }
     // 3.3.5a 的 groundEffectDensity 校验拒绝 < 16，直接按档位同步 ClutterConfig.density，
     // 确保在「关 ↔ 中 ↔ 高」之间反复切换时每次都能立即触发 rescatter_clutter 热生效。
@@ -4058,8 +4061,9 @@ fn step_dynamic_resolution_scale(world: &mut World, now: Instant) {
             return;
         };
         if let Some(prev) = snap.drs_last_frame.replace(now) {
-            let dt_ms = (now.duration_since(prev).as_secs_f32() * 1000.0).clamp(4.0, 100.0);
-            snap.drs_ema_ms = snap.drs_ema_ms * 0.90 + dt_ms * 0.10;
+            // Clamp single-frame loading spikes so one asset hitch does not permanently tank scale.
+            let dt_ms = (now.duration_since(prev).as_secs_f32() * 1000.0).clamp(4.0, 50.0);
+            snap.drs_ema_ms = snap.drs_ema_ms * 0.93 + dt_ms * 0.07;
         }
         if !snap.settings.gfx_drs {
             return;
@@ -4078,11 +4082,21 @@ fn step_dynamic_resolution_scale(world: &mut World, now: Instant) {
         };
         let target_ms = 1000.0 / target_fps.max(30.0);
         let cur = snap.drs_active_scale.clamp(0.50, ceiling);
-        let wanted = if snap.drs_ema_ms > target_ms * 1.18 {
+        let wanted = if snap.drs_ema_ms > target_ms * 1.25 {
+            snap.drs_stable_streak = 0;
             (cur - 0.05).max(0.50)
-        } else if snap.drs_ema_ms < target_ms * 0.84 && cur < ceiling - 0.005 {
-            (cur + 0.05).min(ceiling)
+        } else if snap.drs_ema_ms <= target_ms * 1.03 && cur < ceiling - 0.005 {
+            // Require two consecutive healthy intervals (3 s) before stepping back up so 60 Hz
+            // VSync (~16.6 ms) reliably recovers crisp scale without oscillating.
+            snap.drs_stable_streak = snap.drs_stable_streak.saturating_add(1);
+            if snap.drs_stable_streak >= 2 {
+                snap.drs_stable_streak = 0;
+                (cur + 0.05).min(ceiling)
+            } else {
+                cur
+            }
         } else {
+            snap.drs_stable_streak = 0;
             cur
         };
         let wanted = (wanted * 20.0).round() / 20.0;
