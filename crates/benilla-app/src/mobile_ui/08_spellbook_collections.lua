@@ -93,6 +93,10 @@ local function findVisibleSpellbookPanel()
   if stockBook and stockBook:IsShown() and (not stockBook.GetAlpha or stockBook:GetAlpha() > 0.05) then
     return { frame = stockBook, kind = "stock", soft = false }
   end
+  local macroFrame = _G.AnillaMacroFrame
+  if macroFrame and macroFrame:IsShown() and (not macroFrame.GetAlpha or macroFrame:GetAlpha() > 0.05) then
+    return { frame = macroFrame, kind = "anilla", soft = false }
+  end
   return nil
 end
 

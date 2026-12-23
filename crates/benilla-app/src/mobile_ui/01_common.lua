@@ -1018,6 +1018,7 @@ local STOCK_MODAL_NAMES = {
   "WorldMapFrame", "MerchantFrame", "BankFrame", "GuildBankFrame",
   "GossipFrame", "QuestFrame", "InspectFrame", "DressUpFrame",
   "MacroFrame", "GameMenuFrame", "KeyBindingFrame",
+  "TaxiFrame", "TradeFrame", "ItemSocketingFrame", "WorldStateScoreFrame",
   "DragonUI_SpellbookFrame", "DragonUI_BagsterFrame1", "DragonUI_BagsterFrame2",
   "DragonUICollectionsFrame", "DragonUI_TalentFrame", "DragonUI_ProfessionsFrame",
 }

@@ -2533,7 +2533,9 @@ if not ANILLA_MOBILE_BOOTED then
           if fn then fn(TalentMicroButton) end
         end
       elseif idx == 3 then
-        if ToggleAchievementFrame then
+        if AnillaUI and AnillaUI.ToggleAchievements then
+          AnillaUI.ToggleAchievements()
+        elseif ToggleAchievementFrame then
           ToggleAchievementFrame()
         elseif AchievementMicroButton and AchievementMicroButton.GetScript then
           local fn = AchievementMicroButton:GetScript("OnClick")
@@ -2576,7 +2578,9 @@ if not ANILLA_MOBILE_BOOTED then
           end
         end
       elseif idx == 6 then
-        if ToggleFriendsFrame then
+        if AnillaUI and AnillaUI.ToggleSocial then
+          AnillaUI.ToggleSocial(1)
+        elseif ToggleFriendsFrame then
           ToggleFriendsFrame(1)
         elseif ToggleFrame and FriendsFrame then
           ToggleFrame(FriendsFrame)
@@ -2588,6 +2592,8 @@ if not ANILLA_MOBILE_BOOTED then
           if UIErrorsFrame and UIErrorsFrame.AddMessage then
             UIErrorsFrame:AddMessage("需要达到 " .. minLvl .. " 级才能解锁 PvP 面板", 1.0, 0.82, 0.1)
           end
+        elseif AnillaUI and AnillaUI.TogglePvp then
+          AnillaUI.TogglePvp()
         elseif TogglePVPFrame then
           TogglePVPFrame()
         elseif ToggleCharacter then
@@ -2600,6 +2606,8 @@ if not ANILLA_MOBILE_BOOTED then
           if UIErrorsFrame and UIErrorsFrame.AddMessage then
             UIErrorsFrame:AddMessage("需要达到 " .. minLvl .. " 级才能解锁地下城查找器", 1.0, 0.82, 0.1)
           end
+        elseif AnillaUI and AnillaUI.ToggleLfd then
+          AnillaUI.ToggleLfd()
         elseif ToggleLFDParentFrame then
           ToggleLFDParentFrame()
         elseif ToggleFrame and LFDParentFrame then

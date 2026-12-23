@@ -17,6 +17,13 @@ pub(crate) const MOBILE_UI_MODULES: &[(&str, &str)] = &[
     ("08_spellbook_collections", include_str!("08_spellbook_collections.lua")),
     ("09_professions_trainer", include_str!("09_professions_trainer.lua")),
     ("10_auction_mail", include_str!("10_auction_mail.lua")),
+    // P2 组队、战场、社交、交易与宝石镶嵌面板（策略 C 双环境常驻）
+    ("12_lfg_pvp", include_str!("12_lfg_pvp.lua")),
+    ("13_social_guild_raid", include_str!("13_social_guild_raid.lua")),
+    ("14_trade_socketing", include_str!("14_trade_socketing.lua")),
+    // P3 飞行与大地图（策略 A 遇巨龙 UI 自动退让）+ 成就、宏编辑器与系统设置热区放大
+    ("15_taxi_worldmap", include_str!("15_taxi_worldmap.lua")),
+    ("16_achievement_macro_options", include_str!("16_achievement_macro_options.lua")),
 ];
 
 /// 内嵌新版羊皮纸背景贴图在 `WorldAssets::generated_sprite` 中的永久缓存键。

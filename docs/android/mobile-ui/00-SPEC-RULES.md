@@ -121,5 +121,8 @@
 | `09` | [09-PROFESSIONS-AND-TRAINER.md](./09-PROFESSIONS-AND-TRAINER.md) | `TradeSkillFrame` / `ClassTrainerFrame` | **P1** | 高（专业） / 极低（训练师） | `professions` 模块（精简版保留不裁） | **策略 A（专业有巨龙显巨龙）/ 策略 C（训练师）** |
 | `10` | [10-AUCTION-AND-MAIL.md](./10-AUCTION-AND-MAIL.md) | `AuctionFrame` / `MailFrame` | **P1** | 极低（拍卖） / 高（邮箱） | `mail.lua`（精简版保留不裁） | **策略 C（拍卖）/ 策略 A（邮箱有巨龙显巨龙）** |
 | `11` | [11-CHAT-ENHANCEMENT.md](./11-CHAT-ENHANCEMENT.md) | `ChatFrame1~7` / `ChatFrameEditBox` | **暂缓** | **无**（精简版已裁 `chatmods`） | 仅未裁剪版含 `chatmods.lua` | **暂缓（聊天界面后续整体重做）** |
-| `12` | `12-LFG-PVP-SOCIAL.md` | `LFDParentFrame` / `PVPParentFrame` / `WorldStateScoreFrame` / `FriendsFrame` / `GuildFrame` / `RaidFrame` | **P2** | **极低** | 仅 `darkmode.lua`、`autoaccept.lua` | **策略 C** |
-| `13` | `13-UTILITY-PANELS.md` | `TradeFrame` / `ItemSocketingFrame` / `TaxiFrame` / `MacroFrame` / `AchievementFrame` / `InterfaceOptionsFrame` | **P2** | 高（飞行） / 极低（其余） | `taxiframe.lua`、`darkmode.lua` | **策略 B（飞行）/ C** |
+| `12` | [12-LFG-AND-PVP.md](./12-LFG-AND-PVP.md) | `LFDParentFrame` / `LFRParentFrame` / `LFGDungeonReadyDialog` / `PVPParentFrame` / `WorldStateScoreFrame` | **P2** | **无~极低** | 仅 `darkmode.lua` | **策略 C（双环境常驻）** |
+| `13` | [13-SOCIAL-GUILD-RAID.md](./13-SOCIAL-GUILD-RAID.md) | `FriendsFrame`（好友/忽略/查询）/ `GuildFrame` / `RaidFrame` / `RaidInfoFrame` | **P2** | **无~极低** | `autoaccept.lua`（事件正交无冲突）、`darkmode.lua` | **策略 C（双环境常驻）** |
+| `14` | [14-TRADE-AND-SOCKETING.md](./14-TRADE-AND-SOCKETING.md) | `TradeFrame` / `ItemSocketingFrame` | **P2** | **极低** | 仅 `itemlevel.lua`（轻量安全钩子）、`darkmode.lua` | **策略 C（双环境常驻）** |
+| `15` | [15-TAXI-AND-WORLDMAP.md](./15-TAXI-AND-WORLDMAP.md) | `TaxiFrame` / `WorldMapFrame` | **P3** | **极高** | `worldmap`（`ec4715c` 已恢复保留）、`taxiframe.lua`（精简版保留 4x 高清图） | **策略 A（大地图与飞行：有巨龙显巨龙，无巨龙用原生增强）** |
+| `16` | [16-ACHIEVEMENT-MACRO-OPTIONS.md](./16-ACHIEVEMENT-MACRO-OPTIONS.md) | `AchievementFrame` / `MacroFrame` / `InterfaceOptionsFrame` / `VideoOptionsFrame` / `AudioOptionsFrame` | **P3** | **无~极低** | 仅 `objectivetracker.lua`（兼容成就跳转）、`darkmode.lua` | **策略 C（双环境常驻）** |
