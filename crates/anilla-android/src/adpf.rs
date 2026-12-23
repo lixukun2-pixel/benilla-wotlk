@@ -18,6 +18,11 @@ const SESSION_INIT_DELAY_FRAMES: u32 = 30;
 #[cfg(target_os = "android")]
 const TARGET_HEADROOM_NS: i64 = 500_000;
 
+/// 稳态下（帧耗时远低于目标预算）合并上报的帧数窗口，减少 120 FPS 下高频 JNI + Binder IPC 开销；
+/// 一旦出现接近或超过预算的慢帧则立刻上报，确保提频响应零延迟。
+#[cfg(target_os = "android")]
+const STEADY_REPORT_STRIDE: u8 = 4;
+
 pub(crate) struct AdpfPlugin;
 
 impl Plugin for AdpfPlugin {
@@ -42,6 +47,10 @@ struct AdpfState {
     frame_start: Option<std::time::Instant>,
     #[cfg(target_os = "android")]
     last_target_ns: i64,
+    #[cfg(target_os = "android")]
+    steady_accum_frames: u8,
+    #[cfg(target_os = "android")]
+    steady_peak_ns: i64,
 }
 
 impl Default for AdpfState {
@@ -59,6 +68,10 @@ impl Default for AdpfState {
             frame_start: None,
             #[cfg(target_os = "android")]
             last_target_ns: 16_166_666,
+            #[cfg(target_os = "android")]
+            steady_accum_frames: 0,
+            #[cfg(target_os = "android")]
+            steady_peak_ns: 0,
         }
     }
 }
@@ -75,6 +88,8 @@ fn mark_frame_start(
                 AppLifecycle::WillSuspend | AppLifecycle::Suspended => {
                     state.suspended = true;
                     state.frame_start = None;
+                    state.steady_accum_frames = 0;
+                    state.steady_peak_ns = 0;
                 }
                 AppLifecycle::Running | AppLifecycle::WillResume => {
                     state.suspended = false;
@@ -134,7 +149,15 @@ fn report_frame_work(
             // 仅上报有效工作时长（钳位至 [0.5ms, 250ms]，过滤切后台/加载屏异常尖峰）。
             let raw_ns = start.elapsed().as_nanos().min(250_000_000) as i64;
             if raw_ns >= 500_000 {
-                jni_report_adpf_work(raw_ns);
+                let near_budget = raw_ns >= (target_ns * 85) / 100;
+                state.steady_peak_ns = state.steady_peak_ns.max(raw_ns);
+                state.steady_accum_frames = state.steady_accum_frames.saturating_add(1);
+                if near_budget || state.steady_accum_frames >= STEADY_REPORT_STRIDE {
+                    let report_ns = state.steady_peak_ns;
+                    state.steady_accum_frames = 0;
+                    state.steady_peak_ns = 0;
+                    jni_report_adpf_work(report_ns);
+                }
             }
         }
     }

@@ -209,13 +209,15 @@ fn apply_mobile_defaults() {
     set_env_default("WOW_DISTANT_RIG_LOD", "1");
     set_env_default("WOW_TEX_MAX_DIM", "512");
     // On Android mobile SoCs, dispatching hundreds of tiny Bevy ECS systems across worker threads
-    // wastes ~13–15% of `android_main` and ~8–11% of worker CPU in futex wakeups. Defaulting
-    // `PostUpdate` and `IdleWork(Movement)` to single-threaded with a 1-thread compute pool
-    // measured +25–35% combat FPS and -61% main-thread syscall time on Xiaomi 14 (without Game
-    // Turbo), while still allowing overrides via `android-env.txt`.
+    // wastes ~13–15% of `android_main` and ~11–19% of `Compute Task Pool` CPU in futex wakeups.
+    // Defaulting `PostUpdate`, `IdleWork(Movement)`, and `Render` to single-threaded with a
+    // 1-thread compute pool measured 82 -> 113–121 FPS, -86% Compute Task Pool CPU, -41% kernel
+    // sys time, and -1.1–1.4 W power draw on Xiaomi 14 (Vulkan), while still allowing overrides
+    // via `android-env.txt` (e.g. `WOW_ST_RENDER=0`).
     set_env_default("WOW_COMPUTE_THREADS", "1");
     set_env_default("WOW_ST_POSTUPDATE", "1");
     set_env_default("WOW_ST_MOVEMENT", "1");
+    set_env_default("WOW_ST_RENDER", "1");
 }
 
 #[cfg(target_os = "android")]
