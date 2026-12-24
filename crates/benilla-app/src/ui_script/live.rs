@@ -4368,6 +4368,38 @@ fn take_live_state(world: &mut World) -> Box<SystemState<LiveView<'static, 'stat
     Box::new(SystemState::new(world))
 }
 
+/// Read-only action-bar resources fetched by [`CombatReadView`].
+#[derive(SystemParam)]
+struct CombatBarExtra<'w> {
+    usable: Option<Res<'w, crate::ui_action::usable_cache::UsableCaches>>,
+    pages: Option<Res<'w, crate::ui_action::TempActionBar>>,
+    slots: Option<Res<'w, crate::ui_action::ActionSlots>>,
+}
+
+/// Read-only raid/combat resources fetched by [`CombatReadView`] so hot Lua verbs (`UnitAura`,
+/// `UnitCastingInfo`, `UnitPowerType`, `UnitInRange`, `HasFullControl`, `UnitInRaid`,
+/// `GetRaidTargetIndex`, `IsUsableAction`, `HasAction`) never fall through to 150-subsystem
+/// [`LiveView`].
+#[derive(SystemParam)]
+struct CombatExtra<'w, 's> {
+    pet_bar: Option<Res<'w, crate::ui_pet::PetBar>>,
+    actions: Option<Res<'w, crate::ui_action::PlayerActions>>,
+    book: Option<Res<'w, crate::ui_spellbook::SpellBook>>,
+    unit_casts: Option<Res<'w, crate::ui_cast::UnitCasts>>,
+    schools: Option<Res<'w, crate::ui_cast::InterruptSchools>>,
+    spells: Option<Res<'w, crate::ui_action::Spells>>,
+    go_templates: Option<Res<'w, crate::go_templates::GameObjectTemplates>>,
+    locks: Option<Res<'w, crate::go_templates::Locks>>,
+    control: Option<Res<'w, crate::net::ControlFlag>>,
+    combat_mode: Option<Res<'w, crate::auto_combat::CombatModeFlags>>,
+    group: Option<Res<'w, crate::ui_party::GroupState>>,
+    self_guid: Option<Res<'w, crate::net::SelfGuid>>,
+    me: Query<'w, 's, &'static crate::net::Guid, With<crate::net::SelfPlayer>>,
+    vehicles: Query<'w, 's, &'static crate::vehicle::Vehicle>,
+    vehicle_tables: Option<Res<'w, crate::vehicle::VehicleTables>>,
+    bar: CombatBarExtra<'w>,
+}
+
 /// Lightweight read-only combat view for hot `Unit*`, aura and threat queries.
 /// Avoids fetching ~150 unrelated `LiveView` subsystems on every combat API call.
 #[derive(SystemParam)]
@@ -4384,6 +4416,7 @@ pub(crate) struct CombatReadView<'w, 's> {
     unit_live: crate::ui_unit::held::UnitLive<'w, 's>,
     aura: crate::ui_aura::AuraLive<'w, 's>,
     threat: crate::ui_threat::ThreatLive<'w, 's>,
+    extra: CombatExtra<'w, 's>,
 }
 
 impl CombatReadView<'_, '_> {
@@ -4391,6 +4424,14 @@ impl CombatReadView<'_, '_> {
         let &entity = self.index.as_ref()?.0.get(&guid)?;
         let fields = &self.stores.get(entity).ok()?.0;
         fields.is_unit().then_some(fields)
+    }
+
+    fn active_group_guid(&self) -> Option<u64> {
+        self.extra
+            .self_guid
+            .as_deref()
+            .and_then(|s| s.0)
+            .or_else(|| self.extra.me.iter().next().map(|g| g.0))
     }
 }
 
@@ -4417,8 +4458,59 @@ impl CombatRead for CombatReadView<'_, '_> {
         self.unit_live.state(guid)
     }
 
+    fn unit_vitals(&self, guid: u64) -> Option<Option<benilla_ui::script::UnitVitals>> {
+        self.unit_live.vitals(guid)
+    }
+
     fn unit_name(&self, guid: u64) -> Option<Option<String>> {
         self.unit_live.name(guid)
+    }
+
+    fn unit_reach(&self, guid: u64) -> Option<Option<benilla_ui::script::UnitReach>> {
+        self.unit_live.reach(guid)
+    }
+
+    fn unit_cast(&self, guid: u64, channel: bool) -> Option<benilla_ui::script::UnitCast> {
+        let casts = self.extra.unit_casts.as_deref()?;
+        let schools = self.extra.schools.as_deref().copied().unwrap_or_default();
+        casts.live_cast(
+            guid,
+            channel,
+            self.extra.spells.as_deref(),
+            schools,
+            crate::ui_cast::LockTextSources {
+                index: self.index.as_deref(),
+                stores: &self.stores,
+                go_templates: self.extra.go_templates.as_deref(),
+                locks: self.extra.locks.as_deref(),
+            },
+        )
+    }
+
+    fn unit_power_display(
+        &self,
+        guid: u64,
+        slot: u32,
+        power_type: u8,
+    ) -> Option<Option<benilla_ui::script::PowerDisplayView>> {
+        let display = (|| {
+            let tables = self.extra.vehicle_tables.as_deref()?;
+            let &entity = self.index.as_ref()?.0.get(&guid)?;
+            let vehicle = self.extra.vehicles.get(entity).ok()?;
+            let rec = tables
+                .vehicle(vehicle.id)
+                .filter(|r| r.flags & 0x0010_0000 != 0)?;
+            let id = *rec.power_display_ids.get(slot as usize)?;
+            let row = self.extra.spells.as_deref()?.power_displays.get(id)?;
+            (row.actual_type == u32::from(power_type)).then(|| {
+                benilla_ui::script::PowerDisplayView {
+                    actual_type: row.actual_type,
+                    tag: row.tag.clone(),
+                    rgb: row.rgb,
+                }
+            })
+        })();
+        Some(display)
     }
 
     fn name_record(&self, guid: u64) -> Option<Option<benilla_ui::script::NameRecord>> {
@@ -4472,6 +4564,28 @@ impl CombatRead for CombatReadView<'_, '_> {
         Some(crate::ui_unit::tokens::follow(&units, guid, hops))
     }
 
+    fn find_unit_aura(
+        &self,
+        guid: u64,
+        ui_now: f64,
+        raid: bool,
+        pick: &mut dyn FnMut(&benilla_ui::script::AuraFacts<'_>) -> bool,
+    ) -> Option<Option<benilla_ui::script::AuraState>> {
+        let pet = self.extra.pet_bar.as_deref().map(|b| &b.spells);
+        let book = crate::ui_aura::AuraBook {
+            known: self.extra.actions.as_deref().map(|a| &a.spells),
+            dispel_types: self
+                .extra
+                .book
+                .as_deref()
+                .map_or(&[][..], |b| &b.dispel_types[..]),
+            steal_mask: self.extra.book.as_deref().map_or(0, |b| b.steal_mask),
+            pet: pet.map_or(0, |p| p.pet_guid),
+            pet_spells: pet.map_or(&[][..], |p| &p.spells[..]),
+        };
+        Some(self.aura.find(guid, ui_now, raid, book, pick))
+    }
+
     fn unit_aura_slots(
         &self,
         guid: u64,
@@ -4486,6 +4600,85 @@ impl CombatRead for CombatReadView<'_, '_> {
 
     fn threat_situation(&self, guid: u64) -> u8 {
         self.threat.situation(guid)
+    }
+
+    fn group_record_status(&self, guid: u64) -> Option<u16> {
+        let group = self.extra.group.as_deref()?;
+        group.is_member(guid).then_some(())?;
+        group.stats.get(&guid)?.status
+    }
+
+    fn group_cells(&self) -> Option<benilla_ui::script::GroupCells> {
+        let group = self.extra.group.as_deref()?;
+        Some(crate::ui_party::live::cells_for(
+            group,
+            self.active_group_guid(),
+        ))
+    }
+
+    fn group_membership(&self, guid: u64) -> Option<benilla_ui::script::GroupMembership> {
+        let group = self.extra.group.as_deref()?;
+        Some(crate::ui_party::live::membership_for(
+            group,
+            self.active_group_guid(),
+            guid,
+        ))
+    }
+
+    fn raid_targets(&self) -> Option<[u64; 8]> {
+        Some(self.extra.group.as_deref().map_or([0; 8], |g| g.raid_targets))
+    }
+
+    fn has_full_control(&self) -> bool {
+        let active = self.extra.self_guid.as_ref().and_then(|g| g.0);
+        let alive = active
+            .and_then(|p| self.unit_health(p))
+            .is_some_and(|h| h > 0);
+        if !alive {
+            return false;
+        }
+        let held = active
+            .zip(self.index.as_ref())
+            .is_some_and(|(me, index)| index.0.contains_key(&me));
+        let far_sight = held
+            && self
+                .extra
+                .combat_mode
+                .as_deref()
+                .is_some_and(|f| f.0 & crate::auto_combat::MODE_FAR_SIGHT != 0);
+        !far_sight && self.extra.control.as_ref().is_none_or(|c| c.0)
+    }
+
+    fn action_usable(&self, action: u32) -> Option<(bool, bool)> {
+        let caches = self.extra.bar.usable.as_deref()?;
+        let cell = action
+            .checked_sub(1)
+            .and_then(|slot| caches.slots.get(slot as usize));
+        Some(cell.map_or((false, false), |c| c.pair()))
+    }
+
+    fn temp_action_bar(&self) -> Option<u32> {
+        Some(self.extra.bar.pages.as_deref().map_or(0, |p| p.flags))
+    }
+
+    fn bonus_bar_offset(&self) -> Option<u8> {
+        Some(
+            self.extra
+                .bar
+                .pages
+                .as_deref()
+                .map_or(0, |p| p.bonus_offset),
+        )
+    }
+
+    fn action_word(&self, slot: u32) -> Option<u32> {
+        let bar = self.extra.bar.slots.as_deref()?;
+        Some(
+            u8::try_from(slot)
+                .ok()
+                .and_then(|s| bar.buttons.get(&s))
+                .map_or(0, |b| (u32::from(b.kind) << 24) | b.action),
+        )
     }
 
     fn server_unix_time(&self) -> Option<f64> {
@@ -4784,6 +4977,7 @@ pub(crate) fn flush_unique_signals(world: &mut World) {
     // The count taken at entry, its entries still queued while they fire, so a re-queue matches one in flight (`0x6143f0`); the count is zeroed after the loop, dropping what the handlers queued (`0x6147a3`).
     let Some(events) = world
         .get_non_send_resource::<UniqueSignals>()
+        .filter(|s| !s.queue.is_empty())
         .map(|s| s.queue.clone())
     else {
         return;

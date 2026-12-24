@@ -558,7 +558,7 @@ pub(crate) use types::{FontExplicit, MeasuredText, RegionData};
 pub use unit::{
     grey_band, level_reads_unknown, parse_unit_token, power_token, split_name, unit_is_grey,
     unknownobject, ComboBank, ComboBanks, Hop, Hops, HostBases, PlayerRecord, SelectionRequest,
-    UnitBase, UnitCounts, UnitGuids, UnitState, UnitTokenParse, PET_OF_ANYONE,
+    UnitBase, UnitCounts, UnitGuids, UnitState, UnitTokenParse, UnitVitals, PET_OF_ANYONE,
 };
 pub use vehicle::{
     AimRec, AimUnit, PowerDisplayView, VehicleIndicatorView, VehicleRead, VehicleRequest,

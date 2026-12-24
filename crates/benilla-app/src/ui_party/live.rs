@@ -17,6 +17,51 @@ use super::GroupState;
 use crate::names::NameCache;
 use crate::net::{Guid, GuidIndex, ObjectStore, SelfGuid, SelfPlayer};
 
+/// Scalar group cells built directly from [`GroupState`] and the active player guid.
+pub(crate) fn cells_for(group: &GroupState, self_guid: Option<u64>) -> GroupCells {
+    let mut party_count = 0;
+    let mut first_slot = 0;
+    let mut member_assignments = [0; 4];
+    for (i, m) in group.party_slots().enumerate() {
+        if i == 0 {
+            first_slot = m.guid;
+        }
+        if let Some(bits) = member_assignments.get_mut(i) {
+            *bits = super::feed::member_assignments(m.flags);
+        }
+        party_count += 1;
+    }
+    GroupCells {
+        party_count,
+        first_slot,
+        raid_count: raid_rows(group, self_guid).count(),
+        // The stored leader index plus one (`[0xacc6c4]`, `0x52c274`).
+        leader_index: group.leader_index,
+        leader_guid: group.party_leader(),
+        own_guid: self_guid.unwrap_or(0),
+        real_party_members: group.real_party_members,
+        real_raid_members: group.real_raid_members,
+        real_leader_guid: group.real_leader,
+        member_assignments,
+        opt_out_of_loot: group.opt_out_of_loot,
+    }
+}
+
+/// Group membership (party slot and raid row) for `guid`.
+pub(crate) fn membership_for(
+    group: &GroupState,
+    self_guid: Option<u64>,
+    guid: u64,
+) -> GroupMembership {
+    if guid == 0 {
+        return GroupMembership::default();
+    }
+    GroupMembership {
+        party_slot: group.party_slots().position(|m| m.guid == guid),
+        raid_row: raid_rows(group, self_guid).position(|g| g == guid),
+    }
+}
+
 /// The group state and what its rows resolve against.
 #[derive(SystemParam)]
 pub(crate) struct PartyLive<'w, 's> {
@@ -75,33 +120,7 @@ impl PartyLive<'_, '_> {
     /// The group's scalar cells at the call; no row is built.
     pub(crate) fn cells(&self) -> Option<GroupCells> {
         let group = self.group.as_deref()?;
-        let self_guid = self.active_guid();
-        let mut party_count = 0;
-        let mut first_slot = 0;
-        let mut member_assignments = [0; 4];
-        for (i, m) in group.party_slots().enumerate() {
-            if i == 0 {
-                first_slot = m.guid;
-            }
-            if let Some(bits) = member_assignments.get_mut(i) {
-                *bits = super::feed::member_assignments(m.flags);
-            }
-            party_count += 1;
-        }
-        Some(GroupCells {
-            party_count,
-            first_slot,
-            raid_count: raid_rows(group, self_guid).count(),
-            // The stored leader index plus one (`[0xacc6c4]`, `0x52c274`).
-            leader_index: group.leader_index,
-            leader_guid: group.party_leader(),
-            own_guid: self_guid.unwrap_or(0),
-            real_party_members: group.real_party_members,
-            real_raid_members: group.real_raid_members,
-            real_leader_guid: group.real_leader,
-            member_assignments,
-            opt_out_of_loot: group.opt_out_of_loot,
-        })
+        Some(cells_for(group, self.active_guid()))
     }
 
     /// The stored loot cells; before any list, party init's (`0x52d178`, `0x52d18e`).
@@ -146,13 +165,7 @@ impl PartyLive<'_, '_> {
     /// The guid's party slot and raid row; guid 0 is in neither (`0x60ca20`).
     pub(crate) fn membership(&self, guid: u64) -> Option<GroupMembership> {
         let group = self.group.as_deref()?;
-        if guid == 0 {
-            return Some(GroupMembership::default());
-        }
-        Some(GroupMembership {
-            party_slot: group.party_slots().position(|m| m.guid == guid),
-            raid_row: raid_rows(group, self.active_guid()).position(|g| g == guid),
-        })
+        Some(membership_for(group, self.active_guid(), guid))
     }
 
     /// The 0-based raid row, built alone (`0x573690`); outside a raid or past the count, none.

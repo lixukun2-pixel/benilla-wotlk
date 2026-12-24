@@ -273,24 +273,54 @@ fn in_rig_subtree(parents: &[i16], mut bone: usize, root: usize) -> bool {
     false
 }
 
-/// What the evaluator reads and writes per rig.
-pub(super) type RigInputs = (
-    &'static AnimationPlayer,
-    &'static ModelAnimations,
-    &'static mut RigPose,
-    Option<&'static mut KeyBoneAnims>,
-);
-
 /// Pose every live rig where `animate_targets` runs, after `advance_animations`.
-pub fn evaluate_rig_poses(time: Res<Time>, mut rigs: Query<RigInputs, Without<AnimParked>>) {
-    pose_rigs(Some(time.delta_secs()), &mut rigs);
-}
-
-/// The evaluator over `rigs`; `step` advances the key-bone clocks by that many seconds.
-fn pose_rigs<F: bevy::ecs::query::QueryFilter>(step: Option<f32>, rigs: &mut Query<RigInputs, F>) {
+#[allow(clippy::type_complexity)]
+pub fn evaluate_rig_poses(
+    time: Res<Time>,
+    cam: Query<&GlobalTransform, With<crate::view::WorldCamera>>,
+    roots: Query<&GlobalTransform>,
+    mut rigs: Query<
+        (
+            Entity,
+            &AnimationPlayer,
+            &ModelAnimations,
+            &mut RigPose,
+            Option<&mut KeyBoneAnims>,
+            Has<crate::rig_rider::RigRider>,
+        ),
+        Without<AnimParked>,
+    >,
+    mut frame_seq: Local<u64>,
+) {
+    *frame_seq = frame_seq.wrapping_add(1);
+    let step = Some(time.delta_secs());
+    let lod_cam = if super::compose::distant_rig_lod_enabled() {
+        cam.single().ok().map(|t| t.translation())
+    } else {
+        None
+    };
+    let rig_count = if lod_cam.is_some() {
+        rigs.iter().len()
+    } else {
+        0
+    };
+    let seq = *frame_seq;
     // Parallel: a rig reads shared clips and writes only its own pose.
     rigs.par_iter_mut()
-        .for_each(|(player, anims, mut rig, key_bones)| {
+        .for_each(|(holder, player, anims, mut rig, key_bones, is_rider)| {
+            if let Some(cam_pos) = lod_cam {
+                if !rig.pose_dirty && !is_rider && key_bones.is_none() {
+                    if let Ok(root_g) = roots.get(rig.joints_root) {
+                        let dist_sq = root_g.translation().distance_squared(cam_pos);
+                        let stride = super::compose::rig_lod_stride(dist_sq, rig_count);
+                        if stride > 1
+                            && seq.wrapping_add(u64::from(holder.index_u32())) % stride != 0
+                        {
+                            return;
+                        }
+                    }
+                }
+            }
             pose_one(step, player, anims, &mut rig, key_bones);
         });
 }

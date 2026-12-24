@@ -197,14 +197,16 @@ pub(super) fn truthy_nonzero(v: &Value) -> bool {
 /// Register the action globals.
 /// The temporary bar's owners `[0xc1e5a0]` at the call: the app's, or the stand-in.
 pub(crate) fn temp_action_bar(model: &Model) -> u32 {
-    super::live::read_live(|l| l.temp_action_bar())
+    super::live::read_combat(|c| c.temp_action_bar())
+        .or_else(|| super::live::read_live(|l| l.temp_action_bar()))
         .flatten()
         .unwrap_or_else(|| stand_in_pages(model).0)
 }
 
 /// The bonus offset `[0xc1e59c]` at the call (`0x5a7f20`): the app's, or the stand-in.
 pub(crate) fn bonus_bar_offset(model: &Model) -> u8 {
-    super::live::read_live(|l| l.bonus_bar_offset())
+    super::live::read_combat(|c| c.bonus_bar_offset())
+        .or_else(|| super::live::read_live(|l| l.bonus_bar_offset()))
         .flatten()
         .unwrap_or_else(|| stand_in_pages(model).1)
 }
@@ -535,8 +537,9 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
         "IsUsableAction",
         lua.create_function(|lua, action: u32| {
             // The bar's usable cache (`0x5a7e60`), which only its update sites write.
-            if let Some((usable, no_power)) =
-                super::read_live(|l| l.action_usable(action)).flatten()
+            if let Some((usable, no_power)) = super::read_combat(|c| c.action_usable(action))
+                .or_else(|| super::read_live(|l| l.action_usable(action)))
+                .flatten()
             {
                 let flag = |b: bool| if b { Value::Integer(1) } else { Value::Nil };
                 return Ok((flag(usable), flag(no_power)));

@@ -275,10 +275,28 @@ pub(super) fn compose_worlds_from(
 }
 
 /// 移动端远距骨骼动画降频开关（`$WOW_DISTANT_RIG_LOD=1`）：
-/// 距相机 >45 码的骨骼按 1/2 帧率（30Hz）、>90 码按 1/3 帧率（20Hz）刷新蒙皮矩阵，大幅减轻主城/团本 CPU 压力。
-fn distant_rig_lod_enabled() -> bool {
+/// 常规场景：距相机 >45 码按 1/2 帧率（30Hz）、>90 码按 1/3 帧率（20Hz）；
+/// 高密度团本/主城场景（活跃骨骼 >40）：>22 码按 1/2 帧率、>60 码按 1/3 帧率，
+/// 保证玩家自身、近战圈与骑手满帧 60Hz，并同步跳过 `evaluate_rig_poses` 与 `compose_rig_models`。
+pub(super) fn distant_rig_lod_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("WOW_DISTANT_RIG_LOD").as_deref() == Ok("1"))
+}
+
+#[inline]
+pub(super) fn rig_lod_stride(dist_sq: f32, rig_count: usize) -> u64 {
+    let (d2, d3) = if rig_count > 40 {
+        (22.0_f32 * 22.0, 60.0_f32 * 60.0)
+    } else {
+        (45.0_f32 * 45.0, 90.0_f32 * 90.0)
+    };
+    if dist_sq > d3 {
+        3
+    } else if dist_sq > d2 {
+        2
+    } else {
+        1
+    }
 }
 
 /// The world pass: palette rows, anchor re-seats and the seat-frame cascade.
@@ -306,7 +324,8 @@ pub fn finalize_rig_worlds(
     mut palettes: ResMut<RigPalettes>,
     mut chunks: Local<Vec<ComposedChunk>>,
     mut cascade_buf: Local<ComposedChunk>,
-    mut refresh: Local<Vec<Entity>>,
+    mut refresh: Local<Vec<(Entity, bool)>>,
+    mut fx_roots: Local<bevy::platform::collections::HashSet<Entity>>,
     mut last_cam_basis: Local<Option<(Vec3, Vec3, Vec3)>>,
     mut frame_seq: Local<u64>,
 ) {
@@ -321,15 +340,17 @@ pub fn finalize_rig_worlds(
     // camera turned — never a parked one: its rows go stale on purpose, and the wake re-raises
     // `pose_dirty` before this runs.
     refresh.clear();
+    let mut active_rigs: usize = 0;
     {
         let roots_changed = worlds_params.p0();
         for (holder, rig, _, parked, _) in &rigs {
-            if !parked
-                && (rig.pose_dirty
-                    || roots_changed.contains(rig.joints_root)
-                    || (rig.has_billboard && cam_turned))
-            {
-                refresh.push(holder);
+            if parked {
+                continue;
+            }
+            active_rigs += 1;
+            let root_moved = roots_changed.contains(rig.joints_root);
+            if rig.pose_dirty || root_moved || (rig.has_billboard && cam_turned) {
+                refresh.push((holder, root_moved));
             }
         }
     }
@@ -337,7 +358,11 @@ pub fn finalize_rig_worlds(
         if let Some(cam_pos) = cam_pos {
             let globals = worlds_params.p1();
             let seq = *frame_seq;
-            refresh.retain(|&holder| {
+            refresh.retain(|&(holder, root_moved)| {
+                // 正在移动的角色/怪物始终以 60Hz 更新世界根变换，避免位置跳变。
+                if root_moved {
+                    return true;
+                }
                 let Ok((_, rig, _, _, rider)) = rigs.get(holder) else {
                     return false;
                 };
@@ -349,13 +374,7 @@ pub fn finalize_rig_worlds(
                     return true;
                 };
                 let dist_sq = root_g.translation().distance_squared(cam_pos);
-                let stride: u64 = if dist_sq > 90.0 * 90.0 {
-                    3
-                } else if dist_sq > 45.0 * 45.0 {
-                    2
-                } else {
-                    1
-                };
+                let stride = rig_lod_stride(dist_sq, active_rigs);
                 stride == 1 || (seq.wrapping_add(u64::from(holder.index_u32()))) % stride == 0
             });
         }
@@ -379,7 +398,7 @@ pub fn finalize_rig_worlds(
             for (chunk, out) in refresh.chunks(FINALIZE_CHUNK).zip(chunks.iter_mut()) {
                 scope.spawn(async move {
                     out.clear();
-                    for &holder in chunk {
+                    for &(holder, _) in chunk {
                         let Ok((_, rig, skin, _, rider)) = rigs.get(holder) else {
                             continue;
                         };
@@ -397,8 +416,9 @@ pub fn finalize_rig_worlds(
     }
     let mut globals = worlds_params.p1();
     // As in the entity pass, the re-walk does not enter a nested rig with its own billboard output.
-    let fx_roots: bevy::platform::collections::HashSet<Entity> =
-        hosts.iter().map(|r| r.root()).collect();
+    fx_roots.clear();
+    fx_roots.extend(hosts.iter().map(|r| r.root()));
+    let fx_roots = &*fx_roots;
     let mut cascade: Vec<Entity> = Vec::new();
     let mut apply =
         |rig: &RigPose,
@@ -466,7 +486,7 @@ pub fn finalize_rig_worlds(
         }
     }
     // A slot-less rig without special bones composed nothing, but is done all the same.
-    for &holder in &refresh {
+    for &(holder, _) in &refresh {
         if let Ok((_, mut rig, ..)) = rigs.get_mut(holder) {
             rig.pose_dirty = false;
         }

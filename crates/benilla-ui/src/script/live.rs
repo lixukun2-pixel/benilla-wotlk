@@ -2743,7 +2743,16 @@ pub trait CombatRead {
     fn unit_dynamic_flags(&self, guid: u64) -> Option<u32>;
     fn player_flags(&self, guid: u64) -> Option<u32>;
     fn unit_state(&self, guid: u64) -> Option<Option<super::UnitState>>;
+    fn unit_vitals(&self, guid: u64) -> Option<Option<super::UnitVitals>>;
     fn unit_name(&self, guid: u64) -> Option<Option<String>>;
+    fn unit_reach(&self, guid: u64) -> Option<Option<super::UnitReach>>;
+    fn unit_cast(&self, guid: u64, channel: bool) -> Option<super::UnitCast>;
+    fn unit_power_display(
+        &self,
+        guid: u64,
+        slot: u32,
+        power_type: u8,
+    ) -> Option<Option<super::PowerDisplayView>>;
     fn name_record(&self, guid: u64) -> Option<Option<super::NameRecord>>;
     fn unit_tables(&self) -> Option<super::UnitGuids>;
     fn unit_base(&self, base: super::UnitBase) -> Option<u64>;
@@ -2754,9 +2763,25 @@ pub trait CombatRead {
         focus: u64,
     ) -> Option<Option<u64>>;
     fn unit_hops(&self, guid: u64, hops: super::Hops<'_>) -> Option<Option<u64>>;
+    fn find_unit_aura(
+        &self,
+        guid: u64,
+        ui_now: f64,
+        raid: bool,
+        pick: &mut dyn FnMut(&super::AuraFacts<'_>) -> bool,
+    ) -> Option<Option<super::AuraState>>;
     fn unit_aura_slots(&self, guid: u64, ui_now: f64) -> Option<Option<super::UnitAuraSlots>>;
     fn threat_list(&self, mob: u64) -> Option<super::ThreatList>;
     fn threat_situation(&self, guid: u64) -> u8;
+    fn group_record_status(&self, guid: u64) -> Option<u16>;
+    fn group_cells(&self) -> Option<super::GroupCells>;
+    fn group_membership(&self, guid: u64) -> Option<super::GroupMembership>;
+    fn raid_targets(&self) -> Option<[u64; 8]>;
+    fn has_full_control(&self) -> bool;
+    fn action_usable(&self, action: u32) -> Option<(bool, bool)>;
+    fn temp_action_bar(&self) -> Option<u32>;
+    fn bonus_bar_offset(&self) -> Option<u8>;
+    fn action_word(&self, slot: u32) -> Option<u32>;
     fn server_unix_time(&self) -> Option<f64>;
     fn world_state(&self, id: u32) -> Option<i32>;
     /// Indices in `rows` whose player quest-log slot currently carries an active, non-failed,

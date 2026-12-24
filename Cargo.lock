@@ -191,6 +191,22 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4b46cbb362ab8752921c97e041f5e366ee6297bd428a31275b9fcf1e380f7299"
 
 [[package]]
+name = "anilla-android"
+version = "0.1.0"
+dependencies = [
+ "anilla-core",
+ "benilla-app",
+ "benilla-assets",
+ "benilla-buildstamp",
+ "bevy",
+ "jni 0.21.1",
+]
+
+[[package]]
+name = "anilla-core"
+version = "0.1.0"
+
+[[package]]
 name = "anstream"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

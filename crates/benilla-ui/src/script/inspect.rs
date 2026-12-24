@@ -68,7 +68,10 @@ fn resolve(lua: &Lua, token: &str) -> (Option<u64>, Option<UnitReach>) {
 
 /// The reach of `guid` at the call through the lent view, else a test's.
 fn unit_reach(model: &super::Model, guid: u64) -> Option<UnitReach> {
-    match super::read_live(|l| l.unit_reach(guid)).flatten() {
+    match super::read_combat(|c| c.unit_reach(guid))
+        .flatten()
+        .or_else(|| super::read_live(|l| l.unit_reach(guid)).flatten())
+    {
         Some(reach) => reach,
         #[cfg(any(test, feature = "fixtures"))]
         None => model.unit_reach.get(&guid).copied(),

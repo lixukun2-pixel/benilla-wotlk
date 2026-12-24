@@ -50,6 +50,15 @@ process exits, even after the sound is stopped. symphonia 0.6 estimates the leng
 without a Xing header from its first frames, and over-counts one of the install's tracks,
 `ZulGurubVooDoo.mp3`, by one frame. With the error the sound stops where its packets end.
 
+## Patch 3 — `src/decibels.rs`
+
+`StaticSound`, `StreamingSound`, and `MainTrack` still call `Decibels::as_amplitude()` per sample
+on every active voice (in a 25-man raid at 48 kHz, >1.5 M `libm.so::powf` calls/sec, ~0.9% of
+total process CPU on Android). For `(-60, 700]` dB, `as_amplitude()` computes
+`10^(dB/20) = 2^(k + f)` inline via IEEE-754 exponent construction and a degree-6 polynomial on
+`|f| <= 0.5` (max relative error `< 2e-7`, verified against `10.0f32.powf` across `-59.99..=24.0`
+dB in `decibels::test`).
+
 ## How to check
 
 For each patched file, `diff -u <(sed 's/\r$//' <registry>/kira-0.12.4/<file>)

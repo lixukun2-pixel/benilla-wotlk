@@ -1139,10 +1139,11 @@ fn paint_extract(
             &mut prev.align_dropped,
         );
         // A window opening moves many entries, which the full conversion serves. On Android
-        // dungeon pulls with 9–15 moving nameplates + party frames routinely exceed 64 changed
-        // entries per frame, so allow a wider incremental splice budget before falling back.
+        // 25-man raids with raid frames, buff timers, Details/DBM bars, and moving nameplates
+        // routinely touch 250–450 entries per frame, so allow a wider incremental splice budget
+        // before falling back to full ~2,500-quad conversion.
         #[cfg(target_os = "android")]
-        const SPLICE_MAX: usize = 256;
+        const SPLICE_MAX: usize = 512;
         #[cfg(not(target_os = "android"))]
         const SPLICE_MAX: usize = 64;
         prev.splice_changed.clear();

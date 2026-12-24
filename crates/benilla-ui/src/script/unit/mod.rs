@@ -269,6 +269,91 @@ pub struct UnitState {
     pub in_combat: bool,
 }
 
+/// Zero-allocation scalar subset of [`UnitState`] for hot `Unit*` getters (`UnitHealth`,
+/// `UnitPower`, `UnitExists`, `UnitIsConnected`, `UnitIsUnit`, `UnitGroupRolesAssigned`, etc.).
+/// Carries no heap strings, factions, reactions, quest arrays, or looter lookups.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct UnitVitals {
+    pub exists: bool,
+    pub has_object: bool,
+    pub tapped: bool,
+    pub group_leader: bool,
+    pub tapped_by_player: bool,
+    pub health: u32,
+    pub max_health: u32,
+    pub level: u32,
+    pub power_type: u8,
+    pub power: u32,
+    pub max_power: u32,
+    pub shown_powers: [u32; 7],
+    pub shown_max_powers: [u32; 7],
+    pub dead: bool,
+    pub charmed: bool,
+    pub controlling: bool,
+    pub ghost: bool,
+    pub sex: u8,
+    pub is_player: bool,
+    pub player_controlled: bool,
+    pub flags: u32,
+    pub player_flags: u32,
+    pub afk: bool,
+    pub dnd: bool,
+    pub group_roles: u8,
+    pub in_vehicle: bool,
+    pub dynamic_flags: u32,
+    pub owner: u64,
+    pub pvp: bool,
+    pub is_connected: bool,
+    pub is_pvp_ffa: bool,
+    pub pvp_sanctuary: bool,
+    pub guid: u64,
+    pub corpse_object: bool,
+    pub in_combat: bool,
+}
+
+impl UnitVitals {
+    /// Project the scalar vitals out of a full [`UnitState`] (fixtures / fallback path).
+    pub fn from_state(u: &UnitState) -> Self {
+        Self {
+            exists: u.exists,
+            has_object: u.has_object,
+            tapped: u.tapped,
+            group_leader: u.group_leader,
+            tapped_by_player: u.tapped_by_player,
+            health: u.health,
+            max_health: u.max_health,
+            level: u.level,
+            power_type: u.power_type,
+            power: u.power,
+            max_power: u.max_power,
+            shown_powers: u.shown_powers,
+            shown_max_powers: u.shown_max_powers,
+            dead: u.dead,
+            charmed: u.charmed,
+            controlling: u.controlling,
+            ghost: u.ghost,
+            sex: u.sex,
+            is_player: u.is_player,
+            player_controlled: u.player_controlled,
+            flags: u.flags,
+            player_flags: u.player_flags,
+            afk: u.afk,
+            dnd: u.dnd,
+            group_roles: u.group_roles,
+            in_vehicle: u.in_vehicle,
+            dynamic_flags: u.dynamic_flags,
+            owner: u.owner,
+            pvp: u.pvp,
+            is_connected: u.is_connected,
+            is_pvp_ffa: u.is_pvp_ffa,
+            pvp_sanctuary: u.pvp_sanctuary,
+            guid: u.guid,
+            corpse_object: u.corpse_object,
+            in_combat: u.in_combat,
+        }
+    }
+}
+
 /// The name of a unit whose name is not yet known, as the reference's `UnitName` and unit tooltip
 /// title both answer it: the `UNKNOWNOBJECT` GlobalString (enUS "Unknown"), else the literal
 /// "Unknown Being" when the global is missing or empty.
@@ -554,6 +639,22 @@ fn with_unit<T>(
     })
 }
 
+/// Zero-allocation counterpart to [`with_unit`] for bindings that only read scalar vitals.
+fn with_unit_vitals<T>(
+    lua: &Lua,
+    token: &Option<String>,
+    default: T,
+    f: impl FnOnce(&UnitVitals) -> T,
+) -> mlua::Result<T> {
+    let model = lua
+        .app_data_ref::<crate::script::ModelCell>()
+        .expect("model app_data");
+    Ok(match token.as_ref().and_then(|t| model.unit_vitals(t)) {
+        Some(u) => f(&u),
+        None => default,
+    })
+}
+
 /// 12340's reaction routine `0x7251c0` with `a` as `this` toward `b`, on `UnitReaction`'s 1-based
 /// scale, as `UnitReaction`, `UnitIsEnemy` and `UnitIsFriend` ask it (`0x60d2d7`, `0x60d386`,
 /// `0x514050`); `None` when either token names no unit (`0x60d2ce`). A unit toward itself is 5
@@ -596,6 +697,17 @@ fn unit_predicate(
     f: impl FnOnce(&UnitState) -> bool,
 ) -> mlua::Result<mlua::Value> {
     Ok(super::binding_abi::flag(with_unit(lua, token, false, f)?))
+}
+
+/// Zero-allocation counterpart to [`unit_predicate`] over [`UnitVitals`].
+fn unit_vitals_predicate(
+    lua: &Lua,
+    token: &Option<String>,
+    f: impl FnOnce(&UnitVitals) -> bool,
+) -> mlua::Result<mlua::Value> {
+    Ok(super::binding_abi::flag(with_unit_vitals(
+        lua, token, false, f,
+    )?))
 }
 
 /// The `Unit*` and `GetQuestGreenRange` registrations.

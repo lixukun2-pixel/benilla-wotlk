@@ -36,7 +36,9 @@ pub(crate) const CVAR_REALMLIST: &str = "realmList";
 
 /// Deviation: the local machine's server, not the reference's
 /// `us.logon.worldofwarcraft.com:3724`, because that host no longer resolves.
-pub(crate) const DEFAULT_REALMLIST: &str = "localhost";
+/// The IPv4 literal is deliberate: the Android local-server mode listens on
+/// 127.0.0.1, and `localhost` may resolve to `::1` first on some ROMs.
+pub(crate) const DEFAULT_REALMLIST: &str = "127.0.0.1";
 
 /// Address input bound, long enough for a hostname or IPv6 literal.
 pub(crate) const MAX_LETTERS: usize = 64;
@@ -221,7 +223,7 @@ mod tests {
     fn the_default_is_a_host_the_protocol_can_split() {
         let (host, port) =
             benilla_protocol::host_port(DEFAULT_REALMLIST, benilla_protocol::AUTH_PORT);
-        assert_eq!(host, "localhost");
+        assert_eq!(host, "127.0.0.1");
         assert_eq!(port, benilla_protocol::AUTH_PORT);
     }
 

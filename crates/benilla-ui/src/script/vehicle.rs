@@ -212,7 +212,7 @@ fn lookup(lua: &Lua, token: Option<&str>) -> Option<(bool, bool, VehicleUnitView
     let model = lua
         .app_data_ref::<super::ModelCell>()
         .expect("model app_data");
-    let u = model.unit(token?)?;
+    let u = model.unit_vitals(token?)?;
     let held = read(&model, |v| v.unit(u.guid));
     let facts = held.unwrap_or_default();
     let seated = held.is_some_and(|f| f.state != 0);

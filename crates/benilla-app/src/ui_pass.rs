@@ -560,90 +560,57 @@ fn clip_quad(rect: Rect, uv: UvRect, clip: Rect) -> Option<(Rect, UvRect)> {
     Some((clipped, new_uv))
 }
 
-/// One run: contiguous quads, in `z_key` order, sharing a texture and every material flag.
-struct Run {
-    texture: Handle<Image>,
-    additive: bool,
-    circular: bool,
-    desaturated: bool,
-    premultiplied: bool,
-    gamma_texel: bool,
-    alpha_test: Option<f32>,
-    mask: Option<UiQuadMask>,
-    uv_clamp: Option<[f32; 4]>,
-    positions: Vec<[f32; 3]>,
-    uvs: Vec<[f32; 2]>,
-    colors: Vec<[f32; 4]>,
-    indices: Vec<u32>,
+/// Append four screen corners (with UVs) directly into the flat vertex/index buffers as the fan
+/// `(0,1,2)(0,2,3)`.
+#[inline]
+fn push_corners_flat(
+    vertices: &mut Vec<UiVertex>,
+    indices: &mut Vec<u32>,
+    corners: [(Vec2, Vec2); 4],
+    color: [f32; 4],
+    to_world: impl Fn(Vec2) -> Vec2,
+) {
+    let base = vertices.len() as u32;
+    for (p, t) in corners {
+        let w = to_world(p);
+        vertices.push(UiVertex {
+            pos: [w.x, w.y],
+            uv: [t.x, t.y],
+            color,
+        });
+    }
+    indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
 }
 
-impl Run {
-    /// A fresh run with `q`'s material flags under the resolved `texture` (its own, or the white).
-    fn new(texture: Handle<Image>, q: &UiQuad) -> Self {
-        Self {
-            texture,
-            additive: q.additive,
-            circular: q.circular,
-            desaturated: q.desaturated,
-            premultiplied: q.premultiplied,
-            gamma_texel: q.gamma_texel,
-            alpha_test: q.alpha_test,
-            mask: q.mask.clone(),
-            uv_clamp: q.uv_clamp,
-            positions: Vec::new(),
-            uvs: Vec::new(),
-            colors: Vec::new(),
-            indices: Vec::new(),
+/// Append one clipped quad as two triangles in TL, TR, BR, BL winding directly into the flat
+/// vertex/index buffers. `rotation` spins the corners clockwise about the rect centre.
+#[inline]
+fn push_quad_flat(
+    vertices: &mut Vec<UiVertex>,
+    indices: &mut Vec<u32>,
+    rect: Rect,
+    uv: UvRect,
+    color: [f32; 4],
+    rotation: f32,
+    to_world: impl Fn(Vec2) -> Vec2,
+) {
+    let [tl, tr, br, bl] = uv.corners;
+    let mut corners = [
+        (Vec2::new(rect.min.x, rect.min.y), Vec2::from(tl)),
+        (Vec2::new(rect.max.x, rect.min.y), Vec2::from(tr)),
+        (Vec2::new(rect.max.x, rect.max.y), Vec2::from(br)),
+        (Vec2::new(rect.min.x, rect.max.y), Vec2::from(bl)),
+    ];
+    if rotation != 0.0 {
+        // Clockwise on a y-down screen is the standard CCW matrix in y-down coordinates.
+        let (sin, cos) = rotation.sin_cos();
+        let center = (rect.min + rect.max) * 0.5;
+        for (p, _) in &mut corners {
+            let d = *p - center;
+            *p = center + Vec2::new(d.x * cos - d.y * sin, d.x * sin + d.y * cos);
         }
     }
-
-    /// Append one clipped quad as two triangles in the TL, TR, BR, BL winding; append order is
-    /// paint order within the run. `rotation` spins the corners clockwise about the rect centre,
-    /// UVs riding along; `to_world` maps y-down screen px into the camera's y-up, centred space.
-    fn push_quad(
-        &mut self,
-        rect: Rect,
-        uv: UvRect,
-        color: [f32; 4],
-        rotation: f32,
-        to_world: impl Fn(Vec2) -> Vec2,
-    ) {
-        let [tl, tr, br, bl] = uv.corners;
-        let mut corners = [
-            (Vec2::new(rect.min.x, rect.min.y), Vec2::from(tl)),
-            (Vec2::new(rect.max.x, rect.min.y), Vec2::from(tr)),
-            (Vec2::new(rect.max.x, rect.max.y), Vec2::from(br)),
-            (Vec2::new(rect.min.x, rect.max.y), Vec2::from(bl)),
-        ];
-        if rotation != 0.0 {
-            // Clockwise on a y-down screen is the standard CCW matrix in y-down coordinates.
-            let (sin, cos) = rotation.sin_cos();
-            let center = (rect.min + rect.max) * 0.5;
-            for (p, _) in &mut corners {
-                let d = *p - center;
-                *p = center + Vec2::new(d.x * cos - d.y * sin, d.x * sin + d.y * cos);
-            }
-        }
-        self.push_corners(corners, color, to_world);
-    }
-
-    /// Append four screen corners with their UVs as the fan `(0,1,2)(0,2,3)`.
-    fn push_corners(
-        &mut self,
-        corners: [(Vec2, Vec2); 4],
-        color: [f32; 4],
-        to_world: impl Fn(Vec2) -> Vec2,
-    ) {
-        let base = self.positions.len() as u32;
-        for (p, t) in corners {
-            let w = to_world(p);
-            self.positions.push([w.x, w.y, 0.0]);
-            self.uvs.push([t.x, t.y]);
-            self.colors.push(color);
-        }
-        self.indices
-            .extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
-    }
+    push_corners_flat(vertices, indices, corners, color, to_world);
 }
 
 /// `WOW_UI_COST=1` also logs the frame's [`UiQuadMaterial`] asset events: bevy re-prepares a
@@ -688,13 +655,30 @@ fn count_material_events(
     }
 }
 
-/// A slot's place counted in packed draws: `runs[..at]`'s non-empty runs, an empty run packing
-/// none.
-fn packed_before(runs: &[Run], at: usize) -> u32 {
-    runs[..at.min(runs.len())]
-        .iter()
-        .filter(|r| !r.indices.is_empty())
-        .count() as u32
+/// Fill `out` with `(paint_key, lane_index)` for both lanes (`>= 0` = base index, `< 0` = `!overlay_idx`)
+/// sorted stably by `paint_key` (base before append on ties), reusing `out`'s allocation across frames.
+fn sort_quads_into(
+    base: &[UiQuad],
+    overlays: &[UiQuad],
+    out: &mut Vec<((ScreenLayer, u64), i32)>,
+) {
+    out.clear();
+    let total = base.len() + overlays.len();
+    if out.capacity() < total {
+        out.reserve(total - out.len());
+    }
+    out.extend(
+        base.iter()
+            .enumerate()
+            .map(|(i, q)| (crate::screen_layer::paint_key(q.layer, q.z_key), i as i32)),
+    );
+    out.extend(
+        overlays
+            .iter()
+            .enumerate()
+            .map(|(i, q)| (crate::screen_layer::paint_key(q.layer, q.z_key), !(i as i32))),
+    );
+    out.sort_by_key(|&(k, _)| k);
 }
 
 /// The quad pass's production sort over both lanes: every quad by layer, then `z_key`, stable so
@@ -725,6 +709,12 @@ struct BatchPools {
     overlay_base: Vec<UiQuad>,
     /// The window size the last rebuild mapped to world space with.
     window: Vec2,
+    /// Reused sort buffer across rebuilds (`(paint_key, lane_index)`).
+    sorted_keys: Vec<((ScreenLayer, u64), i32)>,
+    /// Reused scratch for `pan_overlays_frame`.
+    pan_updates: Vec<(usize, u32)>,
+    /// Last rebuild's draw-run count, used to pre-size `gpu_runs` and `draws` without regrowth.
+    last_run_count: usize,
 }
 
 /// The [`UiQuadMaterial::uv_clamp`] that clamps neither axis: `min > max` turns an axis off.
@@ -778,7 +768,7 @@ fn pan_overlays_frame(
     else {
         return false;
     };
-    let mut updates: Vec<(usize, u32)> = Vec::new();
+    pools.pan_updates.clear();
     for (i, (now, then)) in overlays.iter().zip(&pools.overlay_base).enumerate() {
         if now == then {
             continue;
@@ -789,11 +779,11 @@ fn pan_overlays_frame(
         let Some((_, first_vertex)) = pools.overlay_slot.get(i).copied().flatten() else {
             return false;
         };
-        updates.push((i, first_vertex));
+        pools.pan_updates.push((i, first_vertex));
     }
-    if !updates.is_empty() {
+    if !pools.pan_updates.is_empty() {
         let vertices = Arc::make_mut(&mut frame.vertices);
-        for (i, first_vertex) in updates {
+        for &(i, first_vertex) in &pools.pan_updates {
             let q = &overlays[i];
             let pos = quad_world_positions(q.rect, q.rotation, window);
             let v0 = first_vertex as usize;
@@ -952,21 +942,19 @@ fn rebuild_ui_mesh(
     let to_world = move |p: Vec2| Vec2::new(p.x - half_w, half_h - p.y);
 
     // Stable, so equal keys keep producer order, the base lane before the append lane.
-    let sorted = sort_quads(&q.quads, &q.overlays);
-    // An overlay's index in its lane, by address: the lane's entries are distinct elements.
-    let overlay_at = |p: &UiQuad| {
-        let at = std::ptr::from_ref(p);
-        q.overlays
-            .as_ptr_range()
-            .contains(&at)
-            .then(|| (at as usize - q.overlays.as_ptr() as usize) / std::mem::size_of::<UiQuad>())
-    };
-    // Per run: its quad count, and the one overlay when that is the whole run.
-    let mut run_members: Vec<(u32, Option<usize>)> = Vec::new();
-    // Base quad -> (run_idx, run_local_vertex).
-    let mut placed: Vec<Option<(u32, u32)>> = vec![None; q.quads.len()];
-    let n_sorted = sorted.len();
+    sort_quads_into(&q.quads, &q.overlays, &mut pools.sorted_keys);
+    let n_sorted = pools.sorted_keys.len();
     let us_sort = lap();
+
+    let quad_of = |lane_idx: i32| -> (Option<usize>, Option<usize>, &UiQuad) {
+        if lane_idx >= 0 {
+            let i = lane_idx as usize;
+            (Some(i), None, &q.quads[i])
+        } else {
+            let o = (!lane_idx) as usize;
+            (None, Some(o), &q.overlays[o])
+        }
+    };
 
     // `WOW_UI_PROBE=1`: every quad's screen rect on each rebuild; the last block is current.
     if *UI_PROBE {
@@ -975,190 +963,230 @@ fn rebuild_ui_mesh(
             window.width(),
             window.height()
         );
-        for (_, q) in &sorted {
+        for &(_, lane_idx) in &pools.sorted_keys {
+            let (_, _, quad) = quad_of(lane_idx);
             info!(
                 "ui probe: [{:.0},{:.0} {:.0}x{:.0}] tex={} z={:x}",
-                q.rect.min.x,
-                q.rect.min.y,
-                q.rect.width(),
-                q.rect.height(),
-                q.texture.as_ref().map_or_else(
+                quad.rect.min.x,
+                quad.rect.min.y,
+                quad.rect.width(),
+                quad.rect.height(),
+                quad.texture.as_ref().map_or_else(
                     || "-".into(),
                     |h| {
                         h.path()
                             .map_or_else(|| format!("{:?}", h.id()), |p| p.to_string())
                     }
                 ),
-                q.z_key
+                quad.z_key
             );
         }
     }
 
     // The glue scene clears the screen before it draws (`0x6813b0` at `0x4e61ad`), so the quads
     // under it are gone; the scene itself is the pass's ground ([`crate::world_backdrop`]).
-    let ground = sorted
+    let ground = pools
+        .sorted_keys
         .iter()
-        .rposition(|(_, q)| q.model == Some(ModelSlot::GlueScene))
+        .rposition(|&(_, lane_idx)| quad_of(lane_idx).2.model == Some(ModelSlot::GlueScene))
         .map_or(0, |g| g + 1);
-    // Split into contiguous runs, clipping each quad on the way in; a quad clipped to nothing is
-    // never pushed and does not break a run. A model frame breaks it: its scene draws between the
-    // runs before and after it (`0x95fc30`).
-    let mut runs: Vec<Run> = Vec::new();
-    let mut slots: Vec<(usize, ModelSlot)> = Vec::new();
+
+    // Single-pass pack: split into contiguous runs and emit vertices/indices directly into flat
+    // buffers, avoiding per-run Vec allocations, per-quad Handle clones, and intermediate copies.
+    pools.quad_map.clear();
+    pools.quad_map.resize(q.quads.len(), None);
+    pools.overlay_slot.clear();
+    pools.overlay_slot.resize(q.overlays.len(), None);
+
+    let remaining = n_sorted.saturating_sub(ground);
+    let est_runs = pools.last_run_count.max(16);
+    let mut vertices: Vec<UiVertex> = Vec::with_capacity(remaining * 4);
+    let mut geom = UiDrawGeom {
+        indices: Vec::with_capacity(remaining * 6),
+        gpu_runs: Vec::with_capacity(est_runs),
+        draws: Vec::with_capacity(est_runs),
+        slots: Vec::new(),
+    };
+    let scale = window.scale_factor();
+
+    struct ActiveRun<'a> {
+        slot: u32,
+        start_vertex: u32,
+        index_start: u32,
+        members: u32,
+        sole_overlay: Option<usize>,
+        texture: &'a Handle<Image>,
+        additive: bool,
+        circular: bool,
+        desaturated: bool,
+        premultiplied: bool,
+        gamma_texel: bool,
+        alpha_test: Option<f32>,
+        mask: Option<&'a UiQuadMask>,
+        uv_clamp: Option<[f32; 4]>,
+    }
+
+    let mut active: Option<ActiveRun<'_>> = None;
     let mut split = false;
-    for (base_index, q) in sorted.into_iter().skip(ground) {
-        if let Some(slot) = q.model {
+    let finish_run = |act: Option<ActiveRun<'_>>,
+                          geom: &mut UiDrawGeom,
+                          overlay_slot: &mut [Option<(u32, u32)>]| {
+        if let Some(a) = act {
+            geom.draws[a.slot as usize].index_count = geom.indices.len() as u32 - a.index_start;
+            if a.members == 1 {
+                if let Some(o) = a.sole_overlay {
+                    overlay_slot[o] = Some((a.slot, a.start_vertex));
+                }
+            }
+        }
+    };
+
+    for key_idx in ground..pools.sorted_keys.len() {
+        // Copy the key out so the loop does not keep `pools.sorted_keys` borrowed while
+        // `pools.quad_map` is written below.
+        let (_, lane_idx) = pools.sorted_keys[key_idx];
+        let (base_index, overlay_index, quad) = quad_of(lane_idx);
+        if let Some(slot) = quad.model {
             if slot != ModelSlot::GlueScene {
-                slots.push((runs.len(), slot));
+                // Every draw already in `geom.draws` has >= 1 quad because runs open lazily after
+                // clipping, so `geom.draws.len()` matches `packed_before(&runs, at)` verbatim.
+                geom.slots.push(UiSlotDraw {
+                    after_draw: geom.draws.len() as u32,
+                    slot,
+                });
                 split = true;
             }
             continue;
         }
         // Explicit corners (the cooldown pie's wedge) are exact: no clip, rotation or reprojection.
-        let plain = if q.corners.is_none() {
-            match q.clip {
-                Some(clip) => match clip_quad(q.rect, q.uv, clip) {
+        let plain = if quad.corners.is_none() {
+            match quad.clip {
+                Some(clip) => match clip_quad(quad.rect, quad.uv, clip) {
                     Some(pair) => Some(pair),
                     None => continue,
                 },
-                None => Some((q.rect, q.uv)),
+                None => Some((quad.rect, quad.uv)),
             }
         } else {
             None
         };
-        let texture = q.texture.clone().unwrap_or_else(|| white.0.clone());
+        let tex_ref = quad.texture.as_ref().unwrap_or(&white.0);
         let same_run = !std::mem::take(&mut split)
-            && runs.last().is_some_and(|r| {
-                (r.texture == texture || one_texture_probe())
-                    && r.additive == q.additive
-                    && r.circular == q.circular
-                    && r.desaturated == q.desaturated
-                    && r.premultiplied == q.premultiplied
-                    && r.gamma_texel == q.gamma_texel
-                    && r.alpha_test == q.alpha_test
-                    && r.mask == q.mask
-                    && r.uv_clamp == q.uv_clamp
+            && active.as_ref().is_some_and(|r| {
+                (r.texture == tex_ref || one_texture_probe())
+                    && r.additive == quad.additive
+                    && r.circular == quad.circular
+                    && r.desaturated == quad.desaturated
+                    && r.premultiplied == quad.premultiplied
+                    && r.gamma_texel == quad.gamma_texel
+                    && r.alpha_test == quad.alpha_test
+                    && r.mask == quad.mask.as_ref()
+                    && r.uv_clamp == quad.uv_clamp
             });
         if !same_run {
-            runs.push(Run::new(texture, q));
-            run_members.push((0, None));
+            finish_run(active.take(), &mut geom, &mut pools.overlay_slot);
+            let slot = geom.draws.len() as u32;
+            let start_vertex = vertices.len() as u32;
+            let index_start = geom.indices.len() as u32;
+            let (mask_rect, mask) = match &quad.mask {
+                Some(m) => (
+                    [
+                        m.rect.min.x * scale,
+                        m.rect.min.y * scale,
+                        m.rect.max.x * scale,
+                        m.rect.max.y * scale,
+                    ],
+                    Some(m.texture.clone()),
+                ),
+                None => ([0.0, 0.0, -1.0, -1.0], None),
+            };
+            if *UI_PROBE && quad.mask.is_some() {
+                info!(
+                    "ui probe: masked run {slot}: mask_rect={mask_rect:?} scale={scale} tex={:?}",
+                    quad.mask.as_ref().map(|m| m.texture.id())
+                );
+            }
+            let uv_clamp = quad.uv_clamp.unwrap_or(UV_CLAMP_OFF.to_array());
+            let flags = UiRunGpu::pack_flags(
+                quad.additive,
+                quad.circular,
+                quad.desaturated,
+                quad.premultiplied,
+                quad.gamma_texel,
+            );
+            geom.gpu_runs.push(UiRunGpu {
+                mask_rect,
+                uv_clamp,
+                flags,
+                alpha_ref: quad.alpha_test.unwrap_or(0.0),
+                pan: [0.0, 0.0],
+            });
+            geom.draws.push(UiRunDraw {
+                index_start,
+                index_count: 0,
+                texture: tex_ref.clone(),
+                mask,
+            });
+            active = Some(ActiveRun {
+                slot,
+                start_vertex,
+                index_start,
+                members: 0,
+                sole_overlay: None,
+                texture: tex_ref,
+                additive: quad.additive,
+                circular: quad.circular,
+                desaturated: quad.desaturated,
+                premultiplied: quad.premultiplied,
+                gamma_texel: quad.gamma_texel,
+                alpha_test: quad.alpha_test,
+                mask: quad.mask.as_ref(),
+                uv_clamp: quad.uv_clamp,
+            });
         }
-        if let Some(m) = run_members.last_mut() {
-            m.0 += 1;
-            m.1 = if m.0 == 1 { overlay_at(q) } else { None };
-        }
+        let act = active.as_mut().unwrap();
+        act.members += 1;
+        act.sole_overlay = if act.members == 1 {
+            overlay_index
+        } else {
+            None
+        };
         if let Some(i) = base_index {
-            placed[i] = Some((
-                (runs.len() - 1) as u32,
-                runs.last().map_or(0, |r| r.positions.len()) as u32,
-            ));
+            pools.quad_map[i] = Some(vertices.len() as u32);
         }
-        let run = runs.last_mut().unwrap();
-        match (q.corners, plain) {
+        match (quad.corners, plain) {
             (Some(c), _) => {
-                let [tl, tr, br, bl] = q.uv.corners;
-                run.push_corners(
+                let [tl, tr, br, bl] = quad.uv.corners;
+                push_corners_flat(
+                    &mut vertices,
+                    &mut geom.indices,
                     [
                         (c[0], Vec2::from(tl)),
                         (c[1], Vec2::from(tr)),
                         (c[2], Vec2::from(br)),
                         (c[3], Vec2::from(bl)),
                     ],
-                    q.color,
+                    quad.color,
                     to_world,
                 );
             }
-            (None, Some((rect, uv))) => run.push_quad(rect, uv, q.color, q.rotation, to_world),
+            (None, Some((rect, uv))) => push_quad_flat(
+                &mut vertices,
+                &mut geom.indices,
+                rect,
+                uv,
+                quad.color,
+                quad.rotation,
+                to_world,
+            ),
             (None, None) => unreachable!("plain is Some when corners is None"),
         }
     }
+    finish_run(active.take(), &mut geom, &mut pools.overlay_slot);
 
     let us_split = lap();
-    let total_verts: usize = runs.iter().map(|r| r.positions.len()).sum();
-    let total_indices: usize = runs.iter().map(|r| r.indices.len()).sum();
-    let mut vertices = Vec::with_capacity(total_verts);
-    let slots: Vec<UiSlotDraw> = slots
-        .into_iter()
-        .map(|(at, slot)| UiSlotDraw {
-            after_draw: packed_before(&runs, at),
-            slot,
-        })
-        .collect();
-    let mut geom = UiDrawGeom {
-        indices: Vec::with_capacity(total_indices),
-        gpu_runs: Vec::with_capacity(runs.len()),
-        draws: Vec::with_capacity(runs.len()),
-        slots,
-    };
-    let scale = window.scale_factor();
-    let mut run_vertex_base: Vec<Option<u32>> = vec![None; runs.len()];
-    let mut overlay_slots: Vec<Option<(u32, u32)>> = vec![None; q.overlays.len()];
-
-    for (i, run) in runs.into_iter().enumerate() {
-        if run.indices.is_empty() {
-            continue;
-        }
-        let slot = geom.draws.len() as u32;
-        let v_base = vertices.len() as u32;
-        let index_start = geom.indices.len() as u32;
-        run_vertex_base[i] = Some(v_base);
-
-        if let Some(o) = run_members.get(i).and_then(|&(_, o)| o) {
-            overlay_slots[o] = Some((slot, v_base));
-        }
-
-        let (mask_rect, mask) = match &run.mask {
-            Some(m) => (
-                [
-                    m.rect.min.x * scale,
-                    m.rect.min.y * scale,
-                    m.rect.max.x * scale,
-                    m.rect.max.y * scale,
-                ],
-                Some(m.texture.clone()),
-            ),
-            None => ([0.0, 0.0, -1.0, -1.0], None),
-        };
-        if *UI_PROBE && run.mask.is_some() {
-            info!(
-                "ui probe: masked run {i}: mask_rect={mask_rect:?} scale={scale} tex={:?}",
-                run.mask.as_ref().map(|m| m.texture.id())
-            );
-        }
-        let uv_clamp = run.uv_clamp.unwrap_or(UV_CLAMP_OFF.to_array());
-        let flags = UiRunGpu::pack_flags(
-            run.additive,
-            run.circular,
-            run.desaturated,
-            run.premultiplied,
-            run.gamma_texel,
-        );
-        for ((pos, uv), color) in run.positions.into_iter().zip(run.uvs).zip(run.colors) {
-            vertices.push(UiVertex {
-                pos: [pos[0], pos[1]],
-                uv,
-                color,
-            });
-        }
-        geom.indices
-            .extend(run.indices.into_iter().map(|idx| idx + v_base));
-        let index_count = geom.indices.len() as u32 - index_start;
-        geom.gpu_runs.push(UiRunGpu {
-            mask_rect,
-            uv_clamp,
-            flags,
-            alpha_ref: run.alpha_test.unwrap_or(0.0),
-            pan: [0.0, 0.0],
-        });
-        geom.draws.push(UiRunDraw {
-            index_start,
-            index_count,
-            texture: run.texture,
-            mask,
-        });
-    }
-
     let used = geom.draws.len();
+    pools.last_run_count = used;
     if !(ui_mesh_frozen() && !frame.geom.draws.is_empty()) {
         frame.vertices = Arc::new(vertices);
         frame.geom = Arc::new(geom);
@@ -1166,13 +1194,8 @@ fn rebuild_ui_mesh(
         frame.geom_gen = frame.geom_gen.wrapping_add(1);
     }
 
-    pools.overlay_slot = overlay_slots;
     pools.overlay_base.clone_from(&q.overlays);
     pools.window = Vec2::new(window.width(), window.height());
-    pools.quad_map = placed
-        .into_iter()
-        .map(|p| p.and_then(|(run, local_v)| run_vertex_base[run as usize].map(|b| b + local_v)))
-        .collect();
     if cost_on {
         let us_write = lap();
         *mesh_cost = UiMeshCost {

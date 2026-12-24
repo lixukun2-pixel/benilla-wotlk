@@ -37,6 +37,28 @@ pub(super) fn record_state(group: &GroupState, guid: u64, owner: u64, exists: bo
     }
 }
 
+/// Zero-allocation scalar vitals counterpart to [`record_state`].
+pub(super) fn record_vitals(
+    group: &GroupState,
+    guid: u64,
+    owner: u64,
+    exists: bool,
+) -> benilla_ui::script::UnitVitals {
+    let record = group.pet_record(guid);
+    benilla_ui::script::UnitVitals {
+        exists,
+        guid,
+        owner: if exists { owner } else { 0 },
+        health: record.and_then(|r| r.pet_cur_hp).unwrap_or(0),
+        max_health: record.and_then(|r| r.pet_max_hp).unwrap_or(0),
+        power_type: record.map_or(0, |r| r.shown_pet_power_type()),
+        power: record.map_or(0, |r| r.shown_pet_power()),
+        max_power: record.map_or(0, |r| r.shown_pet_max_power()),
+        is_connected: record.is_some(),
+        ..Default::default()
+    }
+}
+
 #[cfg(test)]
 pub(in crate::ui_party) mod tests {
     use super::*;

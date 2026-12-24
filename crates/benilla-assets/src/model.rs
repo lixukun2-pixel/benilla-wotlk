@@ -636,6 +636,9 @@ impl<T: Copy> GlobalSeqChannel<T> {
 impl GlobalSeqChannel<Vec3> {
     pub fn sample(&self, t: f32) -> Vec3 {
         let (a, b, f) = self.bracket(t);
+        if f == 0.0 || a == b {
+            return a;
+        }
         a.lerp(b, f)
     }
 }
@@ -643,6 +646,9 @@ impl GlobalSeqChannel<Vec3> {
 impl GlobalSeqChannel<Quat> {
     pub fn sample(&self, t: f32) -> Quat {
         let (a, b, f) = self.bracket(t);
+        if f == 0.0 || a == b {
+            return a;
+        }
         a.slerp(b, f)
     }
 }

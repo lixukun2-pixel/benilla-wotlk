@@ -14,23 +14,68 @@ use crate::widget::{KindState, RegionKind, StatusBarState};
 /// Registry key of the StatusBar method table.
 pub(super) const REG_STATUSBAR_METHODS: &str = "__benilla_statusbar_methods";
 
-/// Run `f` over a frame's StatusBar state; errors on any other receiver, since the method table
-/// is a plain Lua value a caller can misapply.
-fn with_bar<T>(
+/// Read a frame's StatusBar state without bumping the visual mutation epoch.
+fn with_bar_ref<T>(
     lua: &Lua,
     this: &Table,
-    f: impl FnOnce(&mut StatusBarState) -> T,
+    f: impl FnOnce(&StatusBarState) -> T,
 ) -> mlua::Result<T> {
     let h = frame_handle_of(lua, this)?;
-    let mut model = crate::script::model_mut_of(lua);
+    let model = lua
+        .app_data_ref::<crate::script::ModelCell>()
+        .expect("model app_data");
     let frame = model
         .arena
-        .frame_mut(h)
+        .frame(h)
         .ok_or_else(|| mlua::Error::runtime("stale frame handle"))?;
-    match &mut frame.kind_state {
+    match &frame.kind_state {
         KindState::StatusBar(sb) => Ok(f(sb)),
         _ => Err(mlua::Error::runtime("not a StatusBar")),
     }
+}
+
+/// Mutate a StatusBar's paint-only state (`min`/`max`/`value`/`vertical`/`rotates_texture`),
+/// marking only its fill texture region via `mark_paint` instead of bumping the full visual epoch.
+fn with_bar_paint<T>(
+    lua: &Lua,
+    this: &Table,
+    f: impl FnOnce(&mut StatusBarState) -> (T, bool),
+) -> mlua::Result<T> {
+    let h = frame_handle_of(lua, this)?;
+    let mut model = crate::script::model_mut_of(lua);
+    let quiet = model.epoch();
+    let res = match model.arena.frame_mut(h) {
+        Some(frame) => match &mut frame.kind_state {
+            KindState::StatusBar(sb) => {
+                let (out, changed) = f(sb);
+                Ok((out, changed, sb.bar))
+            }
+            _ => Err(mlua::Error::runtime("not a StatusBar")),
+        },
+        None => Err(mlua::Error::runtime("stale frame handle")),
+    };
+    model.set_epoch(quiet);
+    let (out, changed, bar) = res?;
+    if changed {
+        if let Some(rh) = bar {
+            model.mark_paint(&[crate::order::ZTarget::Region(rh)]);
+        }
+    }
+    Ok(out)
+}
+
+/// Read a frame's layout/script id without bumping `epoch` when already assigned (steady state).
+fn frame_id_quiet(lua: &Lua, h: crate::widget::FrameHandle) -> u32 {
+    if let Some(id) = lua
+        .app_data_ref::<crate::script::ModelCell>()
+        .expect("model app_data")
+        .frame_to_id
+        .get(&h)
+        .copied()
+    {
+        return id;
+    }
+    crate::script::model_mut_of(lua).frame_id(h)
 }
 
 /// The value setter's write (`0x961890`): gated on a range, clamped, skipped only when equal to a set value; `Some` when stored.
@@ -127,7 +172,7 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     )?;
     m.set(
         "GetMinMaxValues",
-        lua.create_function(|lua, this: Table| with_bar(lua, &this, |sb| (sb.min, sb.max)))?,
+        lua.create_function(|lua, this: Table| with_bar_ref(lua, &this, |sb| (sb.min, sb.max)))?,
     )?;
     m.set(
         "SetValue",
@@ -135,7 +180,7 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     )?;
     m.set(
         "GetValue",
-        lua.create_function(|lua, this: Table| with_bar(lua, &this, |sb| sb.value))?,
+        lua.create_function(|lua, this: Table| with_bar_ref(lua, &this, |sb| sb.value))?,
     )?;
     m.set(
         "SetOrientation",
@@ -149,7 +194,11 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
                     )))
                 }
             };
-            with_bar(lua, &this, |sb| sb.vertical = vertical)
+            with_bar_paint(lua, &this, |sb| {
+                let changed = sb.vertical != vertical;
+                sb.vertical = vertical;
+                ((), changed)
+            })
         })?,
     )?;
     // SetRotatesTexture(flag) (`0x9719d0` → `0x961d70`): the boolean argument (`0x815500`, an
@@ -163,9 +212,10 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
                 return Err(mlua::Error::runtime("expected a StatusBar"));
             };
             let on = crate::script::binding_abi::bool_or_default(args.get(1), false);
-            let bar = with_bar(lua, this, |sb| {
+            let bar = with_bar_paint(lua, this, |sb| {
+                let changed = sb.rotates_texture != on;
                 sb.rotates_texture = on;
-                sb.bar
+                (sb.bar, changed)
             })?;
             if let Some(rh) = bar {
                 let coords = if on {
@@ -173,13 +223,21 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
                 } else {
                     TexCoords::Rect([0.0, 1.0, 0.0, 1.0])
                 };
-                let mut model = crate::script::model_mut_of(lua);
-                model
-                    .paint_mut(&[crate::order::ZTarget::Region(rh)])
-                    .region_data
-                    .entry(rh)
-                    .or_default()
-                    .tex_coords = Some(coords);
+                let same = {
+                    let model = lua
+                        .app_data_ref::<crate::script::ModelCell>()
+                        .expect("model app_data");
+                    model.region_data.get(&rh).and_then(|d| d.tex_coords) == Some(coords)
+                };
+                if !same {
+                    let mut model = crate::script::model_mut_of(lua);
+                    model
+                        .paint_mut(&[crate::order::ZTarget::Region(rh)])
+                        .region_data
+                        .entry(rh)
+                        .or_default()
+                        .tex_coords = Some(coords);
+                }
             }
             Ok(())
         })?,
@@ -187,14 +245,14 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     m.set(
         "GetRotatesTexture",
         lua.create_function(|lua, this: Table| {
-            let on = with_bar(lua, &this, |sb| sb.rotates_texture)?;
+            let on = with_bar_ref(lua, &this, |sb| sb.rotates_texture)?;
             Ok(crate::script::binding_abi::flag(on))
         })?,
     )?;
     m.set(
         "GetOrientation",
         lua.create_function(|lua, this: Table| {
-            let v = with_bar(lua, &this, |sb| sb.vertical)?;
+            let v = with_bar_ref(lua, &this, |sb| sb.vertical)?;
             Ok(if v { "VERTICAL" } else { "HORIZONTAL" }.to_string())
         })?,
     )?;
@@ -245,10 +303,21 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     m.set(
         "GetStatusBarTexture",
         lua.create_function(|lua, this: Table| {
-            let bar = with_bar(lua, &this, |sb| sb.bar)?;
-            let id = {
-                let mut model = crate::script::model_mut_of(lua);
-                bar.map(|rh| model.region_id(rh))
+            let bar = with_bar_ref(lua, &this, |sb| sb.bar)?;
+            let id = match bar {
+                Some(rh) => {
+                    let cached = lua
+                        .app_data_ref::<crate::script::ModelCell>()
+                        .expect("model app_data")
+                        .region_to_id
+                        .get(&rh)
+                        .copied();
+                    Some(match cached {
+                        Some(id) => id,
+                        None => crate::script::model_mut_of(lua).region_id(rh),
+                    })
+                }
+                None => None,
             };
             match id {
                 Some(id) => Ok(Value::Table(region_wrapper(lua, id)?)),
@@ -268,11 +337,30 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
                     crate::script::object::as_f32(&g),
                     crate::script::object::as_f32(&b),
                 );
+                let color = [r, g, b, a.unwrap_or(1.0)];
+                if let Some(rh) = with_bar_ref(lua, &this, |sb| sb.bar)? {
+                    let same = {
+                        let model = lua
+                            .app_data_ref::<crate::script::ModelCell>()
+                            .expect("model app_data");
+                        model.region_data.get(&rh).and_then(|d| d.vertex_color) == Some(color)
+                    };
+                    if same {
+                        return Ok(());
+                    }
+                    let mut model = crate::script::model_mut_of(lua);
+                    model
+                        .paint_mut(&[crate::order::ZTarget::Region(rh)])
+                        .region_data
+                        .entry(rh)
+                        .or_default()
+                        .vertex_color = Some(color);
+                    return Ok(());
+                }
                 let id = ensure_bar(lua, &this, None)?;
                 let mut model = crate::script::model_mut_of(lua);
                 let rh = *model.id_to_region.get(&id).expect("bar region id");
-                model.region_data.entry(rh).or_default().vertex_color =
-                    Some([r, g, b, a.unwrap_or(1.0)]);
+                model.region_data.entry(rh).or_default().vertex_color = Some(color);
                 Ok(())
             },
         )?,
@@ -280,7 +368,7 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     m.set(
         "GetStatusBarColor",
         lua.create_function(|lua, this: Table| {
-            let bar = with_bar(lua, &this, |sb| sb.bar)?;
+            let bar = with_bar_ref(lua, &this, |sb| sb.bar)?;
             let model = lua
                 .app_data_ref::<crate::script::ModelCell>()
                 .expect("model app_data");
@@ -311,7 +399,9 @@ pub(crate) fn range_error(min: f64, max: f64) -> Option<&'static str> {
 /// `Usage: <name>:SetMinMaxValues(min, max)` (`0xaa1770`), shared by the StatusBar and Slider.
 pub(super) fn usage_error(lua: &Lua, this: &Table) -> mlua::Error {
     let name = frame_handle_of(lua, this).ok().and_then(|h| {
-        let model = crate::script::model_mut_of(lua);
+        let model = lua
+            .app_data_ref::<crate::script::ModelCell>()
+            .expect("model app_data");
         model.arena.frame(h).and_then(|f| f.name.clone())
     });
     mlua::Error::runtime(format!(
@@ -336,17 +426,27 @@ fn store_range(sb: &mut StatusBarState, min: f32, max: f32) -> bool {
 /// (`0x96187b`), which fires `OnValueChanged` when the new range clamps it.
 pub(crate) fn set_min_max(lua: &Lua, this: &Table, min: f32, max: f32) -> mlua::Result<()> {
     let min = min.min(max);
-    if !with_bar(lua, this, |sb| store_range(sb, min, max))? {
+    let moved = with_bar_paint(lua, this, |sb| {
+        let changed = store_range(sb, min, max);
+        (changed, changed)
+    })?;
+    if !moved {
         return Ok(());
     }
     fire_min_max_changed(lua, this, Some((min, max)))?;
-    let changed = with_bar(lua, this, reapply_value)?;
+    let changed = with_bar_paint(lua, this, |sb| {
+        let v = reapply_value(sb);
+        (v, v.is_some())
+    })?;
     fire_value_changed(lua, this, changed)
 }
 
 /// The setter (`0x961890`): [`store_value`], then `OnValueChanged` when it stored (`0x96192c`).
 fn set_value(lua: &Lua, this: &Table, v: f32) -> mlua::Result<()> {
-    let changed = with_bar(lua, this, |sb| store_value(sb, v))?;
+    let changed = with_bar_paint(lua, this, |sb| {
+        let out = store_value(sb, v);
+        (out, out.is_some())
+    })?;
     fire_value_changed(lua, this, changed)
 }
 
@@ -354,7 +454,11 @@ fn set_value(lua: &Lua, this: &Table, v: f32) -> mlua::Result<()> {
 /// ([`range_scripts`]) run right after, in the call.
 pub(crate) fn engine_set_min_max(lua: &Lua, bar: crate::widget::FrameHandle, min: f32, max: f32) {
     let min = min.min(max);
-    if engine_bar(lua, bar, |sb| store_range(sb, min, max)) == Some(true) {
+    if engine_bar_paint(lua, bar, |sb| {
+        let changed = store_range(sb, min, max);
+        (changed, changed)
+    }) == Some(true)
+    {
         range_scripts(lua, bar, min, max);
     }
 }
@@ -363,7 +467,7 @@ pub(crate) fn engine_set_min_max(lua: &Lua, bar: crate::widget::FrameHandle, min
 /// (`0x961859`), then the held value re-set and its `OnValueChanged` when the range clamps it
 /// (`0x96185e`-`0x96187b`).
 fn range_scripts(lua: &Lua, bar: crate::widget::FrameHandle, min: f32, max: f32) {
-    let id = crate::script::model_mut_of(lua).frame_id(bar);
+    let id = frame_id_quiet(lua, bar);
     if let Err(e) = event::fire_widget_handler(
         lua,
         id,
@@ -372,14 +476,24 @@ fn range_scripts(lua: &Lua, bar: crate::widget::FrameHandle, min: f32, max: f32)
     ) {
         crate::script::model_mut_of(lua).record_lua_error(&e);
     }
-    if let Some(value) = engine_bar(lua, bar, reapply_value).flatten() {
+    if let Some(value) = engine_bar_paint(lua, bar, |sb| {
+        let v = reapply_value(sb);
+        (v, v.is_some())
+    })
+    .flatten()
+    {
         fire_engine_value_changed(lua, bar, value);
     }
 }
 
 /// An engine caller's `SetValue` on `bar` (`0x961890`): [`store_value`], then its `OnValueChanged`, in the call.
 pub(crate) fn engine_set_value(lua: &Lua, bar: crate::widget::FrameHandle, v: f32) {
-    if let Some(value) = engine_bar(lua, bar, |sb| store_value(sb, v)).flatten() {
+    if let Some(value) = engine_bar_paint(lua, bar, |sb| {
+        let out = store_value(sb, v);
+        (out, out.is_some())
+    })
+    .flatten()
+    {
         fire_engine_value_changed(lua, bar, value);
     }
 }
@@ -387,7 +501,11 @@ pub(crate) fn engine_set_value(lua: &Lua, bar: crate::widget::FrameHandle, v: f3
 /// An engine step's range then value on `bar`, each script run in the call with no model borrow held: the plate bar's load, the range set at `0x9902e4` (`0x961800`, [`range_scripts`]) and the value set at `0x990300` (`0x961890`), silent when the bar already holds the clamped value (`0x9618dd`-`0x9618ea`); the plate cast bar's reset (`0x98f648`, `0x98f661`) and write (`0x98f071`, `0x98f08b`) are the same pair.
 pub(super) fn engine_load(lua: &Lua, bar: crate::widget::FrameHandle, min: f32, max: f32, v: f32) {
     let min = min.min(max);
-    if engine_bar(lua, bar, |sb| store_range(sb, min, max)) == Some(true) {
+    if engine_bar_paint(lua, bar, |sb| {
+        let changed = store_range(sb, min, max);
+        (changed, changed)
+    }) == Some(true)
+    {
         range_scripts(lua, bar, min, max);
     }
     engine_value(lua, bar, v);
@@ -395,22 +513,40 @@ pub(super) fn engine_load(lua: &Lua, bar: crate::widget::FrameHandle, min: f32, 
 
 /// An engine step's value on `bar`, its script run in the call with no model borrow held (`0x961890`): the plate cast bar's per-frame value (`0x98edfe`).
 pub(super) fn engine_value(lua: &Lua, bar: crate::widget::FrameHandle, v: f32) {
-    if let Some(value) = engine_bar(lua, bar, |sb| store_value(sb, v)).flatten() {
+    if let Some(value) = engine_bar_paint(lua, bar, |sb| {
+        let out = store_value(sb, v);
+        (out, out.is_some())
+    })
+    .flatten()
+    {
         fire_engine_value_changed(lua, bar, value);
     }
 }
 
-/// Run `f` over `bar`'s StatusBar state, `None` when it is no StatusBar.
-fn engine_bar<T>(
+/// Run `f` over `bar`'s StatusBar state without bumping `epoch`, marking `sb.bar` for paint patch
+/// when `f` reports a change; `None` when it is no StatusBar.
+fn engine_bar_paint<T>(
     lua: &Lua,
     bar: crate::widget::FrameHandle,
-    f: impl FnOnce(&mut StatusBarState) -> T,
+    f: impl FnOnce(&mut StatusBarState) -> (T, bool),
 ) -> Option<T> {
     let mut model = crate::script::model_mut_of(lua);
-    match &mut model.arena.frame_mut(bar)?.kind_state {
-        KindState::StatusBar(sb) => Some(f(sb)),
+    let quiet = model.epoch();
+    let res = match model.arena.frame_mut(bar).map(|fr| &mut fr.kind_state) {
+        Some(KindState::StatusBar(sb)) => {
+            let (out, changed) = f(sb);
+            Some((out, changed, sb.bar))
+        }
         _ => None,
+    };
+    model.set_epoch(quiet);
+    let (out, changed, bar_region) = res?;
+    if changed {
+        if let Some(rh) = bar_region {
+            model.mark_paint(&[crate::order::ZTarget::Region(rh)]);
+        }
     }
+    Some(out)
 }
 
 /// Fire `OnMinMaxChanged(min, max)` when `range` carries a new range: the StatusBar's (slot
@@ -425,11 +561,8 @@ pub(super) fn fire_min_max_changed(
     let Some((min, max)) = range else {
         return Ok(());
     };
-    let id = {
-        let h = frame_handle_of(lua, this)?;
-        let mut model = crate::script::model_mut_of(lua);
-        model.frame_id(h)
-    };
+    let h = frame_handle_of(lua, this)?;
+    let id = frame_id_quiet(lua, h);
     if let Err(e) = event::fire_widget_handler(
         lua,
         id,
@@ -445,11 +578,8 @@ pub(super) fn fire_min_max_changed(
 /// model borrow.
 fn fire_value_changed(lua: &Lua, this: &Table, changed: Option<f32>) -> mlua::Result<()> {
     let Some(value) = changed else { return Ok(()) };
-    let id = {
-        let h = frame_handle_of(lua, this)?;
-        let mut model = crate::script::model_mut_of(lua);
-        model.frame_id(h)
-    };
+    let h = frame_handle_of(lua, this)?;
+    let id = frame_id_quiet(lua, h);
     if let Err(e) = event::fire_widget_handler(
         lua,
         id,
@@ -465,10 +595,7 @@ fn fire_value_changed(lua: &Lua, this: &Table, changed: Option<f32>) -> mlua::Re
 /// them from a GUID-watch callback on every server update, and that `SetValue` fires the script as
 /// any other does.
 pub(super) fn fire_engine_value_changed(lua: &Lua, bar: crate::widget::FrameHandle, value: f32) {
-    let id = {
-        let mut model = crate::script::model_mut_of(lua);
-        model.frame_id(bar)
-    };
+    let id = frame_id_quiet(lua, bar);
     if let Err(e) = event::fire_widget_handler(
         lua,
         id,

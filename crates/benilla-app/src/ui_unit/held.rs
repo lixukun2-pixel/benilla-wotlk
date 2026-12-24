@@ -395,6 +395,67 @@ impl UnitLive<'_, '_> {
         Some(Some(s))
     }
 
+    /// Zero-allocation scalar vitals of `guid` at the call, matching [`Self::state`] without
+    /// allocating strings, computing reactions/selection colors, or scanning group membership when
+    /// `UNIT_DYNFLAG_DEAD` (`0x20`) is clear.
+    pub(crate) fn vitals(&self, guid: u64) -> Option<Option<benilla_ui::script::UnitVitals>> {
+        self.index.as_ref()?;
+        let (_, _) = (self.names.as_deref()?, self.commands.as_deref()?);
+        let no_group = crate::ui_party::GroupState::default();
+        let group = self.group.as_deref().unwrap_or(&no_group);
+        let active = self.active.as_deref().and_then(|a| a.0);
+        let Some(store) = (guid != 0).then(|| self.store(guid)).flatten() else {
+            if let Some(v) = crate::ui_party::unheld_group_vitals(group, guid) {
+                return Some(Some(v));
+            }
+            return Some(crate::ui_party::unheld_pet_vitals(group, guid, |owner| {
+                self.store(owner).is_some()
+            }));
+        };
+        if Some(guid) == active {
+            let mut v = super::snapshot_vitals(store, guid, true);
+            v.is_player = true;
+            v.group_roles = group.own_roles;
+            return Some(Some(v));
+        }
+        let is_unit = store.0.is_unit();
+        if !is_unit
+            && (benilla_protocol::guid::is_gameobject(guid)
+                || benilla_protocol::guid::is_item(guid))
+        {
+            return Some(Some(benilla_ui::script::UnitVitals {
+                guid,
+                ..Default::default()
+            }));
+        }
+        // `in_group` only affects `unit_shown_health_for` / `unit_shown_power_for` when
+        // `UNIT_DYNFLAG_DEAD` (0x20, feign death) is set; skip the 25-member scan otherwise.
+        let in_group = if store.0.unit_dynamic_flags() & 0x20 != 0 {
+            let self_store = active
+                .and_then(|g| self.store(g))
+                .filter(|s| matches!(s.0.object_type(), Some(ObjectType::Player)));
+            is_party_or_raid_member_or_pet(
+                guid,
+                active,
+                self_store,
+                group,
+                self.index.as_deref(),
+                &self.stores,
+            )
+        } else {
+            false
+        };
+        let mut v = super::snapshot_vitals(store, guid, in_group);
+        v.is_player = benilla_protocol::guid::is_player(guid);
+        if is_unit {
+            if let Some(m) = group.members.iter().find(|m| m.guid == guid) {
+                v.is_player = true;
+                v.group_roles = m.roles;
+            }
+        }
+        Some(Some(v))
+    }
+
     /// The guild `GetGuildInfo` reads of the held player `guid` (`0x5eaaf0`): the cache's record,
     /// asked for on a miss with its callback (`0x5eab7a`).
     pub(crate) fn guild(&self, guid: u64) -> Option<Option<benilla_ui::script::UnitGuild>> {

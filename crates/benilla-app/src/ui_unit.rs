@@ -663,6 +663,72 @@ pub(crate) fn snapshot(
     }
 }
 
+/// Zero-allocation scalar vitals snapshot of a streamed descriptor, matching [`snapshot`] for
+/// every field on [`benilla_ui::script::UnitVitals`].
+pub(crate) fn snapshot_vitals(
+    store: &ObjectStore,
+    guid: u64,
+    in_group: bool,
+) -> benilla_ui::script::UnitVitals {
+    let power_type = store.0.unit_power_type();
+    let flags = store.0.unit_flags();
+    let player_flags = store.0.player_flags();
+    let byte2 = store.0.unit_byte2_flags();
+    benilla_ui::script::UnitVitals {
+        exists: true,
+        has_object: true,
+        is_connected: true,
+        guid,
+        health: store.0.unit_shown_health_for(in_group).unwrap_or(0),
+        max_health: store.0.unit_max_health().unwrap_or(0),
+        level: store.0.unit_level().unwrap_or(0),
+        power_type,
+        power: store
+            .0
+            .unit_shown_power_for(power_type, in_group)
+            .unwrap_or(0),
+        max_power: store.0.unit_shown_max_power(power_type).unwrap_or(0),
+        shown_powers: std::array::from_fn(|ty| {
+            store
+                .0
+                .unit_shown_power_for(ty as u8, in_group)
+                .unwrap_or(0)
+        }),
+        shown_max_powers: std::array::from_fn(|ty| {
+            store.0.unit_shown_max_power(ty as u8).unwrap_or(0)
+        }),
+        dead: store.0.unit_reads_dead(),
+        ghost: store.0.player_is_ghost(),
+        charmed: store.0.unit_charmed_by().is_some(),
+        controlling: store.0.unit_charm().is_some() || store.0.unit_summon().is_some(),
+        tapped: store.0.unit_tapped(),
+        tapped_by_player: store.0.unit_tapped_by_player(),
+        group_leader: store.0.player_is_group_leader(),
+        player_flags,
+        afk: player_flags & 0x2 != 0,
+        dnd: player_flags & 0x4 != 0,
+        sex: match store.0.unit_gender() {
+            Some(0) => 2,
+            Some(1) => 3,
+            _ => 0,
+        },
+        pvp: byte2 & 0x1 != 0,
+        player_controlled: flags & 0x8 != 0,
+        flags,
+        dynamic_flags: store.0.unit_dynamic_flags(),
+        owner: store
+            .0
+            .unit_summoned_by()
+            .or_else(|| store.0.unit_charmed_by())
+            .or_else(|| store.0.unit_created_by())
+            .unwrap_or(0),
+        in_combat: flags & crate::player::UNIT_FLAG_IN_COMBAT != 0,
+        is_pvp_ffa: byte2 & 0x4 != 0,
+        pvp_sanctuary: byte2 & 0x8 != 0,
+        ..Default::default()
+    }
+}
+
 /// The entry a unit's creature record is keyed by: the descriptor's `OBJECT_FIELD_ENTRY`
 /// (`unit+0x964` is stored by it, `0x72cf0a`), else the guid's entry slot before the fields stream.
 pub(crate) fn record_entry(guid: u64, store: Option<&ObjectStore>) -> Option<u32> {

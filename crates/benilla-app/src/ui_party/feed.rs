@@ -385,6 +385,51 @@ pub(crate) fn unheld_pet_state(
     Some(pets::record_state(group, guid, owner, exists))
 }
 
+/// Zero-allocation scalar vitals for an unheld group member (`0x60c2a0`).
+pub(crate) fn unheld_group_vitals(
+    group: &GroupState,
+    guid: u64,
+) -> Option<benilla_ui::script::UnitVitals> {
+    let m = group.members.iter().find(|m| m.guid == guid)?;
+    let stats = group.stats.get(&guid);
+    Some(benilla_ui::script::UnitVitals {
+        exists: true,
+        guid: m.guid,
+        health: stats.and_then(|s| s.cur_hp).unwrap_or(0),
+        max_health: stats.and_then(|s| s.max_hp).unwrap_or(0),
+        level: stats.and_then(|s| s.level).map_or(0, u32::from),
+        power_type: stats.map_or(0, PartyMemberStatsInfo::shown_power_type),
+        power: stats.map_or(0, PartyMemberStatsInfo::shown_power),
+        max_power: stats.map_or(0, PartyMemberStatsInfo::shown_max_power),
+        is_connected: stats.is_some_and(PartyMemberStatsInfo::is_online),
+        dead: stats.is_some_and(|s| s.has_status(member_status::DEAD)),
+        ghost: stats.is_some_and(|s| s.has_status(member_status::GHOST)),
+        pvp: stats.is_some_and(|s| s.has_status(member_status::PVP)),
+        is_pvp_ffa: stats.is_some_and(|s| s.has_status(member_status::PVP_FFA)),
+        afk: stats.is_some_and(|s| s.has_status(member_status::AFK)),
+        dnd: stats.is_some_and(|s| s.has_status(member_status::DND)),
+        in_vehicle: stats.is_some_and(PartyMemberStatsInfo::in_vehicle),
+        is_player: true,
+        group_roles: m.roles,
+        ..Default::default()
+    })
+}
+
+/// Zero-allocation scalar vitals for an unheld group pet (`0x60c2a0`).
+pub(crate) fn unheld_pet_vitals(
+    group: &GroupState,
+    guid: u64,
+    owner_held: impl Fn(u64) -> bool,
+) -> Option<benilla_ui::script::UnitVitals> {
+    let owner = group
+        .stats
+        .iter()
+        .find(|(_, r)| r.pet_guid == Some(guid))
+        .map(|(&owner, _)| owner)?;
+    let exists = group.roster_names_pet(owner, owner_held(owner));
+    Some(pets::record_vitals(group, guid, owner, exists))
+}
+
 /// `"party1".."party4"` → the roster entry it names.
 fn member_for_token<'a>(group: &'a GroupState, token: &str) -> Option<&'a GroupMemberEntry> {
     let n: usize = token.strip_prefix("party")?.parse().ok()?;

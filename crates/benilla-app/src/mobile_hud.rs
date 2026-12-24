@@ -3404,15 +3404,14 @@ if not ANILLA_GLUE_BOOTED then
   installServerConfigButton()
   disableLoginAutoFocus()
 
-  -- 防止手机上尚未配置服务器时（默认指向本机 127.0.0.1 / localhost）点击登录直接报错「已从服务器断开」
+  -- 仅在地址为空时拦截。本机服务端（127.0.0.1 / localhost）由同机服务端 App 提供，
+  -- 不能再像纯远程客户端那样禁止回环地址，否则本地单机模式无法登录。
   if AccountLogin_Login and not ANILLA_ORIG_ACCOUNT_LOGIN then
     ANILLA_ORIG_ACCOUNT_LOGIN = AccountLogin_Login
     AccountLogin_Login = function(...)
       local host = string.lower(tostring(ANILLA_CURRENT_SERVER_HOST or ""))
-      if host == "" or host == "localhost" or host == "127.0.0.1"
-        or string.find(host, "^localhost:") or string.find(host, "^127%.0%.0%.1:")
-      then
-        ANILLA_SERVER_ERROR("请先配置游戏服务器地址（例：192.168.1.25:3724）后再登录")
+      if host == "" then
+        ANILLA_SERVER_ERROR("请先配置游戏服务器地址（本机服务端填 127.0.0.1:3724）")
         return
       end
       return ANILLA_ORIG_ACCOUNT_LOGIN(...)

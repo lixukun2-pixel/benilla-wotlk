@@ -315,6 +315,11 @@ fn walk(
 ) -> Option<AuraState> {
     let now = model.now;
     if let Some(found) =
+        super::live::read_combat(|c| c.find_unit_aura(guid, now, raid, pick)).flatten()
+    {
+        return found;
+    }
+    if let Some(found) =
         super::live::read_live(|l| l.find_unit_aura(guid, now, raid, pick)).flatten()
     {
         return found;

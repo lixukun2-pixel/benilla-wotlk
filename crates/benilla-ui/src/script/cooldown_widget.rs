@@ -11,20 +11,49 @@ use crate::widget::{CooldownState, CooldownStep, FrameHandle, KindState};
 
 pub(super) const REG_COOLDOWN_METHODS: &str = "__benilla_cooldown_methods";
 
-/// Run `f` over a frame's Cooldown state; errors on any other receiver, since a caller can lift
-/// the method table onto another frame.
-fn with_cooldown<T>(
+/// Read a frame's Cooldown state without bumping the visual mutation epoch.
+fn with_cooldown_ref<T>(
     lua: &Lua,
     this: &Table,
-    f: impl FnOnce(&mut CooldownState) -> T,
+    f: impl FnOnce(&CooldownState) -> T,
 ) -> mlua::Result<T> {
     let h = frame_handle_of(lua, this)?;
-    let mut model = crate::script::model_mut_of(lua);
-    match model.arena.frame_mut(h).map(|f| &mut f.kind_state) {
+    let model = lua
+        .app_data_ref::<crate::script::ModelCell>()
+        .expect("model app_data");
+    match model.arena.frame(h).map(|f| &f.kind_state) {
         Some(KindState::Cooldown(c)) => Ok(f(c)),
         Some(_) => Err(mlua::Error::runtime("not a Cooldown")),
         None => Err(mlua::Error::runtime("stale frame handle")),
     }
+}
+
+/// Mutate a frame's Cooldown paint state without bumping the full visual epoch when only this
+/// cooldown's own sweep/render flags changed.
+fn with_cooldown_paint(
+    lua: &Lua,
+    this: &Table,
+    f: impl FnOnce(&mut CooldownState) -> bool,
+) -> mlua::Result<()> {
+    let h = frame_handle_of(lua, this)?;
+    let mut model = crate::script::model_mut_of(lua);
+    let quiet = model.epoch();
+    let changed = match model.arena.frame_mut(h).map(|f| &mut f.kind_state) {
+        Some(KindState::Cooldown(c)) => f(c),
+        Some(_) => {
+            model.set_epoch(quiet);
+            return Err(mlua::Error::runtime("not a Cooldown"));
+        }
+        None => {
+            model.set_epoch(quiet);
+            return Err(mlua::Error::runtime("stale frame handle"));
+        }
+    };
+    model.set_epoch(quiet);
+    if changed {
+        model.mark_paint(&[crate::order::ZTarget::Frame(h)]);
+    }
+    Ok(())
 }
 
 /// `GetTime()` in whole ms, the reference's tick count (`0x86ae20`), wrapping as a `u32` does.
@@ -57,7 +86,10 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
                         .unwrap_or(super::object::anchor_args::UNNAMED)
                 )));
             };
-            with_cooldown(lua, &this, |c| c.set(start, duration))?;
+            with_cooldown_paint(lua, &this, |c| {
+                c.set(start, duration);
+                true
+            })?;
             let h = frame_handle_of(lua, &this)?;
             event::set_shown(lua, h, true);
             Ok(())
@@ -68,22 +100,32 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     m.set(
         "SetReverse",
         lua.create_function(|lua, (this, on): (Table, Value)| {
-            with_cooldown(lua, &this, |c| c.reverse = truthy(&on))
+            let v = truthy(&on);
+            with_cooldown_paint(lua, &this, |c| {
+                let changed = c.reverse != v;
+                c.reverse = v;
+                changed
+            })
         })?,
     )?;
     m.set(
         "GetReverse",
-        lua.create_function(|lua, this: Table| with_cooldown(lua, &this, |c| c.reverse))?,
+        lua.create_function(|lua, this: Table| with_cooldown_ref(lua, &this, |c| c.reverse))?,
     )?;
     m.set(
         "SetDrawEdge",
         lua.create_function(|lua, (this, on): (Table, Value)| {
-            with_cooldown(lua, &this, |c| c.draw_edge = truthy(&on))
+            let v = truthy(&on);
+            with_cooldown_paint(lua, &this, |c| {
+                let changed = c.draw_edge != v;
+                c.draw_edge = v;
+                changed
+            })
         })?,
     )?;
     m.set(
         "GetDrawEdge",
-        lua.create_function(|lua, this: Table| with_cooldown(lua, &this, |c| c.draw_edge))?,
+        lua.create_function(|lua, this: Table| with_cooldown_ref(lua, &this, |c| c.draw_edge))?,
     )?;
 
     lua.set_named_registry_value(REG_COOLDOWN_METHODS, m)?;
@@ -114,8 +156,9 @@ pub(super) fn update(lua: &Lua, h: FrameHandle) {
             }
             _ => None,
         };
-        if !step.is_some_and(|(_, swept)| swept) {
-            model.set_epoch(quiet);
+        model.set_epoch(quiet);
+        if step.is_some_and(|(_, swept)| swept) {
+            model.mark_paint(&[crate::order::ZTarget::Frame(h)]);
         }
         step.is_some_and(|(step, _)| step == CooldownStep::Hide)
     };

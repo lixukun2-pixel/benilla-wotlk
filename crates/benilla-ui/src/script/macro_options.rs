@@ -319,7 +319,8 @@ fn holds(lua: &Lua, model: &Model, token: &str, c: &Condition<'_>) -> Option<boo
         // The player's running channel, by spell name when arguments say (`0x5efeb0`).
         "channeling" => {
             let player = model.player_guid();
-            let channel = super::live::read_live(|l| l.unit_cast(player, true))
+            let channel = super::live::read_combat(|c| c.unit_cast(player, true))
+                .or_else(|| super::live::read_live(|l| l.unit_cast(player, true)))
                 .flatten()
                 .filter(|c| model.now * 1000.0 < c.end_ms);
             match channel {

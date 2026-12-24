@@ -896,7 +896,8 @@ impl Model {
 
     /// The group's scalar cells at the call (`0x52bd10`, `[0xbeb608]`); with no view lent, a fixture's.
     pub(crate) fn group_cells(&self) -> party::GroupCells {
-        super::read_live(|l| l.group_cells())
+        super::read_combat(|c| c.group_cells())
+            .or_else(|| super::read_live(|l| l.group_cells()))
             .flatten()
             .unwrap_or_else(|| self.fixture_party.cells())
     }
@@ -918,7 +919,8 @@ impl Model {
 
     /// The guid's party slot and raid row at the call; with no view lent, a fixture's.
     pub(crate) fn group_membership(&self, guid: u64) -> party::GroupMembership {
-        super::read_live(|l| l.group_membership(guid))
+        super::read_combat(|c| c.group_membership(guid))
+            .or_else(|| super::read_live(|l| l.group_membership(guid)))
             .flatten()
             .unwrap_or_else(|| self.fixture_party.membership(guid))
     }
@@ -933,7 +935,8 @@ impl Model {
 
     /// The raid-target board at the call (`0x5728c0`); with no view lent, a fixture's.
     pub(crate) fn raid_targets(&self) -> [u64; 8] {
-        super::read_live(|l| l.raid_targets())
+        super::read_combat(|c| c.raid_targets())
+            .or_else(|| super::read_live(|l| l.raid_targets()))
             .flatten()
             .unwrap_or(self.fixture_raid_targets)
     }
@@ -1090,6 +1093,29 @@ impl Model {
             return self.unit_named(token, guid).map(Cow::Borrowed);
         }
         self.fixture_unit(token).map(Cow::Borrowed)
+    }
+
+    /// Zero-allocation scalar vitals for `token`: reads [`CombatRead::unit_vitals`] directly
+    /// without building a full [`UnitState`], falling back to `unit_state` / fixtures when no
+    /// combat view is lent.
+    pub(crate) fn unit_vitals(&self, token: &str) -> Option<super::UnitVitals> {
+        if let Some(resolved) = self.tokens().resolve_live(token, |ask| self.unit_name(ask)) {
+            let guid = resolved.ok().flatten()?;
+            if let Some(live) = super::read_combat(|c| c.unit_vitals(guid))
+                .flatten()
+                .or_else(|| {
+                    super::read_live(|l| l.unit_state(guid))
+                        .flatten()
+                        .map(|u| u.map(|s| super::UnitVitals::from_state(&s)))
+                })
+            {
+                return live;
+            }
+            return self
+                .unit_named(token, guid)
+                .map(super::UnitVitals::from_state);
+        }
+        self.fixture_unit(token).map(super::UnitVitals::from_state)
     }
 
     /// The state of `guid` itself, no token involved: its object read at the call through the lent
@@ -2276,10 +2302,8 @@ impl ModelCell {
         self.epoch = epoch;
     }
 
-    /// The model for a write that changes only how `targets` paint (an alpha, a tint): it leaves
-    /// the mutation count standing and marks them, so the extract re-reads those targets alone.
-    /// A write that moves anything else (layout, visibility, order, text) takes the plain borrow.
-    pub(crate) fn paint_mut(&mut self, targets: &[crate::order::ZTarget]) -> &mut Model {
+    /// Record paint-only marks on `targets` without bumping `epoch`.
+    pub(crate) fn mark_paint(&mut self, targets: &[crate::order::ZTarget]) {
         let marks = self.paint.get_mut();
         marks.count = marks.count.wrapping_add(1);
         if !marks.overflow {
@@ -2290,6 +2314,13 @@ impl ModelCell {
                 marks.targets.extend_from_slice(targets);
             }
         }
+    }
+
+    /// The model for a write that changes only how `targets` paint (an alpha, a tint): it leaves
+    /// the mutation count standing and marks them, so the extract re-reads those targets alone.
+    /// A write that moves anything else (layout, visibility, order, text) takes the plain borrow.
+    pub(crate) fn paint_mut(&mut self, targets: &[crate::order::ZTarget]) -> &mut Model {
+        self.mark_paint(targets);
         &mut self.inner
     }
 }

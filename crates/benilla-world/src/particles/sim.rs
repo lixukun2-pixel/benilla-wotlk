@@ -639,6 +639,13 @@ pub(super) fn simulate_particles(
                     if let Some(at) = subject {
                         if owner_hidden
                             || !crate::view::within_farclip(farclip, cam_pos, cam_fwd, at, 0.0)
+                            || !frustum.intersects_sphere(
+                                &CullSphere {
+                                    center: at.into(),
+                                    radius: 24.0,
+                                },
+                                false,
+                            )
                         {
                             if !emitter.gated {
                                 emitter.gated = true;
@@ -896,17 +903,19 @@ pub(super) fn simulate_particles(
                         Vec3::from(def.position)
                     }
                 });
-                let env = StepEnv::new(
-                    dt,
-                    g,
-                    drag,
-                    anchored,
-                    kill_origin,
-                    follow,
-                    now.lifespan,
-                    def.lifespan_vary,
-                );
-                integrate_pool_with_tumble(particles, tumble, &env);
+                if !particles.is_empty() || !tumble.is_empty() {
+                    let env = StepEnv::new(
+                        dt,
+                        g,
+                        drag,
+                        anchored,
+                        kill_origin,
+                        follow,
+                        now.lifespan,
+                        def.lifespan_vary,
+                    );
+                    integrate_pool_with_tumble(particles, tumble, &env);
+                }
 
                 // 2. Emit: [`accumulate_emission`] owes births from a continuous pour or a burst's
                 //    rising edge, at the rate track step-sampled on the clip clock; the enabled track
@@ -1016,28 +1025,32 @@ pub(super) fn simulate_particles(
                         &mut child.rng,
                     );
                     let c_now = child.def.params.sample(None, *age, f64::from(*age));
-                    drive_child(
-                        child,
-                        &c_now,
-                        particles,
-                        c_rate,
-                        c_emitting,
-                        density * dist_lod,
-                        dt,
-                        anchored,
-                        &emit_place,
-                    );
-                    let c_env = StepEnv::new(
-                        dt,
-                        c_now.gravity,
-                        child.def.drag,
-                        anchored,
-                        None,
-                        Vec3::ZERO,
-                        c_now.lifespan,
-                        child.def.lifespan_vary,
-                    );
-                    integrate_pool(&mut child.particles, &c_env);
+                    if !particles.is_empty() {
+                        drive_child(
+                            child,
+                            &c_now,
+                            particles,
+                            c_rate,
+                            c_emitting,
+                            density * dist_lod,
+                            dt,
+                            anchored,
+                            &emit_place,
+                        );
+                    }
+                    if !child.particles.is_empty() {
+                        let c_env = StepEnv::new(
+                            dt,
+                            c_now.gravity,
+                            child.def.drag,
+                            anchored,
+                            None,
+                            Vec3::ZERO,
+                            c_now.lifespan,
+                            child.def.lifespan_vary,
+                        );
+                        integrate_pool(&mut child.particles, &c_env);
+                    }
                 }
 
                 // 3. Expand each pool once its texture is resident, never the fallback. The anchor is
@@ -1067,6 +1080,45 @@ pub(super) fn simulate_particles(
                 // A geometry emitter draws instances ([`super::model`]), never quads.
                 let textured = images.contains(&*texture);
                 let want_quads = def.geometry_model.is_none() && textured;
+                // `$WOW_EMIT_DUMP`, here so `live` counts this frame's births.
+                if emit_dump {
+                    dumps_cell
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .emit
+                        .dump(
+                            dump_owner,
+                            &super::emitdump::Decision {
+                                def,
+                                seq: clock_seq,
+                                elapsed: elapsed_s,
+                                rate,
+                                emitting,
+                                live: particles.len(),
+                                now: &now,
+                                at: emitter_world,
+                            },
+                        );
+                }
+                // `$WOW_PARTICLE_DEPTHDUMP` over this pool's quads; booths draw to their own target.
+                let dump_at = dump_frame
+                    .filter(|_| {
+                        !is_booth
+                            && def.geometry_model.is_none()
+                            && !particles.is_empty()
+                            && super::depthdump::bone_selected(u32::from(def.bone))
+                    })
+                    // The world point: `emitter_world` is in the stored frame.
+                    .map(|fidx| (fidx, ride.to_world(emitter_world)));
+                let has_parent = (want_quads && !particles.is_empty()) || dump_at.is_some();
+                let has_kids = children
+                    .iter()
+                    .any(|c| !c.particles.is_empty() && images.contains(&c.texture));
+                // Nothing to expand or commit: skip water-interleave classification, spec build,
+                // and pushing a ~600-byte `(ExpandJob, CommitJob)` into `scratch.walked`.
+                if !has_parent && !has_kids {
+                    return;
+                }
                 // One rung for every effect of a model, plus the water interleave: a cloud on the eye's
                 // far side sorts under the water pass, classified once per model. Static doodads never
                 // move, so cache their verdict until water surfaces change or the eye crosses water.
@@ -1116,36 +1168,6 @@ pub(super) fn simulate_particles(
                     } else {
                         0.0
                     };
-                // `$WOW_EMIT_DUMP`, here so `live` counts this frame's births.
-                if emit_dump {
-                    dumps_cell
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .emit
-                        .dump(
-                            dump_owner,
-                            &super::emitdump::Decision {
-                                def,
-                                seq: clock_seq,
-                                elapsed: elapsed_s,
-                                rate,
-                                emitting,
-                                live: particles.len(),
-                                now: &now,
-                                at: emitter_world,
-                            },
-                        );
-                }
-                // `$WOW_PARTICLE_DEPTHDUMP` over this pool's quads; booths draw to their own target.
-                let dump_at = dump_frame
-                    .filter(|_| {
-                        !is_booth
-                            && def.geometry_model.is_none()
-                            && !particles.is_empty()
-                            && super::depthdump::bone_selected(u32::from(def.bone))
-                    })
-                    // The world point: `emitter_world` is in the stored frame.
-                    .map(|fidx| (fidx, ride.to_world(emitter_world)));
                 // The model's committed light, shared by its child draws: one light node per model.
                 let committed = owner_mul.committed_light(lit_by);
                 let spec = EffectDrawSpec {

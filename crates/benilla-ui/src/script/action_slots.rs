@@ -4,7 +4,7 @@
 //! it holds the macros and the sets.
 
 use super::action::{ACTION_KIND_EQUIPMENT_SET, ACTION_KIND_MACRO};
-use super::live::{read_live, write_live};
+use super::live::{read_combat, read_live, write_live};
 use super::model::Model;
 
 /// A slot's word, split.
@@ -48,7 +48,11 @@ fn stand_in<R>(_: &Model, _: u32, _: impl FnOnce(&super::ActionSlot) -> R) -> Op
 
 /// The 1-based `action`'s word, `None` for an empty slot.
 pub(crate) fn word(model: &Model, action: u32) -> Option<Word> {
-    match read_live(|l| l.action_word(slot(action))).flatten() {
+    let s = slot(action);
+    match read_combat(|c| c.action_word(s))
+        .or_else(|| read_live(|l| l.action_word(s)))
+        .flatten()
+    {
         Some(packed) => Word::of(packed),
         None => stand_in(model, action, |s| Word {
             kind: s.kind,
