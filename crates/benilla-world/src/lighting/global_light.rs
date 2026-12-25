@@ -226,14 +226,22 @@ struct EnhFrameState {
 /// 近景逐像素点光源距离上限（码），供片元阶段快速剪枝循环。
 const NEAR_POINT_RADIUS_SQ: f32 = 85.0 * 85.0;
 
+/// 将阶段一画质增强的只读输入与每帧平滑态聚合为单一 `SystemParam`，
+/// 避免 `build_light_data` 参数总数超过 Bevy 的 16 元组上限。
+#[derive(bevy::ecs::system::SystemParam)]
+struct EnhInputs<'w, 's> {
+    enhance: Option<Res<'w, VisualEnhancement>>,
+    weather: Option<Res<'w, WeatherState>>,
+    map: Option<Res<'w, CurrentMap>>,
+    state: Local<'s, EnhFrameState>,
+}
+
 /// Packs the resolved [`WowLighting`], the fog toggle, the farclip and the nearest point lights
 /// into the std430 blob.
 #[allow(clippy::type_complexity)]
 fn build_light_data(
     light: Res<WowLighting>,
-    enhance: Option<Res<VisualEnhancement>>,
-    weather: Option<Res<WeatherState>>,
-    map: Option<Res<CurrentMap>>,
+    mut enh_in: EnhInputs,
     debug: Res<DebugState>,
     view: Res<ViewDistance>,
     character_ambient: Option<Res<super::CharacterAmbient>>,
@@ -246,12 +254,14 @@ fn build_light_data(
     portals: Query<&crate::wmo_portal::WmoPortalInstance>,
     mut data: ResMut<WowLightData>,
     time: Res<Time>,
-    mut enh_state: Local<EnhFrameState>,
     mut last_dump: Local<f64>,
     mut last_rows_dump: Local<f64>,
 ) {
     let l = &*light;
-    let enh = enhance.map_or(VisualEnhancement::VANILLA, |e| e.sanitized());
+    let enh = enh_in
+        .enhance
+        .as_deref()
+        .map_or(VisualEnhancement::VANILLA, |e| e.sanitized());
     let terrain = terrain.map_or_else(Default::default, |t| *t);
     let fog_enable = if debug.lighting.disable_fog { 0.0 } else { 1.0 };
     let farclip = view.farclip;
@@ -392,7 +402,8 @@ fn build_light_data(
     // 保证静止帧的脏检测（`data.0 != fresh`）与原版 100% 一致、零多余上传。
     if !enh.is_vanilla() {
         let dt = time.delta_secs().clamp(0.0, 0.25);
-        let cur_map = map.as_deref().map(|m| m.0);
+        let cur_map = enh_in.map.as_deref().map(|m| m.0);
+        let enh_state = &mut *enh_in.state;
         let teleported = enh_state.last_map != cur_map
             || enh_state
                 .last_cam
@@ -409,11 +420,13 @@ fn build_light_data(
         enh_state.last_map = cur_map;
         enh_state.last_cam = Some(cam_pos);
 
-        let rain_dens = weather
+        let rain_dens = enh_in
+            .weather
             .as_deref()
             .filter(|w| w.kind == WeatherKind::Rain && w.effect_density > 0.05)
             .map_or(0.0, |w| w.effect_density.clamp(0.0, 1.0));
-        let weather_dens = weather
+        let weather_dens = enh_in
+            .weather
             .as_deref()
             .map_or(0.0, |w| w.effect_density.clamp(0.0, 1.0));
 
@@ -487,7 +500,7 @@ fn build_light_data(
         fresh.rows[25] = [sky_zen[0], sky_zen[1], sky_zen[2], rain_dens];
         fresh.rows[26] = [cel_tint[0], cel_tint[1], cel_tint[2], anim_clock];
     } else {
-        enh_state.wetness = 0.0;
+        enh_in.state.wetness = 0.0;
     }
     // `WOW_POINTS_DUMP=1` prints the nearest 8 packed lights once a second; `=frame` every frame,
     // which a pool that changes frame to frame needs.
