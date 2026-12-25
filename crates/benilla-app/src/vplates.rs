@@ -620,6 +620,200 @@ pub(crate) struct PlateDriveLocals {
     last_class_colours: Option<bool>,
 }
 
+/// 姓名板视线遮挡（LOS）单目标缓存条目：记录上次检测时的摄像机位置、单位位置、
+/// 世界碰撞体版本号（[`benilla_world::collision::ColliderEpoch`]）与真实时间戳。
+#[derive(Clone, Copy)]
+struct PlateLosEntry {
+    cam: Vec3,
+    target: Vec3,
+    epoch: u64,
+    time: f64,
+    visible: bool,
+}
+
+/// 缓存有效时长（秒）：原地不动时每秒最多重检约 10 次，几乎零射线开销。
+const PLATE_LOS_CACHE_TTL_SECS: f64 = 0.10;
+/// 摄像机位移超过 0.2 码（0.2²）立即失效重检，保证进门转角瞬间显现血条。
+const PLATE_LOS_CAM_MOVE_SQ: f32 = 0.04;
+/// 单位位移超过 0.25 码（0.25²）立即失效重检。
+const PLATE_LOS_TARGET_MOVE_SQ: f32 = 0.0625;
+/// 2.5 码（2.5²）贴脸目标免检，防止近身缠斗时穿模误隐藏。
+const PLATE_LOS_NEAR_EXEMPT_SQ: f32 = 6.25;
+
+/// 检测摄像机到目标指定采样点之间是否无地形或 WMO 实墙遮挡（基于 `PickOccluder`，
+/// 天然放行透明窗户玻璃、半透明栏杆、草丛植被与装饰杂物，仅阻挡山体、建筑实墙与副本楼层隔断）。
+fn plate_point_clear(
+    spatial: &avian3d::prelude::SpatialQuery,
+    occluders: &Query<(), With<benilla_world::collision::PickOccluder>>,
+    filter: &avian3d::prelude::SpatialQueryFilter,
+    cam_pos: Vec3,
+    point: Vec3,
+) -> bool {
+    let delta = point - cam_pos;
+    let dist = delta.length();
+    if dist <= 0.80 {
+        return true;
+    }
+    let Ok(dir) = Dir3::new(delta) else {
+        return true;
+    };
+    // 起点沿视线前推 0.15 码，避免摄像机紧贴墙面时在 t=0 误撞背后表面；
+    // 终点回缩 0.40 码，避免贴墙站立的怪物因边缘碰壁导致血条闪烁。
+    let ray_start = cam_pos + *dir * 0.15;
+    let ray_len = dist - 0.55;
+    if ray_len <= 0.10 {
+        return true;
+    }
+    spatial
+        .cast_ray_predicate(ray_start, dir, ray_len, true, filter, &|e| {
+            occluders.contains(e)
+        })
+        .is_none()
+}
+
+/// 仅对屏幕视野内、41 码以内（竞技场不限距）的活体候选单位执行带缓存的 2 点视线遮挡检测
+/// （胸口 + 眼部/头顶，任一点通透即判定可见），返回被墙体/山体/副本隔房完全遮挡的实体集合。
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn probe_plate_los(
+    spatial: avian3d::prelude::SpatialQuery,
+    occluders: Query<(), With<benilla_world::collision::PickOccluder>>,
+    epoch: Option<Res<benilla_world::collision::ColliderEpoch>>,
+    time: Option<Res<Time<Real>>>,
+    camera: Query<(&Camera, &Transform), With<WorldCamera>>,
+    self_q: Query<&Transform, With<SelfPlayer>>,
+    units: Query<
+        (
+            Entity,
+            &NetEntity,
+            &Guid,
+            &Transform,
+            Option<&ObjectStore>,
+            Option<&InheritedVisibility>,
+        ),
+        Without<SelfPlayer>,
+    >,
+    anchor_q: (
+        Query<&BoneAttach>,
+        Query<&benilla_world::rig_anim::RigPose>,
+        Query<&OverheadFallback>,
+        Query<&GlobalTransform>,
+        Query<(), With<crate::entities::mount::MountChild>>,
+    ),
+    maps: Option<Res<benilla_assets::MapCatalogRes>>,
+    map: Option<Res<benilla_world::world_map::CurrentMap>>,
+    mut cache: Local<std::collections::HashMap<u64, PlateLosEntry>>,
+) -> EntityHashSet {
+    let mut occluded = EntityHashSet::default();
+    let (Ok((cam, cam_pose)), Ok(self_tf)) = (camera.single(), self_q.single()) else {
+        cache.clear();
+        return occluded;
+    };
+    let Some(viewport) = cam.logical_viewport_size() else {
+        cache.clear();
+        return occluded;
+    };
+    let cam_tf = GlobalTransform::from(*cam_pose);
+    let cam_pos = cam_pose.translation;
+    let cur_epoch = epoch.as_deref().map_or(0, |e| e.get());
+    let now = time.as_deref().map_or(0.0, |t| t.elapsed_secs_f64());
+    let filter = benilla_world::collision::WorldCollision::pick_filter();
+    let in_arena = maps
+        .as_deref()
+        .zip(map.as_deref())
+        .and_then(|(m, id)| m.0.instance_type(id.0))
+        == Some(INSTANCE_TYPE_ARENA);
+
+    let mut seen = std::collections::HashSet::new();
+    for (entity, net, guid, tf, store, drawn) in &units {
+        if !matches!(net.kind, EntityKind::Unit | EntityKind::Player) {
+            continue;
+        }
+        if store.is_some_and(|s| s.0.unit_flags() & (1 << 25) != 0) {
+            continue;
+        }
+        if store.is_none_or(|s| s.0.unit_health().unwrap_or(0) == 0) {
+            continue;
+        }
+        if drawn.is_some_and(|v| !v.get()) {
+            continue;
+        }
+        if !in_arena && (tf.translation - self_tf.translation).length_squared() > MAX_DIST_SQ {
+            continue;
+        }
+        let anchor = overhead_anchor(
+            entity,
+            tf,
+            &anchor_q.0,
+            &anchor_q.1,
+            &anchor_q.2,
+            &anchor_q.3,
+            &anchor_q.4,
+        );
+        let head_plate = anchor + Vec3::Y * PLATE_LIFT;
+        // 仅对当前投影在屏幕范围内的单位做遮挡检测，镜头背后与屏外零射线开销。
+        if crate::ui_pass::project_overlay(cam, &cam_tf, head_plate, viewport).is_none() {
+            continue;
+        }
+
+        seen.insert(guid.0);
+        let unit_h = (anchor.y - tf.translation.y).clamp(0.8, 4.5);
+        let chest = Vec3::new(
+            tf.translation.x,
+            tf.translation.y + unit_h * 0.58,
+            tf.translation.z,
+        );
+        if (chest - cam_pos).length_squared() < PLATE_LOS_NEAR_EXEMPT_SQ {
+            cache.insert(
+                guid.0,
+                PlateLosEntry {
+                    cam: cam_pos,
+                    target: tf.translation,
+                    epoch: cur_epoch,
+                    time: now,
+                    visible: true,
+                },
+            );
+            continue;
+        }
+
+        if let Some(entry) = cache.get(&guid.0).copied() {
+            if entry.epoch == cur_epoch
+                && (now - entry.time).abs() < PLATE_LOS_CACHE_TTL_SECS
+                && (cam_pos - entry.cam).length_squared() < PLATE_LOS_CAM_MOVE_SQ
+                && (tf.translation - entry.target).length_squared() < PLATE_LOS_TARGET_MOVE_SQ
+            {
+                if !entry.visible {
+                    occluded.insert(entity);
+                }
+                continue;
+            }
+        }
+
+        let eye = Vec3::new(
+            anchor.x,
+            (anchor.y - 0.12).max(tf.translation.y + 0.45),
+            anchor.z,
+        );
+        let visible = plate_point_clear(&spatial, &occluders, &filter, cam_pos, chest)
+            || plate_point_clear(&spatial, &occluders, &filter, cam_pos, eye);
+        cache.insert(
+            guid.0,
+            PlateLosEntry {
+                cam: cam_pos,
+                target: tf.translation,
+                epoch: cur_epoch,
+                time: now,
+                visible,
+            },
+        );
+        if !visible {
+            occluded.insert(entity);
+        }
+    }
+    cache.retain(|k, _| seen.contains(k));
+    occluded
+}
+
 /// Every frame, at the world render's plate step (`0x4f90af`, `0x4f90dd`): gate the units and solve
 /// each plate's seat with the inputs read up front ([`gate_plates`]), then, with no borrow left,
 /// lend the `World` around the widget layer's walk, so a plate's `OnShow`, `OnHide` and its bar's
@@ -639,9 +833,11 @@ pub(crate) fn drive_vplates(
     let mut script = world
         .get_non_send_resource::<benilla_ui::script::UiScript>()
         .map(benilla_ui::script::UiScript::share);
-    let (allow_overlap, class_colours) = world
+    let (allow_overlap, class_colours, any_plates) = world
         .get_resource::<VPlateMode>()
-        .map_or((true, false), |m| (m.allow_overlap, m.class_colours));
+        .map_or((true, false, false), |m| {
+            (m.allow_overlap, m.class_colours, m.enemies || m.friends)
+        });
     // Non-field reaction callers (`0x5d0850`, `0x5d0a10`, `0x5d15d0`, `0x5d20a0` for reputations;
     // `0x52d410`, `0x52d6e0` for party changes) call `0x71f8f0` -> `0x98ee30`; arm the colours
     // flag when `Reputations` or `GroupState` changed this frame.
@@ -656,7 +852,25 @@ pub(crate) fn drive_vplates(
     }
     states.clear();
     walk.clear();
-    let step = gate_plates(state.get_mut(world), script.as_mut(), (states, walk));
+    // 移动端默认开启姓名板防穿墙遮挡：仅当存在完整物理世界且开关启用时执行射线预筛，
+    // 桌面原版与无物理单元测试零开销、零影响。
+    let los_enabled = any_plates
+        && script.as_ref().is_some_and(|s| s.world_ui_visible())
+        && world
+            .get_resource::<crate::mobile_hud::MobileHudSnapshot>()
+            .is_some_and(|s| s.settings.nameplate_los)
+        && world.contains_resource::<benilla_world::collision::MoverTraceExclusions>();
+    let occluded = if los_enabled {
+        world.run_system_cached(probe_plate_los).unwrap_or_default()
+    } else {
+        EntityHashSet::default()
+    };
+    let step = gate_plates(
+        state.get_mut(world),
+        script.as_mut(),
+        &occluded,
+        (states, walk),
+    );
     let Some(script) = script.as_mut() else {
         return;
     };
@@ -709,6 +923,7 @@ fn refuse_all(
 fn gate_plates(
     p: PlateDrive,
     script: Option<&mut benilla_ui::script::UiScript>,
+    occluded: &EntityHashSet,
     (states, walk): (&mut Vec<PlateState>, &mut Vec<PlateVisit>),
 ) -> PlateStep {
     let PlateDrive {
@@ -805,6 +1020,10 @@ fn gate_plates(
         // The world-object visibility test (`0x72b060` -> `0x77f0b0`, `0x734512`): a unit whose
         // body is not drawn gets no plate.
         if drawn.is_some_and(|v| !v.get()) {
+            continue;
+        }
+        // 视线遮挡剔除（隔墙 / 隔山 / 副本隔房间），在排版占位前释放其血条。
+        if occluded.contains(&entity) {
             continue;
         }
         // The range leg, measured from the camera's unit, the player's body; skipped in arenas.

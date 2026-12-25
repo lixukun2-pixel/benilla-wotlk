@@ -170,6 +170,8 @@ pub struct MobileSettings {
     pub loot_x: f32,
     /// 移动端拾取浮窗记忆位置 Y（相对 UIParent TOPLEFT 垂直偏移，像素，负值向下）。
     pub loot_y: f32,
+    /// 姓名板防穿墙遮挡（隐藏隔墙、隔山、副本隔房间的怪物血条，默认开启）。
+    pub nameplate_los: bool,
 }
 
 impl Default for MobileSettings {
@@ -195,6 +197,7 @@ impl Default for MobileSettings {
             bag_merge: true,
             loot_x: 58.0,
             loot_y: -110.0,
+            nameplate_los: true,
         }
     }
 }
@@ -312,7 +315,7 @@ impl MobileSettings {
             "cam_sens_x={:.2}\ncam_sens_y={:.2}\ncam_slop_px={:.0}\ncam_invert_y={}\nperf_overlay={}\n\
              gfx_render_scale={:.2}\ngfx_farclip={:.0}\ngfx_fps_cap={}\ngfx_particle_density={:.1}\n\
              gfx_clutter={}\ngfx_shadow={}\ngfx_base_mip={}\ngfx_tex_filter={}\ngfx_tex_max_dim={}\n\
-             gfx_glow={}\ngfx_vsync_mode={}\ngfx_drs={}\nbag_merge={}\nloot_x={:.0}\nloot_y={:.0}\n",
+             gfx_glow={}\ngfx_vsync_mode={}\ngfx_drs={}\nbag_merge={}\nloot_x={:.0}\nloot_y={:.0}\nnameplate_los={}\n",
             self.cam_sens_x,
             self.cam_sens_y,
             self.cam_slop_px,
@@ -333,6 +336,7 @@ impl MobileSettings {
             u8::from(self.bag_merge),
             self.loot_x,
             self.loot_y,
+            u8::from(self.nameplate_los),
         )
     }
 
@@ -366,6 +370,7 @@ impl MobileSettings {
                 "bag_merge" => s.bag_merge = v != "0",
                 "loot_x" => s.loot_x = v.parse().unwrap_or(s.loot_x),
                 "loot_y" => s.loot_y = v.parse().unwrap_or(s.loot_y),
+                "nameplate_los" => s.nameplate_los = v != "0",
                 _ => {}
             }
         }
@@ -732,6 +737,7 @@ if not ANILLA_MOBILE_BOOTED then
   if ANILLA_BAG_MERGE == nil then ANILLA_BAG_MERGE = true end
   if ANILLA_LOOT_X == nil then ANILLA_LOOT_X = 58 end
   if ANILLA_LOOT_Y == nil then ANILLA_LOOT_Y = -110 end
+  if ANILLA_NAMEPLATE_LOS == nil then ANILLA_NAMEPLATE_LOS = true end
 
   local function safeHide(f)
     if not f then return end
@@ -1002,6 +1008,9 @@ if not ANILLA_MOBILE_BOOTED then
     if camWidgets.invert then
       camWidgets.invert:SetChecked(ANILLA_CAM_INVERT and 1 or nil)
     end
+    if camWidgets.nameplateLos then
+      camWidgets.nameplateLos:SetChecked((ANILLA_NAMEPLATE_LOS ~= false) and 1 or nil)
+    end
   end
 
   local function ensureCameraSettingsDialog()
@@ -1013,8 +1022,8 @@ if not ANILLA_MOBILE_BOOTED then
     local dlg = CreateFrame("Frame", "AnillaCameraSettingsFrame", UIParent)
     dlg:SetFrameStrata("DIALOG")
     dlg:SetFrameLevel(120)
-    dlg:SetWidth(372)
-    dlg:SetHeight(296)
+    dlg:SetWidth(396)
+    dlg:SetHeight(328)
     dlg:SetPoint("CENTER", UIParent, "CENTER", 0, 12)
     if dlg.EnableMouse then dlg:EnableMouse(true) end
     if dlg.SetBackdrop then
@@ -1033,7 +1042,7 @@ if not ANILLA_MOBILE_BOOTED then
     pcall(function() title:SetFont(fontPath, 15, fontFlags) end)
     title:SetTextColor(1.0, 0.84, 0.24, 1.0)
     title:SetPoint("TOP", dlg, "TOP", 0, -18)
-    title:SetText("视角滑动灵敏度设置")
+    title:SetText("视角与显示设置")
 
     local sub = dlg:CreateFontString(nil, "OVERLAY")
     pcall(function() sub:SetFont(fontPath, 11, fontFlags) end)
@@ -1176,6 +1185,24 @@ if not ANILLA_MOBILE_BOOTED then
     end
     camWidgets.invert = invCheck
 
+    local losCheck = CreateFrame("CheckButton", "AnillaNameplateLosCheck", dlg, "UICheckButtonTemplate")
+    losCheck:SetPoint("TOPLEFT", dlg, "TOPLEFT", 22, -252)
+    losCheck:SetChecked((ANILLA_NAMEPLATE_LOS ~= false) and 1 or nil)
+    losCheck:SetScript("OnClick", function(self)
+      ANILLA_NAMEPLATE_LOS = self:GetChecked() and true or false
+    end)
+    local losText = _G["AnillaNameplateLosCheckText"]
+    if losText then
+      losText:SetText("姓名板防穿墙遮挡（隐藏隔墙/隔山/隔房血条）")
+    else
+      local fs = dlg:CreateFontString(nil, "OVERLAY")
+      pcall(function() fs:SetFont(fontPath, 12, fontFlags) end)
+      fs:SetTextColor(0.96, 0.92, 0.80, 1.0)
+      fs:SetPoint("LEFT", losCheck, "RIGHT", 4, 0)
+      fs:SetText("姓名板防穿墙遮挡（隐藏隔墙/隔山/隔房血条）")
+    end
+    camWidgets.nameplateLos = losCheck
+
     local resetBtn = CreateFrame("Button", "AnillaCamResetBtn", dlg, "UIPanelButtonTemplate")
     resetBtn:SetWidth(116)
     resetBtn:SetHeight(26)
@@ -1186,6 +1213,7 @@ if not ANILLA_MOBILE_BOOTED then
       ANILLA_CAM_SENS_Y = 1.0
       ANILLA_CAM_SLOP = 16
       ANILLA_CAM_INVERT = false
+      ANILLA_NAMEPLATE_LOS = true
       refreshCameraDialog()
     end)
 
@@ -1519,7 +1547,7 @@ if not ANILLA_MOBILE_BOOTED then
     return dlg
   end
 
-  function ANILLA_SYNC_SETTINGS(sx, sy, slop, inv, perf, rs, fc, fps, pt, cl, sh, mip, fl, td, gl, vm, drs, bm, lx, ly)
+  function ANILLA_SYNC_SETTINGS(sx, sy, slop, inv, perf, rs, fc, fps, pt, cl, sh, mip, fl, td, gl, vm, drs, bm, lx, ly, nlos)
     ANILLA_CAM_SENS_X = tonumber(sx) or 1.0
     ANILLA_CAM_SENS_Y = tonumber(sy) or 1.0
     ANILLA_CAM_SLOP = tonumber(slop) or 16
@@ -1545,6 +1573,7 @@ if not ANILLA_MOBILE_BOOTED then
     if bm ~= nil then ANILLA_BAG_MERGE = (bm == 1 or bm == true) end
     if lx ~= nil then ANILLA_LOOT_X = tonumber(lx) or 58 end
     if ly ~= nil then ANILLA_LOOT_Y = tonumber(ly) or -110 end
+    if nlos ~= nil then ANILLA_NAMEPLATE_LOS = (nlos == 1 or nlos == true) end
     refreshPerfUi()
     refreshCameraDialog()
     refreshGraphicsDialog()
@@ -1567,7 +1596,7 @@ if not ANILLA_MOBILE_BOOTED then
       end)
 
       local btnCam = CreateFrame("Button", "GameMenuButtonCameraSettings", GameMenuFrame, "GameMenuButtonTemplate")
-      btnCam:SetText("视角设置")
+      btnCam:SetText("视角与显示")
       btnCam:SetScript("OnClick", function()
         if HideUIPanel then
           HideUIPanel(GameMenuFrame)
@@ -3078,7 +3107,7 @@ if not ANILLA_MOBILE_BOOTED then
     end
 
     out[idx] = string.format(
-      "S|%.2f|%.2f|%d|%d|%d|%.2f|%.0f|%d|%.1f|%d|%d|%d|%d|%d|%d|%d|%d|%d|%.0f|%.0f",
+      "S|%.2f|%.2f|%d|%d|%d|%.2f|%.0f|%d|%.1f|%d|%d|%d|%d|%d|%d|%d|%d|%d|%.0f|%.0f|%d",
       tonumber(ANILLA_CAM_SENS_X) or 1.0,
       tonumber(ANILLA_CAM_SENS_Y) or 1.0,
       tonumber(ANILLA_CAM_SLOP) or 16,
@@ -3098,7 +3127,8 @@ if not ANILLA_MOBILE_BOOTED then
       ANILLA_GFX_DRS and 1 or 0,
       (ANILLA_BAG_MERGE ~= false) and 1 or 0,
       tonumber(ANILLA_LOOT_X) or 58,
-      tonumber(ANILLA_LOOT_Y) or -110
+      tonumber(ANILLA_LOOT_Y) or -110,
+      (ANILLA_NAMEPLATE_LOS ~= false) and 1 or 0
     )
     idx = idx + 1
 
@@ -3740,7 +3770,7 @@ pub(crate) fn drive_mobile_hud_in_dispatch(world: &mut World) {
             .map(|s| s.settings)
         {
             let sync_lua = format!(
-                "if ANILLA_SYNC_SETTINGS then ANILLA_SYNC_SETTINGS({:.2},{:.2},{:.0},{},{},{:.2},{:.0},{},{:.1},{},{},{},{},{},{},{},{},{},{:.0},{:.0}) end",
+                "if ANILLA_SYNC_SETTINGS then ANILLA_SYNC_SETTINGS({:.2},{:.2},{:.0},{},{},{:.2},{:.0},{},{:.1},{},{},{},{},{},{},{},{},{},{:.0},{:.0},{}) end",
                 settings.cam_sens_x,
                 settings.cam_sens_y,
                 settings.cam_slop_px,
@@ -3761,6 +3791,7 @@ pub(crate) fn drive_mobile_hud_in_dispatch(world: &mut World) {
                 u8::from(settings.bag_merge),
                 settings.loot_x,
                 settings.loot_y,
+                u8::from(settings.nameplate_los),
             );
             let _ = crate::ui_script::safe_world::lend(world, |s| s.run(&sync_lua));
         }
@@ -4468,6 +4499,7 @@ fn parse_poll_payload(
                         bag_merge: num().map_or(cur.bag_merge, |v| v >= 0.5),
                         loot_x: num().unwrap_or(cur.loot_x),
                         loot_y: num().unwrap_or(cur.loot_y),
+                        nameplate_los: num().map_or(cur.nameplate_los, |v| v >= 0.5),
                     }
                     .clamped();
                     if snap.settings_loaded && next != snap.settings {
