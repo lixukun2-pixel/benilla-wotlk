@@ -252,6 +252,10 @@ fn drive_touch_bridge(
                 q.set_edit_mode_visual(true);
             }
         }
+        if hs.voice_input_requested {
+            hs.voice_input_requested = false;
+            voice::trigger_voice_input();
+        }
     }
 
     // 1b. 若上一帧松手请求了 AOE 落点提交，本帧 `WorldPick` 已按最新最终坐标完成地形射线与射程判定，立即提交！
@@ -264,12 +268,25 @@ fn drive_touch_bridge(
         }
     }
 
-    // 2. 消费 Android 语音识别回调文本（直接自动发送到当前聊天频道，绝不弹软键盘）。
+    // 2. 消费 Android 语音识别回调文本与状态提示（直接自动发送到当前聊天频道；无语音服务时友好回退）。
     let voice_lines = voice::drain_results();
     if !voice_lines.is_empty() {
         if let Some(q) = ui_queue.as_deref_mut() {
             for line in voice_lines {
                 q.send_voice_chat(line);
+            }
+        }
+    }
+    let voice_statuses = voice::drain_statuses();
+    if !voice_statuses.is_empty() {
+        for ev in voice_statuses {
+            if let Some(q) = ui_queue.as_deref_mut() {
+                q.notify_voice_status(ev.kind, ev.message);
+            }
+            if ev.kind == 2 {
+                if let Some(ime_ctrl) = ime.as_deref_mut() {
+                    ime_ctrl.schedule_reshow_after_click();
+                }
             }
         }
     }
@@ -378,6 +395,11 @@ fn drive_touch_bridge(
             TouchAction::SelectPet => {
                 if let Some(q) = ui_queue.as_deref_mut() {
                     q.select_pet();
+                }
+            }
+            TouchAction::ToggleChatPanel => {
+                if let Some(q) = ui_queue.as_deref_mut() {
+                    q.toggle_chat_panel();
                 }
             }
             TouchAction::FocusChatInput => {

@@ -120,7 +120,7 @@
 | `08` | [08-SPELLBOOK-AND-COLLECTIONS.md](./08-SPELLBOOK-AND-COLLECTIONS.md) | `SpellBookFrame` / `PetPaperDollFrameCompanionFrame` | **P1** | **极高** | `spellbook`（`book_secure_mobile.lua`）、`collections`（精简版保留不裁） | **策略 A（有巨龙显巨龙，无巨龙用原生）** |
 | `09` | [09-PROFESSIONS-AND-TRAINER.md](./09-PROFESSIONS-AND-TRAINER.md) | `TradeSkillFrame` / `ClassTrainerFrame` | **P1** | 高（专业） / 极低（训练师） | `professions` 模块（精简版保留不裁） | **策略 A（专业有巨龙显巨龙）/ 策略 C（训练师）** |
 | `10` | [10-AUCTION-AND-MAIL.md](./10-AUCTION-AND-MAIL.md) | `AuctionFrame` / `MailFrame` | **P1** | 极低（拍卖） / 高（邮箱） | `mail.lua`（精简版保留不裁） | **策略 C（拍卖）/ 策略 A（邮箱有巨龙显巨龙）** |
-| `11` | [11-CHAT-ENHANCEMENT.md](./11-CHAT-ENHANCEMENT.md) | `ChatFrame1~7` / `ChatFrameEditBox` | **暂缓** | **无**（精简版已裁 `chatmods`） | 仅未裁剪版含 `chatmods.lua` | **暂缓（聊天界面后续整体重做）** |
+| `11` | [11-CHAT-ENHANCEMENT.md](./11-CHAT-ENHANCEMENT.md) | `ChatFrame1~10` / `GeneralDockManager` / `ChatFrameEditBox`（重构为 HUD 纯文字滚动 + 独立 `AnillaChatFrame`） | **独立重构** | **无**（精简版已裁 `chatmods`） | 仅未裁剪版含 `chatmods.lua` | **策略 C（双环境统一重构启用）** |
 | `12` | [12-LFG-AND-PVP.md](./12-LFG-AND-PVP.md) | `LFDParentFrame` / `LFRParentFrame` / `LFGDungeonReadyDialog` / `PVPParentFrame` / `WorldStateScoreFrame` | **P2** | **无~极低** | 仅 `darkmode.lua` | **策略 C（双环境常驻）** |
 | `13` | [13-SOCIAL-GUILD-RAID.md](./13-SOCIAL-GUILD-RAID.md) | `FriendsFrame`（好友/忽略/查询）/ `GuildFrame` / `RaidFrame` / `RaidInfoFrame` | **P2** | **无~极低** | `autoaccept.lua`（事件正交无冲突）、`darkmode.lua` | **策略 C（双环境常驻）** |
 | `14` | [14-TRADE-AND-SOCKETING.md](./14-TRADE-AND-SOCKETING.md) | `TradeFrame` / `ItemSocketingFrame` | **P2** | **极低** | 仅 `itemlevel.lua`（轻量安全钩子）、`darkmode.lua` | **策略 C（双环境常驻）** |

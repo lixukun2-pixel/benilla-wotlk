@@ -927,6 +927,9 @@ local function refreshBackdrop()
   else
     backdrop:Hide()
   end
+  if UI.SyncHudChatTicker then
+    pcall(UI.SyncHudChatTicker)
+  end
 end
 
 backdrop:SetScript("OnMouseDown", function(self)

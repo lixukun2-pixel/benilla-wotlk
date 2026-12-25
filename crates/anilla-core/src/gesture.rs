@@ -146,6 +146,8 @@ pub enum TouchAction {
     TogglePetAutocastSlot(u8),
     /// 点击宠物圆盘中心选中宠物。
     SelectPet,
+    /// 点击底中聊天区展开箭头 `▲`，开关全新独立聊天面板 `AnillaChatFrame`。
+    ToggleChatPanel,
     /// 点击底中聊天区打字气泡，聚焦聊天框（由系统自动调起软键盘）。
     FocusChatInput,
     /// 点击底中聊天区小喇叭，直接启动 Android 语音识别并自动发送（绝不弹软键盘）。
@@ -1283,8 +1285,7 @@ impl TouchRouter {
                 out.push(TouchAction::CastPetSlot(idx + 1));
             }
             HudButtonId::ChatExpand => {
-                self.chat_expanded = !self.chat_expanded;
-                out.push(TouchAction::SyncStockFrames);
+                out.push(TouchAction::ToggleChatPanel);
             }
             HudButtonId::ChatType => {
                 out.push(TouchAction::FocusChatInput);

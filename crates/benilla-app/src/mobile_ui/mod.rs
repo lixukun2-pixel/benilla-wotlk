@@ -12,11 +12,13 @@ pub(crate) const MOBILE_UI_MODULES: &[(&str, &str)] = &[
     ("04_merchant", include_str!("04_merchant.lua")),
     ("05_loot_roll", include_str!("05_loot_roll.lua")),
     ("06_quest_gossip", include_str!("06_quest_gossip.lua")),
-    // P1 养成、交易与商业技能面板（07/08/09商业技能/10b邮箱遇 DragonUI 自动退让，11聊天增强暂缓）
+    // P1 养成、交易与商业技能面板（07/08/09商业技能/10b邮箱遇 DragonUI 自动退让）
     ("07_talents_glyphs", include_str!("07_talents_glyphs.lua")),
     ("08_spellbook_collections", include_str!("08_spellbook_collections.lua")),
     ("09_professions_trainer", include_str!("09_professions_trainer.lua")),
     ("10_auction_mail", include_str!("10_auction_mail.lua")),
+    // 11 聊天系统整体重构（底中纯文字滚动 + 按 ▲ 展开独立 AnillaChatFrame，策略 C 双环境常驻）
+    ("11_chat", include_str!("11_chat.lua")),
     // P2 组队、战场、社交、交易与宝石镶嵌面板（策略 C 双环境常驻）
     ("12_lfg_pvp", include_str!("12_lfg_pvp.lua")),
     ("13_social_guild_raid", include_str!("13_social_guild_raid.lua")),

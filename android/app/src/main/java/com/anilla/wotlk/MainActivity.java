@@ -7,6 +7,8 @@ import android.content.pm.PackageManager;
 import android.os.BatteryManager;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.os.PerformanceHintManager;
 import android.os.Process;
 import android.os.SystemClock;
@@ -46,8 +48,19 @@ public class MainActivity extends GameActivity {
     private static final int REQ_RECORD_AUDIO = 4101;
     private static final int REQ_VOICE_INTENT = 4102;
 
+    private static final int VOICE_STATUS_INFO = 0;
+    private static final int VOICE_STATUS_ERROR = 1;
+    private static final int VOICE_STATUS_FALLBACK_IME = 2;
+
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private SpeechRecognizer speechRecognizer;
     private boolean voiceListening = false;
+    private boolean voiceReadyFired = false;
+    private boolean voiceIntentInFlight = false;
+    private boolean inlineRecognizerBroken = false;
+    private long voiceIntentStartedAtMs = 0L;
+    private String lastPartialVoiceText = "";
+    private Runnable voiceWatchdogRunnable = null;
     private long lastSoftEnterUptimeMs = 0L;
     private boolean softKeyboardWasVisible = false;
     // 存储为 Object 以避免 API 26–30 ART 类校验器提前解析 API 31 的 PerformanceHintManager.Session
@@ -63,6 +76,8 @@ public class MainActivity extends GameActivity {
     private static native void nativeOnVoiceState(boolean listening);
 
     private static native void nativeOnVoiceResult(String text);
+
+    private static native void nativeOnVoiceStatus(int kind, String message);
 
     private static native void nativeOnSoftEnter();
 
@@ -150,7 +165,9 @@ public class MainActivity extends GameActivity {
 
     @Override
     protected void onPause() {
-        stopVoiceRecognitionInternal();
+        if (!voiceIntentInFlight) {
+            stopVoiceRecognitionInternal();
+        }
         if (!isFinishing() && !isChangingConfigurations()) {
             startKeepAliveService();
         }
@@ -352,16 +369,23 @@ public class MainActivity extends GameActivity {
 
     /**
      * Called from Rust via JNI when the player taps the chat speaker button.
-     * Starts native speech-to-text directly without bringing up the soft keyboard.
+     * Starts native speech-to-text with automatic 3-tier fallback:
+     * 1) Inline SpeechRecognizer (zero keyboard, normalized zh-CN + EXTRA_CALLING_PACKAGE + watchdog);
+     * 2) System ACTION_RECOGNIZE_SPEECH activity (e.g. Xiaomi AsrActivity / Google Voice);
+     * 3) Graceful fallback to chat EditBox + IME voice mic with clear in-game toast.
      */
     public void startVoiceInput() {
         runOnUiThread(() -> {
+            if (voiceIntentInFlight) {
+                return;
+            }
             if (voiceListening) {
                 stopVoiceRecognitionInternal();
                 return;
             }
             if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
                     != PackageManager.PERMISSION_GRANTED) {
+                appendVoiceLog("requesting RECORD_AUDIO permission");
                 ActivityCompat.requestPermissions(
                         this,
                         new String[]{Manifest.permission.RECORD_AUDIO},
@@ -373,28 +397,74 @@ public class MainActivity extends GameActivity {
         });
     }
 
-    private void beginVoiceRecognition() {
+    private String resolveSpeechLanguageTag() {
+        Locale loc = Locale.getDefault();
+        String lang = loc.getLanguage();
+        String country = loc.getCountry();
+        // 国内语音引擎（小米小爱/讯飞/百度）常拒绝 BCP-47 的 "zh-Hans-CN"，统一规范为 "zh-CN" / "zh-TW"
+        if ("zh".equalsIgnoreCase(lang)) {
+            if ("TW".equalsIgnoreCase(country) || "HK".equalsIgnoreCase(country) || "MO".equalsIgnoreCase(country)) {
+                return "zh-TW";
+            }
+            return "zh-CN";
+        }
+        if (lang != null && !lang.isEmpty() && country != null && !country.isEmpty()) {
+            return lang + "-" + country;
+        }
+        return "zh-CN";
+    }
+
+    private Intent buildSpeechRecognizerIntent(boolean forActivity) {
+        String langTag = resolveSpeechLanguageTag();
         Intent intent = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
         intent.putExtra(
                 RecognizerIntent.EXTRA_LANGUAGE_MODEL,
                 RecognizerIntent.LANGUAGE_MODEL_FREE_FORM
         );
-        intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE, Locale.getDefault().toLanguageTag());
-        intent.putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1);
-        intent.putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, false);
+        intent.putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, getPackageName());
+        intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE, langTag);
+        intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, langTag);
+        intent.putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3);
+        intent.putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, !forActivity);
+        if (forActivity) {
+            intent.putExtra(RecognizerIntent.EXTRA_PROMPT, "请说话（识别完成后自动发送到聊天频道）");
+        }
+        return intent;
+    }
 
-        if (SpeechRecognizer.isRecognitionAvailable(this)) {
+    private void cancelVoiceWatchdog() {
+        if (voiceWatchdogRunnable != null) {
+            mainHandler.removeCallbacks(voiceWatchdogRunnable);
+            voiceWatchdogRunnable = null;
+        }
+    }
+
+    private void beginVoiceRecognition() {
+        cancelVoiceWatchdog();
+        lastPartialVoiceText = "";
+        voiceReadyFired = false;
+
+        boolean inlineAvail = !inlineRecognizerBroken && SpeechRecognizer.isRecognitionAvailable(this);
+        if (inlineAvail) {
             try {
-                if (speechRecognizer == null) {
-                    speechRecognizer = SpeechRecognizer.createSpeechRecognizer(this);
+                // 每次重新创建或确保干净实例，避免部分 ROM 在上一次出错后永久卡在 ERROR_RECOGNIZER_BUSY(8)
+                destroySpeechRecognizer();
+                speechRecognizer = SpeechRecognizer.createSpeechRecognizer(this);
+                if (speechRecognizer != null) {
                     speechRecognizer.setRecognitionListener(new RecognitionListener() {
                         @Override
                         public void onReadyForSpeech(Bundle params) {
+                            cancelVoiceWatchdog();
+                            voiceReadyFired = true;
                             setVoiceListening(true);
+                            appendVoiceLog("inline onReadyForSpeech");
+                            safeNotifyVoiceStatus(VOICE_STATUS_INFO, "正在聆听语音，请说话…（再点喇叭结束）");
                         }
 
                         @Override
                         public void onBeginningOfSpeech() {
+                            cancelVoiceWatchdog();
+                            voiceReadyFired = true;
                         }
 
                         @Override
@@ -412,57 +482,156 @@ public class MainActivity extends GameActivity {
 
                         @Override
                         public void onError(int error) {
-                            Log.w(TAG, "SpeechRecognizer error code=" + error);
+                            cancelVoiceWatchdog();
+                            boolean wasReady = voiceReadyFired;
+                            String partial = lastPartialVoiceText;
+                            lastPartialVoiceText = "";
+                            appendVoiceLog("inline onError code=" + error + " wasReady=" + wasReady + " partialLen=" + partial.length());
                             setVoiceListening(false);
+                            destroySpeechRecognizer();
+
+                            // 若部分国产引擎已吐出中间识别文本但收尾报 NO_MATCH/TIMEOUT，直接抢救提交该文本
+                            if (!partial.isEmpty()
+                                    && (error == SpeechRecognizer.ERROR_NO_MATCH
+                                    || error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT)) {
+                                safeNotifyVoiceResult(partial);
+                                return;
+                            }
+
+                            // 仅在真正就绪并等待说话后的静默/未匹配时提示重试；其余服务/权限/客户端/语言错误一律自动切到系统语音 Activity
+                            boolean genuineSilence = wasReady
+                                    && (error == SpeechRecognizer.ERROR_NO_MATCH
+                                    || error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT);
+                            if (genuineSilence) {
+                                safeNotifyVoiceStatus(VOICE_STATUS_ERROR, "未识别到语音，请靠近麦克风重试");
+                                return;
+                            }
+
+                            inlineRecognizerBroken = true;
+                            launchVoiceActivityFallback("inline error=" + error);
                         }
 
                         @Override
                         public void onResults(Bundle results) {
+                            cancelVoiceWatchdog();
                             setVoiceListening(false);
-                            if (results == null) {
-                                return;
+                            String picked = extractBestSpeechText(results, SpeechRecognizer.RESULTS_RECOGNITION);
+                            if (picked.isEmpty()) {
+                                picked = lastPartialVoiceText;
                             }
-                            ArrayList<String> matches =
-                                    results.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION);
-                            if (matches != null && !matches.isEmpty()) {
-                                String text = matches.get(0);
-                                if (text != null && !text.trim().isEmpty()) {
-                                    safeNotifyVoiceResult(text.trim());
-                                }
+                            lastPartialVoiceText = "";
+                            appendVoiceLog("inline onResults len=" + picked.length());
+                            destroySpeechRecognizer();
+                            if (!picked.isEmpty()) {
+                                safeNotifyVoiceResult(picked);
+                            } else {
+                                safeNotifyVoiceStatus(VOICE_STATUS_ERROR, "未识别到有效语音内容");
                             }
                         }
 
                         @Override
                         public void onPartialResults(Bundle partialResults) {
+                            String partial = extractBestSpeechText(partialResults, SpeechRecognizer.RESULTS_RECOGNITION);
+                            if (!partial.isEmpty()) {
+                                lastPartialVoiceText = partial;
+                            }
                         }
 
                         @Override
                         public void onEvent(int eventType, Bundle params) {
                         }
                     });
+
+                    Intent inlineIntent = buildSpeechRecognizerIntent(false);
+                    setVoiceListening(true);
+                    appendVoiceLog("starting inline SpeechRecognizer lang=" + resolveSpeechLanguageTag());
+                    speechRecognizer.startListening(inlineIntent);
+
+                    // 2.5s 看门狗：若小米/国产 ROM 静默挂起既不触发 onReadyForSpeech 也不报 onError，自动切系统语音 Activity
+                    voiceWatchdogRunnable = () -> {
+                        if (!voiceReadyFired && voiceListening && !voiceIntentInFlight) {
+                            appendVoiceLog("inline watchdog timeout (2500ms) -> falling back to activity");
+                            inlineRecognizerBroken = true;
+                            destroySpeechRecognizer();
+                            launchVoiceActivityFallback("inline watchdog timeout");
+                        }
+                    };
+                    mainHandler.postDelayed(voiceWatchdogRunnable, 2500L);
+                    return;
                 }
-                setVoiceListening(true);
-                speechRecognizer.startListening(intent);
-                return;
             } catch (Throwable t) {
-                Log.w(TAG, "Inline SpeechRecognizer failed, trying intent fallback: " + t.getMessage());
-                setVoiceListening(false);
+                appendVoiceLog("inline SpeechRecognizer threw: " + t.getMessage());
+                inlineRecognizerBroken = true;
                 destroySpeechRecognizer();
             }
         }
 
-        // Fallback for ROMs without inline RecognitionService: system speech activity (still no IME).
+        launchVoiceActivityFallback(inlineRecognizerBroken ? "inline marked broken" : "inline unavailable");
+    }
+
+    private void launchVoiceActivityFallback(String reason) {
+        Intent activityIntent = buildSpeechRecognizerIntent(true);
+        if (activityIntent.resolveActivity(getPackageManager()) != null) {
+            try {
+                appendVoiceLog("launching ACTION_RECOGNIZE_SPEECH activity (" + reason + ")");
+                voiceIntentInFlight = true;
+                voiceIntentStartedAtMs = SystemClock.uptimeMillis();
+                setVoiceListening(true);
+                startActivityForResult(activityIntent, REQ_VOICE_INTENT);
+                return;
+            } catch (Throwable t) {
+                appendVoiceLog("ACTION_RECOGNIZE_SPEECH launch failed: " + t.getMessage());
+                voiceIntentInFlight = false;
+                setVoiceListening(false);
+            }
+        } else {
+            appendVoiceLog("no ACTION_RECOGNIZE_SPEECH activity resolved (" + reason + ")");
+        }
+
+        // 第 3 层兜底：无可用系统语音服务时，不再静默失效，直接提示并弹起输入框供玩家使用输入法自带语音麦克风
+        setVoiceListening(false);
+        safeNotifyVoiceStatus(
+                VOICE_STATUS_FALLBACK_IME,
+                "系统语音识别不可用，已为您打开输入框（可点键盘麦克风语音输入）"
+        );
+    }
+
+    private static String extractBestSpeechText(Bundle bundle, String key) {
+        if (bundle == null) {
+            return "";
+        }
+        ArrayList<String> matches = bundle.getStringArrayList(key);
+        if (matches == null) {
+            return "";
+        }
+        for (String s : matches) {
+            if (s != null) {
+                String trimmed = s.trim();
+                if (!trimmed.isEmpty()) {
+                    return trimmed;
+                }
+            }
+        }
+        return "";
+    }
+
+    private void appendVoiceLog(String msg) {
+        Log.i(TAG, "voice: " + msg);
         try {
-            intent.putExtra(RecognizerIntent.EXTRA_PROMPT, "请说话（识别完将直接发送）");
-            setVoiceListening(true);
-            startActivityForResult(intent, REQ_VOICE_INTENT);
-        } catch (Throwable t) {
-            Log.w(TAG, "No Android speech recognition service installed: " + t.getMessage());
-            setVoiceListening(false);
+            File root = getExternalFilesDir(null);
+            if (root == null) {
+                root = getFilesDir();
+            }
+            File bootLog = new File(new File(root, "benilla-config"), "android-boot.log");
+            try (FileWriter fw = new FileWriter(bootLog, true)) {
+                fw.write("java-voice: " + msg + "\n");
+            }
+        } catch (Throwable ignored) {
         }
     }
 
     private void stopVoiceRecognitionInternal() {
+        cancelVoiceWatchdog();
         if (speechRecognizer != null && voiceListening) {
             try {
                 speechRecognizer.stopListening();
@@ -473,7 +642,12 @@ public class MainActivity extends GameActivity {
     }
 
     private void destroySpeechRecognizer() {
+        cancelVoiceWatchdog();
         if (speechRecognizer != null) {
+            try {
+                speechRecognizer.cancel();
+            } catch (Throwable ignored) {
+            }
             try {
                 speechRecognizer.destroy();
             } catch (Throwable ignored) {
@@ -502,6 +676,14 @@ public class MainActivity extends GameActivity {
         }
     }
 
+    private void safeNotifyVoiceStatus(int kind, String message) {
+        try {
+            nativeOnVoiceStatus(kind, message);
+        } catch (Throwable t) {
+            Log.w(TAG, "nativeOnVoiceStatus failed: " + t.getMessage());
+        }
+    }
+
     @Override
     public void onRequestPermissionsResult(
             int requestCode,
@@ -509,10 +691,14 @@ public class MainActivity extends GameActivity {
             @NonNull int[] grantResults
     ) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults);
-        if (requestCode == REQ_RECORD_AUDIO
-                && grantResults.length > 0
-                && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
-            beginVoiceRecognition();
+        if (requestCode == REQ_RECORD_AUDIO) {
+            if (grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
+                appendVoiceLog("RECORD_AUDIO granted -> starting voice");
+                beginVoiceRecognition();
+            } else {
+                appendVoiceLog("RECORD_AUDIO denied by user");
+                safeNotifyVoiceStatus(VOICE_STATUS_ERROR, "未授予麦克风权限，无法使用语音输入");
+            }
         }
     }
 
@@ -520,15 +706,35 @@ public class MainActivity extends GameActivity {
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
         if (requestCode == REQ_VOICE_INTENT) {
+            long elapsedMs = SystemClock.uptimeMillis() - voiceIntentStartedAtMs;
+            voiceIntentInFlight = false;
             setVoiceListening(false);
             if (resultCode == RESULT_OK && data != null) {
                 ArrayList<String> matches =
                         data.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS);
-                if (matches != null && !matches.isEmpty()) {
-                    String text = matches.get(0);
-                    if (text != null && !text.trim().isEmpty()) {
-                        safeNotifyVoiceResult(text.trim());
+                String picked = "";
+                if (matches != null) {
+                    for (String s : matches) {
+                        if (s != null && !s.trim().isEmpty()) {
+                            picked = s.trim();
+                            break;
+                        }
                     }
+                }
+                appendVoiceLog("activity result OK elapsedMs=" + elapsedMs + " len=" + picked.length());
+                if (!picked.isEmpty()) {
+                    safeNotifyVoiceResult(picked);
+                } else {
+                    safeNotifyVoiceStatus(VOICE_STATUS_ERROR, "未识别到有效语音内容");
+                }
+            } else {
+                appendVoiceLog("activity result=" + resultCode + " elapsedMs=" + elapsedMs);
+                // 若系统语音 Activity 在 600ms 内瞬退（如小米小爱未授权/服务异常），自动回退弹起输入法供键盘语音输入
+                if (elapsedMs < 600L) {
+                    safeNotifyVoiceStatus(
+                            VOICE_STATUS_FALLBACK_IME,
+                            "系统语音识别未就绪，已为您打开输入框（可点键盘麦克风语音输入）"
+                    );
                 }
             }
         }

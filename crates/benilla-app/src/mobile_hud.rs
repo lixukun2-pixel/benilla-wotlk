@@ -452,6 +452,7 @@ pub struct MobileHudSnapshot {
     pub aoe_aim_screen_pos: Option<Vec2>,
     pub faction_horde: bool,
     pub edit_hud_requested: bool,
+    pub voice_input_requested: bool,
     pub context_kind: MobileContextKind,
     pub context_entity: Option<Entity>,
     pub auto_attack_icon: Option<String>,
@@ -504,6 +505,7 @@ impl Default for MobileHudSnapshot {
             aoe_aim_screen_pos: None,
             faction_horde: false,
             edit_hud_requested: false,
+            voice_input_requested: false,
             context_kind: MobileContextKind::Attack,
             context_entity: None,
             auto_attack_icon: None,
@@ -544,9 +546,11 @@ enum MobileUiOp {
     TogglePetAutocast(u8),
     SelectPet,
     TriggerContextMain,
+    ToggleChatPanel,
     FocusChatInput,
     BlurChatInput,
     SendVoiceChat(String),
+    NotifyVoiceStatus(u8, String),
     SkipCinematic,
     OpenRadialPanel(u8),
     SyncStockFrames(StockFrameLayout),
@@ -603,6 +607,10 @@ impl MobileUiQueue {
         self.ops.push(MobileUiOp::TriggerContextMain);
     }
 
+    pub fn toggle_chat_panel(&mut self) {
+        self.ops.push(MobileUiOp::ToggleChatPanel);
+    }
+
     pub fn focus_chat_input(&mut self) {
         self.ops.push(MobileUiOp::FocusChatInput);
     }
@@ -614,6 +622,12 @@ impl MobileUiQueue {
     pub fn send_voice_chat(&mut self, text: String) {
         if !text.trim().is_empty() {
             self.ops.push(MobileUiOp::SendVoiceChat(text));
+        }
+    }
+
+    pub fn notify_voice_status(&mut self, kind: u8, message: String) {
+        if !message.trim().is_empty() {
+            self.ops.push(MobileUiOp::NotifyVoiceStatus(kind, message));
         }
     }
 
@@ -676,6 +690,7 @@ const MOBILE_INIT_LUA: &str = r#"
 if not ANILLA_MOBILE_BOOTED then
   ANILLA_MOBILE_BOOTED = true
   ANILLA_EDIT_HUD_REQUESTED = false
+  ANILLA_VOICE_INPUT_REQUESTED = false
   ANILLA_EDIT_MODE = false
   ANILLA_CAM_SENS_X = ANILLA_CAM_SENS_X or 1.0
   ANILLA_CAM_SENS_Y = ANILLA_CAM_SENS_Y or 1.0
@@ -2179,6 +2194,12 @@ if not ANILLA_MOBILE_BOOTED then
     if not uiW or not uiH then
       uiW, uiH = readUiSize()
     end
+    -- 新版聊天系统（11_chat.lua）接管底中纯文字滚动层，彻底清除原版 ChatFrame1 边框与综合/战斗记录标签。
+    if AnillaUI and AnillaUI.PositionHudChatTicker then
+      pcall(AnillaUI.PositionHudChatTicker, cx, cy, cw, ch, sw, sh, uiW, uiH, force)
+      configureChatEditBox(ChatFrame1EditBox or ChatFrameEditBox, uiW, force)
+      return
+    end
     pcall(function()
       local sx = uiW / sw
       local sy = uiH / sh
@@ -2733,9 +2754,13 @@ if not ANILLA_MOBILE_BOOTED then
     end)
   end
 
-  -- 5. 无软键盘语音转文字直接发送到当前活跃聊天频道
+  -- 5. 无软键盘语音转文字直接发送到当前活跃聊天频道（优先使用 11_chat.lua 选中的发言频道）
   function ANILLA_SEND_VOICE_CHAT(msg)
     if not msg or msg == "" then return end
+    if AnillaUI and AnillaUI.SendVoiceChat then
+      local ok = pcall(AnillaUI.SendVoiceChat, msg)
+      if ok then return end
+    end
     pcall(function()
       local eb = ChatFrame1EditBox or ChatFrameEditBox
       local chatType = "SAY"
@@ -2759,8 +2784,41 @@ if not ANILLA_MOBILE_BOOTED then
     end)
   end
 
-  -- 点击底中聊天区打字气泡时打开并聚焦自定义古铜风格输入条（绝不露出原版灰框与 [英] 按钮）
+  -- 5b. 点击底中聊天区 ▲ 展开箭头，开关全新独立聊天面板 AnillaChatFrame
+  function ANILLA_TOGGLE_CHAT_PANEL()
+    pcall(function()
+      if AnillaUI and AnillaUI.ToggleChatPanel then
+        AnillaUI.ToggleChatPanel()
+      end
+    end)
+  end
+
+  -- 5c. 接收 Android 语音识别状态/错误提示（kind: 0=普通提示, 1=错误提示, 2=无系统语音服务时自动拉起输入框）
+  function ANILLA_ON_VOICE_STATUS(kind, msg)
+    pcall(function()
+      if AnillaUI and AnillaUI.Toast and msg and msg ~= "" then
+        if kind == 1 then
+          AnillaUI.Toast(msg, 1.0, 0.36, 0.30)
+        elseif kind == 2 then
+          AnillaUI.Toast(msg, 1.0, 0.86, 0.32)
+        else
+          AnillaUI.Toast(msg, 0.48, 0.96, 0.62)
+        end
+      elseif UIErrorsFrame and UIErrorsFrame.AddMessage and msg and msg ~= "" then
+        UIErrorsFrame:AddMessage(msg, 1.0, 0.85, 0.25)
+      end
+      if kind == 2 and ANILLA_FOCUS_CHAT then
+        ANILLA_FOCUS_CHAT()
+      end
+    end)
+  end
+
+  -- 点击底中聊天区打字气泡时打开并聚焦自定义古铜风格输入条（若已加载 11_chat.lua 则附带单行快捷发言频道切换）
   function ANILLA_FOCUS_CHAT()
+    if AnillaUI and AnillaUI.FocusQuickChat then
+      local ok, handled = pcall(AnillaUI.FocusQuickChat)
+      if ok and handled then return end
+    end
     pcall(function()
       local eb = ChatFrame1EditBox or ChatFrameEditBox
       local uiW = readUiSize()
@@ -2781,10 +2839,13 @@ if not ANILLA_MOBILE_BOOTED then
     end)
   end
 
-  -- 从背包/角色/链接等处「发到聊天」：拉起置顶输入条并插入完整物品链接，
-  -- 清除 3.3.5a ChatFrame_OpenChat 留下的 setText=1 延迟覆写标记，避免下一帧被 ChatEdit_OnUpdate 清空。
+  -- 从背包/角色/链接等处「发到聊天」：若新版聊天面板已打开则直插面板输入框，否则拉起置顶快捷输入条
   function ANILLA_INSERT_CHAT_LINK(link)
     if not link or link == "" then return false end
+    if AnillaUI and AnillaUI.InsertChatLinkIntoPanel then
+      local ok, handled = pcall(AnillaUI.InsertChatLinkIntoPanel, link)
+      if ok and handled then return true end
+    end
     local ok = false
     pcall(function()
       local eb = (ChatEdit_GetActiveWindow and ChatEdit_GetActiveWindow())
@@ -2838,8 +2899,11 @@ if not ANILLA_MOBILE_BOOTED then
     return ok
   end
 
-  -- 软键盘被玩家手动收起时自动失焦并隐藏悬浮聊天输入条（仅作用于聊天输入框，不影响登录界面）
+  -- 软键盘被玩家手动收起时自动失焦并隐藏悬浮聊天输入条（同步通知 11_chat.lua 恢复输入区锚点）
   function ANILLA_BLUR_CHAT()
+    if AnillaUI and AnillaUI.OnSoftKeyboardHidden then
+      pcall(AnillaUI.OnSoftKeyboardHidden)
+    end
     pcall(function()
       local eb = ChatFrame1EditBox or ChatFrameEditBox
       if not eb then return end
@@ -2889,6 +2953,8 @@ if not ANILLA_MOBILE_BOOTED then
     local rested = (GetXPExhaustion and (GetXPExhaustion() or 0) > 0) and 1 or 0
     local editReq = ANILLA_EDIT_HUD_REQUESTED and 1 or 0
     ANILLA_EDIT_HUD_REQUESTED = false
+    local voiceReq = ANILLA_VOICE_INPUT_REQUESTED and 1 or 0
+    ANILLA_VOICE_INPUT_REQUESTED = false
 
     local _, classFile = UnitClass("player")
     local atkTex = ""
@@ -2903,6 +2969,9 @@ if not ANILLA_MOBILE_BOOTED then
     end
 
     local modalOpen = (ANILLA_HAS_MODAL_PANEL and ANILLA_HAS_MODAL_PANEL()) and 1 or 0
+    if AnillaUI and AnillaUI.SyncHudChatTicker then
+      pcall(AnillaUI.SyncHudChatTicker, modalOpen == 1)
+    end
     local suppressCarry = 0
     if (AnillaBagFrame and AnillaBagFrame:IsShown())
       or (AnillaBankFrame and AnillaBankFrame:IsShown())
@@ -2920,7 +2989,7 @@ if not ANILLA_MOBILE_BOOTED then
       end
     end
     out[1] = string.format(
-      "H|%d|%d|%.4f|%d|%d|%s|%d|%d",
+      "H|%d|%d|%.4f|%d|%d|%s|%d|%d|%d",
       (faction == "Horde") and 1 or 0,
       carrying and 1 or 0,
       xp / xpMax,
@@ -2928,7 +2997,8 @@ if not ANILLA_MOBILE_BOOTED then
       editReq,
       atkTex,
       modalOpen,
-      suppressCarry
+      suppressCarry,
+      voiceReq
     )
 
     local now = GetTime and GetTime() or 0
@@ -3566,6 +3636,7 @@ pub(crate) fn drive_mobile_hud_in_dispatch(world: &mut World) {
             snap.has_pet = false;
             snap.modal_panel_open = false;
             snap.edit_hud_requested = false;
+            snap.voice_input_requested = false;
             snap.context_kind = MobileContextKind::Attack;
             snap.context_entity = None;
         }
@@ -3727,6 +3798,11 @@ pub(crate) fn drive_mobile_hud_in_dispatch(world: &mut World) {
                     )
                 });
             }
+            MobileUiOp::ToggleChatPanel => {
+                let _ = crate::ui_script::safe_world::lend(world, |s| {
+                    s.run("if ANILLA_TOGGLE_CHAT_PANEL then ANILLA_TOGGLE_CHAT_PANEL() end")
+                });
+            }
             MobileUiOp::FocusChatInput => {
                 let _ = crate::ui_script::safe_world::lend(world, |s| {
                     s.run("if ANILLA_FOCUS_CHAT then ANILLA_FOCUS_CHAT() end")
@@ -3741,6 +3817,13 @@ pub(crate) fn drive_mobile_hud_in_dispatch(world: &mut World) {
                 let escaped = escape_lua_string(&text);
                 let code = format!(
                     r#"if ANILLA_SEND_VOICE_CHAT then ANILLA_SEND_VOICE_CHAT("{escaped}") end"#
+                );
+                let _ = crate::ui_script::safe_world::lend(world, |s| s.run(&code));
+            }
+            MobileUiOp::NotifyVoiceStatus(kind, message) => {
+                let escaped = escape_lua_string(&message);
+                let code = format!(
+                    r#"if ANILLA_ON_VOICE_STATUS then ANILLA_ON_VOICE_STATUS({kind},"{escaped}") end"#
                 );
                 let _ = crate::ui_script::safe_world::lend(world, |s| s.run(&code));
             }
@@ -4209,6 +4292,9 @@ fn parse_poll_payload(
                 }
                 snap.modal_panel_open = parts.next() == Some("1");
                 snap.suppress_hud_carry = parts.next() == Some("1");
+                if parts.next() == Some("1") {
+                    snap.voice_input_requested = true;
+                }
                 if snap.suppress_hud_carry {
                     snap.cursor_carrying = false;
                 }
