@@ -683,18 +683,23 @@ fn sort_quads_into(
 
 /// The quad pass's production sort over both lanes: every quad by layer, then `z_key`, stable so
 /// equal keys keep producer order, the base lane before the append lane.
+#[cfg(test)]
 pub(crate) fn sort_quads<'a>(
     base: &'a [UiQuad],
     overlays: &'a [UiQuad],
 ) -> Vec<(Option<usize>, &'a UiQuad)> {
-    let mut sorted: Vec<(Option<usize>, &UiQuad)> = base
-        .iter()
-        .enumerate()
-        .map(|(i, q)| (Some(i), q))
-        .chain(overlays.iter().map(|q| (None, q)))
-        .collect();
-    sorted.sort_by_key(|(_, q)| crate::screen_layer::paint_key(q.layer, q.z_key));
-    sorted
+    let mut keys = Vec::with_capacity(base.len() + overlays.len());
+    sort_quads_into(base, overlays, &mut keys);
+    keys.into_iter()
+        .map(|(_, lane_idx)| {
+            if lane_idx >= 0 {
+                let i = lane_idx as usize;
+                (Some(i), &base[i])
+            } else {
+                (None, &overlays[(!lane_idx) as usize])
+            }
+        })
+        .collect()
 }
 
 /// The rebuild's state across frames, so incremental overlay moves and base-lane colour patches
@@ -1727,22 +1732,39 @@ mod tests {
         assert_eq!(geom.segment(2), 0..2);
         assert_eq!(geom.segment(3), 2..3);
 
-        let empty = UiQuad::default();
-        let with_indices = |indices: Vec<u32>| {
-            let mut run = Run::new(Handle::default(), &empty);
-            run.indices = indices;
-            run
+        // A quad clipped out completely opens no draw, so a following slot's `after_draw` counts
+        // only the non-empty runs emitted before it.
+        let mut app = rebuild_app();
+        let visible = |z: u64| UiQuad {
+            rect: Rect::new(0.0, 0.0, 64.0, 64.0),
+            z_key: z,
+            ..default()
         };
-        let runs = [
-            with_indices(vec![0; 6]),
-            with_indices(Vec::new()),
-            with_indices(vec![0; 6]),
-        ];
-        assert_eq!(packed_before(&runs, 0), 0);
-        assert_eq!(packed_before(&runs, 1), 1);
-        assert_eq!(packed_before(&runs, 2), 1, "the empty run packs none");
-        assert_eq!(packed_before(&runs, 3), 2);
-        assert_eq!(packed_before(&runs, 9), 2);
+        let clipped_out = UiQuad {
+            rect: Rect::new(0.0, 0.0, 64.0, 64.0),
+            clip: Some(Rect::new(200.0, 200.0, 264.0, 264.0)),
+            additive: true,
+            z_key: 1,
+            ..default()
+        };
+        let marker = UiQuad {
+            z_key: 2,
+            model: Some(ModelSlot::Booth("paperdoll")),
+            ..default()
+        };
+        {
+            let mut quads = app.world_mut().resource_mut::<UiQuads>();
+            quads.quads = vec![visible(0), clipped_out, marker, visible(3)];
+            quads.dirty = true;
+        }
+        app.update();
+        let frame = app.world().resource::<UiDrawFrame>();
+        assert_eq!(frame.geom.draws.len(), 2, "clipped-out quad opens no draw");
+        assert_eq!(frame.geom.slots.len(), 1);
+        assert_eq!(
+            frame.geom.slots[0].after_draw, 1,
+            "the clipped-out run packs no draw before the slot"
+        );
     }
 
     // A backdrop top edge maps atlas u to screen Y and v to screen X reversed, so clipping the left

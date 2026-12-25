@@ -2370,6 +2370,24 @@ mod clip_plumb_tests {
     }
 }
 
+#[cfg(test)]
+struct Alignment {
+    source: Vec<Option<usize>>,
+    dropped: Vec<usize>,
+}
+
+#[cfg(test)]
+fn align_entries(
+    was: &[benilla_ui::script::ExtractedQuad],
+    now: &[benilla_ui::script::ExtractedQuad],
+) -> Alignment {
+    let mut source = Vec::new();
+    let mut kept = Vec::new();
+    let mut dropped = Vec::new();
+    align_entries_into(was, now, &mut source, &mut kept, &mut dropped);
+    Alignment { source, dropped }
+}
+
 /// [`align_entries`] on a real extract list: `FrameHandle`'s fields are private, and a forged
 /// [`benilla_ui::order::ZKey`] would test a fiction.
 #[cfg(test)]
