@@ -126,3 +126,4 @@
 | `14` | [14-TRADE-AND-SOCKETING.md](./14-TRADE-AND-SOCKETING.md) | `TradeFrame` / `ItemSocketingFrame` | **P2** | **极低** | 仅 `itemlevel.lua`（轻量安全钩子）、`darkmode.lua` | **策略 C（双环境常驻）** |
 | `15` | [15-TAXI-AND-WORLDMAP.md](./15-TAXI-AND-WORLDMAP.md) | `TaxiFrame` / `WorldMapFrame` | **P3** | **极高** | `worldmap`（`ec4715c` 已恢复保留）、`taxiframe.lua`（精简版保留 4x 高清图） | **策略 A（大地图与飞行：有巨龙显巨龙，无巨龙用原生增强）** |
 | `16` | [16-ACHIEVEMENT-MACRO-OPTIONS.md](./16-ACHIEVEMENT-MACRO-OPTIONS.md) | `AchievementFrame` / `MacroFrame` / `InterfaceOptionsFrame` / `VideoOptionsFrame` / `AudioOptionsFrame` | **P3** | **无~极低** | 仅 `objectivetracker.lua`（兼容成就跳转）、`darkmode.lua` | **策略 C（双环境常驻）** |
+| `17` | [17-ADDONS-ADAPTATION.md](./17-ADDONS-ADAPTATION.md) | 第三方插件纯手游化适配（零修饰键）：小地图收纳抽屉与语义操作卡 / 插件单指布局编辑与情境气泡 / `InterfaceOptions` & `AceGUI` 设置面板 | **P3** | 无~中 | `minimap`、`DragonUI_Options`、`darkmode.lua`（`addonmanager` & `editor_mode` 已裁） | **策略 C（白名单隔离 + 温和增强）** |

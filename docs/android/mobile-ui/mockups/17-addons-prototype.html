@@ -1,0 +1,1740 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>DRWOW Android 3.3.5a · 第三方插件纯手游化交互原型（零修饰键）</title>
+  <script src="https://www.gstatic.com/antigravity/web/dev/tailwindcss.min.js"></script>
+  <style>
+    * { box-sizing: border-box; user-select: none; -webkit-user-select: none; }
+    input[type="text"] { user-select: text; -webkit-user-select: text; }
+
+    /* ── 暴雪 3.3.5a 原版石铁暗红视觉样式（严格对齐 00-SPEC-RULES.md 与 01_common.lua） ── */
+    .wow-window {
+      background: linear-gradient(180deg, rgba(26, 23, 20, 0.97) 0%, rgba(18, 16, 14, 0.98) 100%);
+      border: 2px solid #8a7f70;
+      box-shadow:
+        inset 0 0 0 1px #2b2622,
+        inset 0 1px 0 rgba(255, 238, 204, 0.14),
+        0 10px 30px rgba(0, 0, 0, 0.78);
+      border-radius: 5px;
+    }
+    .wow-inset {
+      background: rgba(14, 12, 11, 0.94);
+      border: 1.5px solid #574f45;
+      box-shadow: inset 0 2px 6px rgba(0, 0, 0, 0.65);
+      border-radius: 4px;
+    }
+    .wow-tooltip {
+      background: rgba(9, 9, 13, 0.96);
+      border: 1.5px solid #8c8274;
+      box-shadow: 0 6px 20px rgba(0, 0, 0, 0.85);
+      border-radius: 4px;
+    }
+    .wow-btn {
+      background: linear-gradient(180deg, #7f1919 0%, #580f0f 55%, #3d0909 100%);
+      border: 1.5px solid #968773;
+      box-shadow:
+        inset 0 1px 0 rgba(255, 196, 156, 0.25),
+        inset 0 -1px 2px rgba(0, 0, 0, 0.6),
+        0 2px 4px rgba(0, 0, 0, 0.55);
+      color: #ffd100;
+      font-weight: 700;
+      text-shadow: 0 1px 2px #000;
+      border-radius: 4px;
+      cursor: pointer;
+      transition: filter 0.12s, transform 0.08s;
+    }
+    .wow-btn:hover { filter: brightness(1.14); }
+    .wow-btn:active { transform: translateY(1px); filter: brightness(0.95); }
+    .wow-btn:disabled {
+      background: linear-gradient(180deg, #3c3834 0%, #2a2724 100%);
+      border-color: #554f48;
+      color: #8b847a;
+      cursor: not-allowed;
+      filter: none;
+      transform: none;
+    }
+    .wow-btn-stone {
+      background: linear-gradient(180deg, #342f2a 0%, #231f1c 100%);
+      border: 1.5px solid #6e6458;
+      color: #e6dcc8;
+      text-shadow: 0 1px 2px #000;
+      border-radius: 4px;
+      cursor: pointer;
+      transition: border-color 0.12s, background 0.12s;
+    }
+    .wow-btn-stone:hover { border-color: #a6967f; filter: brightness(1.1); }
+    .wow-btn-stone.active-gold {
+      background: linear-gradient(180deg, #7d1a1a 0%, #4e0e0e 100%);
+      border-color: #ffd100;
+      color: #ffd100;
+      box-shadow: 0 0 8px rgba(255, 209, 0, 0.42);
+    }
+    .wow-tab {
+      background: linear-gradient(180deg, #541212 0%, #380b0b 100%);
+      border: 1.5px solid #75695b;
+      border-bottom: none;
+      color: #d8c7a3;
+      border-radius: 6px 6px 0 0;
+      cursor: pointer;
+      text-shadow: 0 1px 2px #000;
+    }
+    .wow-tab.active {
+      background: linear-gradient(180deg, #2b2622 0%, #1c1916 100%);
+      border-color: #b5a58d;
+      color: #ffd100;
+      box-shadow: inset 0 2px 0 rgba(255, 209, 0, 0.35);
+    }
+    .wow-slot {
+      background: radial-gradient(circle at 50% 45%, #231f1b 0%, #110f0d 100%);
+      border: 1.5px solid #6b6154;
+      box-shadow: inset 0 2px 6px rgba(0, 0, 0, 0.85);
+      border-radius: 5px;
+      cursor: pointer;
+      transition: border-color 0.12s, box-shadow 0.12s, transform 0.08s;
+    }
+    .wow-slot:hover {
+      border-color: #ffd100;
+      box-shadow: inset 0 0 8px rgba(255, 209, 0, 0.25), 0 0 6px rgba(255, 209, 0, 0.35);
+    }
+    .wow-slot:active { transform: scale(0.96); }
+    .wow-gold { color: #ffd100; text-shadow: 0 1px 2px #000; }
+    .wow-close {
+      background: radial-gradient(circle at 40% 35%, #a12323 0%, #5c0f0f 75%, #380707 100%);
+      border: 2px solid #9e917e;
+      color: #f4ebd6;
+      font-weight: 800;
+      border-radius: 5px;
+      cursor: pointer;
+      box-shadow: inset 0 1px 2px rgba(255, 255, 255, 0.25), 0 2px 4px rgba(0, 0, 0, 0.6);
+    }
+    .wow-close:hover { filter: brightness(1.16); }
+
+    /* 手机横屏游戏视口 */
+    .phone-viewport {
+      position: relative;
+      width: 100%;
+      max-width: 1120px;
+      aspect-ratio: 19.5 / 9;
+      min-height: 440px;
+      border-radius: 22px;
+      border: 5px solid #2b2927;
+      box-shadow: 0 16px 40px rgba(0, 0, 0, 0.55), inset 0 0 0 1px rgba(255,255,255,0.08);
+      overflow: hidden;
+      background:
+        radial-gradient(ellipse at 52% 28%, rgba(74, 98, 146, 0.45) 0%, rgba(28, 36, 56, 0.72) 48%, rgba(12, 15, 24, 0.96) 100%),
+        linear-gradient(180deg, #1b2438 0%, #242d40 42%, #1d2229 66%, #14171c 100%);
+      color: #f3ead8;
+      font-size: 12px;
+    }
+
+    /* 布局编辑模式网格背景 */
+    .layout-grid-overlay {
+      background-image:
+        linear-gradient(to right, rgba(255, 209, 0, 0.13) 1px, transparent 1px),
+        linear-gradient(to bottom, rgba(255, 209, 0, 0.13) 1px, transparent 1px);
+      background-size: 24px 24px;
+      background-color: rgba(6, 10, 18, 0.36);
+    }
+
+    /* 布局编辑态：可单指拖动框体金色外壳 */
+    .addon-editable {
+      outline: 2px dashed rgba(255, 209, 0, 0.75);
+      outline-offset: 2px;
+      cursor: grab !important;
+      filter: drop-shadow(0 0 10px rgba(255, 209, 0, 0.28));
+    }
+    .addon-editable:active { cursor: grabbing !important; }
+    .addon-editable.selected {
+      outline: 2.5px solid #ffd100;
+      filter: drop-shadow(0 0 14px rgba(255, 209, 0, 0.55));
+    }
+
+    @keyframes shakeLocked {
+      0%, 100% { transform: translateX(0); }
+      25% { transform: translateX(-4px); }
+      75% { transform: translateX(4px); }
+    }
+    .shake-locked { animation: shakeLocked 0.24s ease-in-out; }
+
+    .wow-scroll::-webkit-scrollbar { width: 6px; }
+    .wow-scroll::-webkit-scrollbar-track { background: rgba(10, 9, 8, 0.75); border-radius: 3px; }
+    .wow-scroll::-webkit-scrollbar-thumb { background: #6b6153; border-radius: 3px; }
+    .wow-scroll::-webkit-scrollbar-thumb:hover { background: #9c8c74; }
+
+    .combat-hud-layer { transition: opacity 0.2s ease, transform 0.2s ease; }
+    .combat-hud-yield { opacity: 0.08; pointer-events: none; transform: scale(0.98); }
+
+    .wow-range {
+      -webkit-appearance: none;
+      appearance: none;
+      height: 10px;
+      background: #12100e;
+      border: 1px solid #6b6052;
+      border-radius: 5px;
+      outline: none;
+    }
+    .wow-range::-webkit-slider-thumb {
+      -webkit-appearance: none;
+      appearance: none;
+      width: 24px;
+      height: 24px;
+      border-radius: 50%;
+      background: radial-gradient(circle at 35% 35%, #f2cf66 0%, #a87b22 65%, #5c3f0c 100%);
+      border: 2px solid #e8dec8;
+      cursor: pointer;
+      box-shadow: 0 2px 5px rgba(0, 0, 0, 0.7);
+    }
+  </style>
+</head>
+<body class="bg-[var(--background)] text-[var(--foreground)] antialiased m-0 p-3">
+  <div class="max-w-[1160px] mx-auto space-y-2.5">
+
+    <!-- 顶部原型演练控制台（宿主主题自适应） -->
+    <div class="bg-[var(--card)] border border-[var(--border)] rounded-xl px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2">
+      <div class="min-w-0">
+        <div class="flex items-center gap-2 flex-wrap">
+          <span class="font-bold text-sm text-[var(--foreground)]">DRWOW Android 3.3.5a · 第三方插件纯手游化原型</span>
+          <span class="text-xs px-2 py-0.5 rounded-full bg-[var(--primary)] text-[var(--primary-foreground)] font-medium">零 Shift / Ctrl / Alt 键</span>
+          <span class="text-xs px-2 py-0.5 rounded-full bg-[var(--secondary)] text-[var(--secondary-foreground)] border border-[var(--border)]">暴雪原版石铁暗红风</span>
+        </div>
+        <p class="text-xs text-[var(--muted-foreground)] mt-0.5">
+          体验纯手游操作：① 点小地图左下金环展开抽屉，长按/点「⋯」看纯中文快捷功能 ② 点「调整插件位置」单指直拖全部插件 ③ 平时轻点 Recount 行或长按任意框体弹情境气泡 ④ 打开插件设置中心
+        </p>
+      </div>
+      <div class="flex flex-wrap items-center gap-1.5">
+        <button id="btnDemoDrawer" class="text-xs font-medium px-2.5 py-1.5 rounded-lg bg-[var(--primary)] text-[var(--primary-foreground)] hover:opacity-90 cursor-pointer">① 小地图抽屉</button>
+        <button id="btnDemoLayout" class="text-xs font-medium px-2.5 py-1.5 rounded-lg bg-[var(--secondary)] text-[var(--secondary-foreground)] border border-[var(--border)] hover:opacity-90 cursor-pointer">② 调整插件位置</button>
+        <button id="btnDemoBubble" class="text-xs font-medium px-2.5 py-1.5 rounded-lg bg-[var(--secondary)] text-[var(--secondary-foreground)] border border-[var(--border)] hover:opacity-90 cursor-pointer">③ 框体快捷气泡</button>
+        <button id="btnDemoHub" class="text-xs font-medium px-2.5 py-1.5 rounded-lg bg-[var(--secondary)] text-[var(--secondary-foreground)] border border-[var(--border)] hover:opacity-90 cursor-pointer">④ 插件设置中心</button>
+        <button id="btnDemoCombat" class="text-xs font-medium px-2.5 py-1.5 rounded-lg border border-[var(--border)] bg-[var(--content)] text-[var(--foreground)] hover:opacity-90 cursor-pointer">⚔ 模拟进战</button>
+        <button id="btnDemoReset" class="text-xs font-medium px-2.5 py-1.5 rounded-lg border border-[var(--border)] bg-[var(--content)] text-[var(--muted-foreground)] hover:text-[var(--foreground)] cursor-pointer">↻ 重置</button>
+      </div>
+    </div>
+
+    <!-- 模拟 Android 手机横屏视口（画面内彻底零键鼠/零修饰键概念） -->
+    <div class="flex justify-center">
+      <div id="phoneViewport" class="phone-viewport">
+
+        <!-- 3D 达拉然暮色场景 SVG 背景 -->
+        <svg id="worldBackdrop" class="absolute inset-0 w-full h-full" viewBox="0 0 1120 517" preserveAspectRatio="xMidYMid slice">
+          <defs>
+            <radialGradient id="arcaneGlow" cx="50%" cy="32%" r="48%">
+              <stop offset="0%" stop-color="#6c8cd5" stop-opacity="0.34"/>
+              <stop offset="60%" stop-color="#2e3b5c" stop-opacity="0.12"/>
+              <stop offset="100%" stop-color="#0d111a" stop-opacity="0"/>
+            </radialGradient>
+            <linearGradient id="groundGrad" x1="0" y1="0" x2="0" y2="1">
+              <stop offset="0%" stop-color="#222733" stop-opacity="0.9"/>
+              <stop offset="100%" stop-color="#13161d" stop-opacity="0.98"/>
+            </linearGradient>
+          </defs>
+          <rect width="1120" height="517" fill="url(#arcaneGlow)"/>
+          <g fill="#171d2c" opacity="0.82">
+            <path d="M0,315 L95,295 L130,240 L155,288 L260,270 L325,210 L355,268 L445,258 L488,165 L510,130 L532,165 L575,255 L680,262 L735,205 L768,265 L895,285 L950,235 L995,290 L1120,308 L1120,517 L0,517 Z"/>
+            <polygon points="510,115 516,145 504,145" fill="#466094" opacity="0.7"/>
+          </g>
+          <g fill="#a9c6ff" opacity="0.55">
+            <circle cx="510" cy="182" r="2.2"/><circle cx="498" cy="204" r="1.8"/><circle cx="522" cy="204" r="1.8"/>
+            <circle cx="332" cy="236" r="1.6"/><circle cx="742" cy="232" r="1.6"/>
+          </g>
+          <path d="M0,335 Q560,305 1120,335 L1120,517 L0,517 Z" fill="url(#groundGrad)"/>
+          <g stroke="#364054" stroke-opacity="0.28" stroke-width="1">
+            <line x1="560" y1="322" x2="120" y2="517"/><line x1="560" y1="322" x2="360" y2="517"/>
+            <line x1="560" y1="322" x2="560" y2="517"/><line x1="560" y1="322" x2="760" y2="517"/>
+            <line x1="560" y1="322" x2="1000" y2="517"/>
+            <ellipse cx="560" cy="405" rx="220" ry="38" fill="none" stroke="#6077a8" stroke-opacity="0.22"/>
+          </g>
+          <g transform="translate(560, 345)" opacity="0.72">
+            <ellipse cx="0" cy="48" rx="26" ry="8" fill="#000" opacity="0.45"/>
+            <path d="M-14,40 L-10,-8 L10,-8 L14,40 Z" fill="#2a3142" stroke="#68789c" stroke-width="1.2"/>
+            <circle cx="0" cy="-18" r="10" fill="#323b4f" stroke="#7c8db3" stroke-width="1.2"/>
+            <path d="M-20,-4 L-8,-12 L8,-12 L20,-4 L15,10 L-15,10 Z" fill="#4f3b26" stroke="#b09158" stroke-width="1.2"/>
+          </g>
+        </svg>
+
+        <!-- ★ 布局编辑模式全屏网格背景层（仅调整插件位置时显示） -->
+        <div id="layoutGridOverlay" class="hidden absolute inset-0 z-[15] layout-grid-overlay pointer-events-none"></div>
+
+        <!-- 顶部性能监控条 AnillaPerfBar -->
+        <div class="absolute top-1.5 left-1/2 -translate-x-1/2 z-20 pointer-events-none px-3 py-0.5 rounded border border-[#96825a]/80 bg-[#080a0f]/80 text-[11px] text-[#f2ebd9] tracking-wide shadow">
+          FPS 58 &nbsp;|&nbsp; 延迟 24ms &nbsp;|&nbsp; 功耗 4.1W &nbsp;|&nbsp; 40°C &nbsp;|&nbsp; 内存 2.24GB
+          <span id="combatBadge" class="hidden ml-2 px-1.5 py-0.5 rounded bg-red-900/90 border border-red-400 text-red-100 font-bold">⚔ 战斗中</span>
+        </div>
+
+        <!-- 顶部游戏内 Toast 提示条（支持带一键动作按钮，如「立即调整位置」） -->
+        <div id="gameToastWrap" class="hidden absolute top-9 left-1/2 -translate-x-1/2 z-[85] wow-tooltip px-3.5 py-1.5 flex items-center gap-2.5 shadow-2xl">
+          <span id="gameToastText" class="text-xs font-bold wow-gold whitespace-nowrap"></span>
+          <button id="gameToastAction" class="hidden wow-btn px-2.5 py-0.5 text-[11px] whitespace-nowrap"></button>
+        </div>
+
+        <!-- ★ 方向 2 核心：纯手游「调整插件位置」顶部工具栏 (AnillaAddonLayoutMode) -->
+        <div id="layoutToolbar" class="hidden absolute top-8 left-1/2 -translate-x-1/2 z-[60] wow-window px-2.5 py-1.5 flex items-center gap-2 shadow-2xl">
+          <div id="layoutSelTag" class="px-2.5 py-1 rounded bg-[#100e0c] border border-[#6e614e] text-xs font-bold wow-gold whitespace-nowrap">
+            选中：DBM 计时条 (100%)
+          </div>
+          <button id="btnLayoutSnap" class="wow-btn-stone active-gold px-2.5 h-8 text-xs font-bold whitespace-nowrap">网格吸附：开</button>
+          <div class="flex items-center gap-1">
+            <button id="btnLayoutZoomOut" class="wow-btn w-8 h-8 text-sm">−</button>
+            <button id="btnLayoutZoomIn" class="wow-btn w-8 h-8 text-sm">+</button>
+          </div>
+          <button id="btnLayoutTestBars" class="wow-btn-stone px-2.5 h-8 text-xs font-bold whitespace-nowrap">显示测试条</button>
+          <button id="btnLayoutReset" class="wow-btn-stone px-2.5 h-8 text-xs whitespace-nowrap">重置位置</button>
+          <button id="btnLayoutSave" class="wow-btn px-3.5 h-8 text-xs whitespace-nowrap">保存并锁定</button>
+        </div>
+
+        <!-- 左上：玩家与目标原生框体 -->
+        <div class="absolute top-5 left-6 z-10 flex items-center gap-3 pointer-events-none">
+          <div class="flex items-center gap-2 bg-[#161412]/90 border border-[#756a5c] rounded-md px-2 py-1 shadow-lg">
+            <div class="w-9 h-9 rounded-full border-2 border-[#c8a85c] bg-gradient-to-br from-[#3f5980] to-[#1d2738] flex items-center justify-center font-bold text-xs text-[#ffd100]">80</div>
+            <div class="w-28">
+              <div class="text-[11px] font-bold text-[#ffd100] leading-tight flex justify-between"><span>杜若</span><span class="text-[10px] text-[#cbbd9f]">圣骑士</span></div>
+              <div class="h-2.5 bg-black/80 rounded-sm overflow-hidden mt-0.5 border border-[#4a433b]">
+                <div class="h-full bg-gradient-to-r from-[#1f9e2b] to-[#32c741] w-[96%]"></div>
+              </div>
+              <div class="h-2 bg-black/80 rounded-sm overflow-hidden mt-0.5 border border-[#4a433b]">
+                <div class="h-full bg-gradient-to-r from-[#1c59c7] to-[#357bf5] w-[88%]"></div>
+              </div>
+            </div>
+          </div>
+          <div class="flex items-center gap-2 bg-[#161412]/90 border border-[#8f524a] rounded-md px-2 py-1 shadow-lg">
+            <div class="w-28">
+              <div id="targetName" class="text-[11px] font-bold text-[#ff8878] leading-tight truncate">巫妖王</div>
+              <div class="h-2.5 bg-black/80 rounded-sm overflow-hidden mt-0.5 border border-[#4a433b]">
+                <div id="targetHpBar" class="h-full bg-gradient-to-r from-[#b82525] to-[#e03e3e] w-[72%]"></div>
+              </div>
+              <div class="h-2 bg-black/80 rounded-sm overflow-hidden mt-0.5 border border-[#4a433b]">
+                <div class="h-full bg-gradient-to-r from-[#2862c7] to-[#4b85eb] w-[100%]"></div>
+              </div>
+            </div>
+            <div class="w-9 h-9 rounded-full border-2 border-[#b87b48] bg-gradient-to-br from-[#522424] to-[#241010] flex items-center justify-center font-bold text-xs text-[#ffcf70]">??</div>
+          </div>
+        </div>
+
+        <!-- ══════════════════════════════════════════════════════════════════
+             屏幕上 4 个第三方插件实景框体（全部纯手游交互：零组合键！）
+             ══════════════════════════════════════════════════════════════════ -->
+
+        <!-- 插件框 1：DBM 首领技能计时条 -->
+        <div id="addonDBM" class="addon-frame absolute z-20 cursor-pointer" style="left: 360px; top: 102px; width: 222px;" data-addon-key="dbm">
+          <div class="wow-tooltip p-1.5 border-[#947e5a]/90">
+            <div class="flex items-center justify-between px-1 mb-1">
+              <span class="text-[11px] font-bold text-[#ffd100]">⏱ DBM 首领计时条</span>
+              <span class="edit-drag-badge hidden text-[10px] px-1.5 rounded bg-[#7d1a1a] text-[#ffd100] border border-[#ffd100]">✥ 单指拖动</span>
+              <span class="play-hint-badge text-[10px] text-[#a89e8b]">长按操作</span>
+            </div>
+            <div class="space-y-1">
+              <div class="relative h-5 rounded-sm overflow-hidden bg-[#1b1918] border border-[#5a5044]">
+                <div class="h-full bg-gradient-to-r from-[#1d5fa8] to-[#398de0] w-[72%]"></div>
+                <div class="absolute inset-0 px-1.5 flex items-center justify-between text-[11px] font-bold text-white drop-shadow">
+                  <span>❄ 凛冬将至</span><span>4.2s</span>
+                </div>
+              </div>
+              <div class="relative h-5 rounded-sm overflow-hidden bg-[#1b1918] border border-[#5a5044]">
+                <div class="h-full bg-gradient-to-r from-[#8f2424] to-[#c93e3e] w-[48%]"></div>
+                <div class="absolute inset-0 px-1.5 flex items-center justify-between text-[11px] font-bold text-white drop-shadow">
+                  <span>☠ 亵渎</span><span>11.8s</span>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- 插件框 2：Recount 伤害统计（轻点数据行直接弹「发到聊天 / 切模式 / 移动」手游气泡！） -->
+        <div id="addonRecount" class="addon-frame absolute z-20 cursor-pointer" style="left: 610px; top: 194px; width: 218px;" data-addon-key="recount">
+          <div class="wow-window overflow-hidden" style="border-width:1.5px;">
+            <div class="px-2 py-1 bg-gradient-to-r from-[#591313] to-[#2e0c0c] border-b border-[#7a6d5e] flex items-center justify-between">
+              <span id="recountModeTitle" class="text-[11px] font-bold wow-gold">📊 Recount · 伤害输出</span>
+              <span class="edit-drag-badge hidden text-[10px] px-1.5 rounded bg-[#7d1a1a] text-[#ffd100] border border-[#ffd100]">✥ 单指拖动</span>
+              <button id="recountMoreBtn" class="play-hint-badge text-[11px] px-1.5 rounded bg-black/35 text-[#ffd100] border border-[#8c7b62] hover:border-[#ffd100]">⋯</button>
+            </div>
+            <div id="recountRows" class="p-1.5 space-y-1 bg-[#12100f]/95">
+              <div class="recount-row relative h-5 rounded-sm overflow-hidden bg-[#1e1b18] border border-[#4a4239] hover:border-[#ffd100]" data-player="1. 杜若" data-dps="8,420 DPS (34.2%)">
+                <div class="h-full bg-[#c96292]/75 w-[92%]"></div>
+                <div class="absolute inset-0 px-1.5 flex justify-between items-center text-[11px] text-white"><span>1. 杜若</span><span class="font-mono">8,420</span></div>
+              </div>
+              <div class="recount-row relative h-5 rounded-sm overflow-hidden bg-[#1e1b18] border border-[#4a4239] hover:border-[#ffd100]" data-player="2. 霜火法师" data-dps="7,690 DPS (31.1%)">
+                <div class="h-full bg-[#3f9bd9]/75 w-[81%]"></div>
+                <div class="absolute inset-0 px-1.5 flex justify-between items-center text-[11px] text-white"><span>2. 霜火法师</span><span class="font-mono">7,690</span></div>
+              </div>
+              <div class="recount-row relative h-5 rounded-sm overflow-hidden bg-[#1e1b18] border border-[#4a4239] hover:border-[#ffd100]" data-player="3. 暗影牧师" data-dps="6,110 DPS (24.8%)">
+                <div class="h-full bg-[#b8b8c4]/55 w-[64%]"></div>
+                <div class="absolute inset-0 px-1.5 flex justify-between items-center text-[11px] text-white"><span>3. 暗影牧师</span><span class="font-mono">6,110</span></div>
+              </div>
+            </div>
+            <div class="px-2 py-0.5 bg-[#0e0c0b] text-[10px] text-[#a39885] border-t border-[#3b342d]">
+              轻点数据行：发聊天 / 切模式 · 长按更多
+            </div>
+          </div>
+        </div>
+
+        <!-- 插件框 3：Grid2 团队框体（轻点选队友 / 长按弹大号队友菜单 / 布局态单指直拖） -->
+        <div id="addonGrid2" class="addon-frame absolute z-20 cursor-pointer" style="left: 34px; top: 118px; width: 214px;" data-addon-key="grid2">
+          <div class="wow-window p-1.5" style="border-width:1.5px;">
+            <div class="flex items-center justify-between px-1 mb-1">
+              <span class="text-[11px] font-bold wow-gold">✚ Grid2 团队</span>
+              <span class="edit-drag-badge hidden text-[10px] px-1.5 rounded bg-[#7d1a1a] text-[#ffd100] border border-[#ffd100]">✥ 单指拖动</span>
+              <span class="play-hint-badge text-[10px] text-[#a89e8b]">点选 · 长按菜单</span>
+            </div>
+            <div id="grid2Cells" class="grid grid-cols-5 gap-1"></div>
+          </div>
+        </div>
+
+        <!-- 插件框 4：Quartz 施法条测试占位（仅点「显示测试条」时浮现，验证平时不可见的隐藏锚点也能轻松拖位） -->
+        <div id="addonQuartz" class="addon-frame hidden absolute z-20 cursor-pointer" style="left: 392px; top: 312px; width: 256px;" data-addon-key="quartz">
+          <div class="wow-tooltip p-1.5 border-[#ffd100]/80">
+            <div class="flex items-center justify-between text-[10px] text-[#ffd100] px-1 mb-0.5">
+              <span>⚡ Quartz 施法条（测试预览）</span>
+              <span class="edit-drag-badge text-[10px]">✥ 单指拖动</span>
+            </div>
+            <div class="relative h-6 rounded-sm overflow-hidden bg-[#1a1714] border border-[#8a7c63]">
+              <div class="h-full bg-gradient-to-r from-[#b87b1a] to-[#f0b93c] w-[66%]"></div>
+              <div class="absolute inset-0 px-2 flex items-center justify-between text-[11px] font-bold text-white drop-shadow">
+                <span>圣光术 (等级 12)</span><span>1.4 / 2.0s</span>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- ★ 原地情境操作气泡 (AnillaAddonContextBubble)：纯中文大按钮，零键鼠术语 -->
+        <div id="contextBubble" class="hidden absolute z-[65] wow-window w-[224px] p-2 space-y-1.5 shadow-2xl">
+          <div class="flex items-center justify-between border-b border-[#4d453b] pb-1">
+            <span id="bubbleTitle" class="text-xs font-bold wow-gold truncate"></span>
+            <button id="bubbleCloseBtn" class="wow-close w-6 h-6 text-xs flex items-center justify-center shrink-0">×</button>
+          </div>
+          <div id="bubbleItems" class="space-y-1.5"></div>
+        </div>
+
+        <!-- ══════════════════════════════════════════════════════════════════
+             方向 3：右上角小地图 + 左下缘收纳徽章 + 轻浮层收纳抽屉 + 纯中文语义操作卡
+             ══════════════════════════════════════════════════════════════════ -->
+        <div id="minimapCluster" class="absolute top-3 right-14 z-30 flex flex-col items-end">
+          <div class="mb-1 px-2.5 py-0.5 rounded bg-[#181512]/92 border border-[#807360] text-[11px] font-bold wow-gold flex items-center gap-2 shadow">
+            <span>达拉然</span>
+            <span class="text-[10px] text-[#d6ccb8] font-mono">20:23</span>
+          </div>
+          <div class="relative w-[132px] h-[132px]">
+            <div id="minimapCircle" class="w-full h-full rounded-full border-[4px] border-[#8c7a56] shadow-[0_0_0_2px_#29231d,0_6px_16px_rgba(0,0,0,0.85)] overflow-hidden relative cursor-pointer" title="点击小地图开关大地图">
+              <svg viewBox="0 0 132 132" class="w-full h-full">
+                <defs>
+                  <radialGradient id="mmBg" cx="50%" cy="50%" r="50%">
+                    <stop offset="0%" stop-color="#3c465e"/>
+                    <stop offset="70%" stop-color="#283042"/>
+                    <stop offset="100%" stop-color="#1b202e"/>
+                  </radialGradient>
+                </defs>
+                <circle cx="66" cy="66" r="66" fill="url(#mmBg)"/>
+                <circle cx="66" cy="66" r="38" fill="none" stroke="#6c624e" stroke-width="5" opacity="0.65"/>
+                <line x1="66" y1="12" x2="66" y2="120" stroke="#6c624e" stroke-width="4" opacity="0.55"/>
+                <line x1="14" y1="66" x2="118" y2="66" stroke="#6c624e" stroke-width="4" opacity="0.55"/>
+                <circle cx="66" cy="66" r="14" fill="#4f6fa3" opacity="0.55" stroke="#99b6e6" stroke-width="1"/>
+                <circle cx="48" cy="48" r="3" fill="#59b5ff"/>
+                <circle cx="88" cy="54" r="3" fill="#ffd100"/>
+                <polygon points="66,57 71,71 66,68 61,71" fill="#ffe66d" stroke="#000" stroke-width="1"/>
+              </svg>
+            </div>
+            <!-- 暴雪原生小地图组件（白名单保护） -->
+            <div class="absolute -top-1 left-2 w-6 h-6 rounded-full bg-[#241f1b] border-2 border-[#a89572] flex items-center justify-center text-[11px] shadow pointer-events-none" title="原生追踪（白名单保护）">🔍</div>
+            <div class="absolute top-3 -right-1 w-6 h-6 rounded-full bg-[#241f1b] border-2 border-[#a89572] flex items-center justify-center text-[10px] shadow pointer-events-none" title="原生邮件（白名单保护）">✉</div>
+
+            <!-- 用户移出到小地图的第三方按钮 -->
+            <div id="pinnedMinimapButtons"></div>
+
+            <!-- ★ 小地图左下缘收纳徽章钮 AnillaMinimapDrawerBtn -->
+            <button id="drawerBadgeBtn"
+              class="absolute -bottom-1 -left-2 w-10 h-10 rounded-full bg-gradient-to-b from-[#6e1a1a] via-[#4a1010] to-[#2e0909] border-[2.5px] border-[#d4b672] shadow-[0_0_0_1.5px_#1e1915,0_4px_12px_rgba(0,0,0,0.85)] flex items-center justify-center cursor-pointer hover:brightness-115 active:scale-95 transition"
+              title="展开插件小地图按钮收纳抽屉">
+              <svg class="w-5 h-5 text-[#ffd100]" viewBox="0 0 24 24" fill="currentColor">
+                <path d="M4 4h7v7H4V4zm9 0h7v7h-7V4zM4 13h7v7H4v-7zm9 2a2 2 0 114 0v1h1a2 2 0 110 4h-5v-5z"/>
+              </svg>
+              <span id="drawerCountBadge" class="absolute -bottom-1 -right-1 min-w-[18px] h-[18px] px-1 rounded-full bg-[#a81e1e] border border-[#ffd100] text-[11px] font-extrabold text-[#fff2b2] flex items-center justify-center leading-none shadow">8</span>
+            </button>
+          </div>
+        </div>
+
+        <!-- ★ 轻浮层：小地图插件按钮收纳抽屉 (AnillaMinimapDrawer) -->
+        <div id="minimapDrawer" class="hidden absolute top-[168px] right-16 z-40 wow-window w-[352px] flex flex-col">
+          <div class="px-2.5 py-2 bg-[#1f1b18] border-b border-[#5e5549] flex items-center justify-between gap-1.5 rounded-t">
+            <span class="text-xs font-bold wow-gold truncate">插件按钮 (<span id="drawerHeaderCount">8</span>)</span>
+            <div class="flex items-center gap-1">
+              <button id="drawerBtnLayout" class="wow-btn-stone px-2 py-1 text-[11px] font-bold text-[#ffd100]">✥ 调位置</button>
+              <button id="drawerBtnHub" class="wow-btn px-2 py-1 text-[11px]">插件设置</button>
+              <button id="drawerBtnView" class="wow-btn-stone px-1.5 py-1 text-[11px]">列表</button>
+              <button id="drawerBtnClose" class="wow-close w-6 h-6 text-xs flex items-center justify-center">×</button>
+            </div>
+          </div>
+          <div id="drawerBody" class="p-2.5 max-h-[244px] overflow-y-auto wow-scroll"></div>
+          <div class="px-2.5 py-1.5 bg-[#12100e] border-t border-[#403932] rounded-b flex items-center justify-between text-[11px] text-[#b8ad99]">
+            <span>轻点：直接打开</span>
+            <span class="text-[#ffd100]">长按 / 点「⋯」：更多快捷功能</span>
+          </div>
+        </div>
+
+        <!-- ★ 纯中文语义快捷功能卡 (AnillaAddonActionSheet)：彻底隐藏 Shift/Ctrl/Alt -->
+        <div id="addonActionSheet" class="hidden absolute top-[168px] right-[422px] z-50 wow-window w-[286px] p-2.5 space-y-2 shadow-2xl">
+          <div class="flex items-center justify-between border-b border-[#544c42] pb-1.5">
+            <div class="flex items-center gap-2 min-w-0">
+              <span id="sheetIcon" class="w-8 h-8 rounded bg-[#141210] border border-[#8a7c66] flex items-center justify-center text-base shrink-0"></span>
+              <div class="min-w-0">
+                <div id="sheetName" class="text-xs font-bold wow-gold truncate"></div>
+                <div id="sheetDesc" class="text-[10px] text-[#aba08d] truncate"></div>
+              </div>
+            </div>
+            <button id="sheetCloseBtn" class="wow-close w-6 h-6 text-xs flex items-center justify-center shrink-0">×</button>
+          </div>
+          <!-- 自动语义化后的纯中文功能按钮列表（完全零桌面按键字眼） -->
+          <div id="sheetActionButtons" class="space-y-1.5"></div>
+          <!-- 管理项 -->
+          <div class="grid grid-cols-2 gap-1.5 pt-1.5 border-t border-[#453e36]">
+            <button id="sheetTogglePinBtn" class="wow-btn-stone py-1.5 text-[11px]">移出到小地图</button>
+            <button id="sheetHideBtn" class="wow-btn-stone py-1.5 text-[11px] text-[#e07a72]">隐藏此按钮</button>
+          </div>
+        </div>
+
+        <!-- ══════════════════════════════════════════════════════════════════
+             DRWOW 既有移动端战斗 HUD 层（布局编辑或打开大设置窗时自动退让淡出）
+             ══════════════════════════════════════════════════════════════════ -->
+        <div id="combatHudLayer" class="combat-hud-layer absolute inset-0 pointer-events-none z-10">
+          <div class="absolute bottom-7 left-9 flex items-end gap-3">
+            <div class="w-24 h-24 rounded-full border-2 border-[#b89b5e]/75 bg-[#12100e]/45 flex items-center justify-center shadow-inner">
+              <div class="w-10 h-10 rounded-full border-2 border-[#e0c075] bg-gradient-to-br from-[#615035] to-[#292116] shadow-lg"></div>
+            </div>
+            <div class="flex flex-col gap-1 pb-2">
+              <div class="w-7 h-7 rounded-full border border-[#8f7b53] bg-[#1b1714]/80 flex items-center justify-center text-[11px] text-[#e0cfab]">2</div>
+              <div class="w-7 h-7 rounded-full border border-[#8f7b53] bg-[#1b1714]/80 flex items-center justify-center text-[11px] text-[#e0cfab]">3</div>
+            </div>
+          </div>
+
+          <div class="absolute bottom-3 left-1/2 -translate-x-1/2 w-[346px] rounded bg-[#0c0d12]/72 border border-[#8a754c]/75 p-2 pointer-events-auto">
+            <div class="flex items-center justify-between text-[10px] text-[#d6c5a0] border-b border-[#544936] pb-0.5 mb-1">
+              <span>综合 / 团队</span>
+              <span class="text-[#ffd100]">🎙 语音 · 💬 打字</span>
+            </div>
+            <div id="chatLog" class="space-y-0.5 text-[11px] leading-tight h-[46px] overflow-y-auto wow-scroll">
+              <div class="text-[#ff9c47]">[团队] 团长：开怪前先把 DBM 和 Grid2 拖顺手。</div>
+              <div class="text-[#78c8ff]">[系统] 已自动收纳 8 个小地图插件按钮至左下金环。</div>
+            </div>
+          </div>
+
+          <div class="absolute bottom-6 right-9 flex items-end gap-2">
+            <div class="flex gap-1.5 mb-2">
+              <div class="w-10 h-10 rounded-full border-2 border-[#9e8655] bg-[#1e1a16]/85 flex items-center justify-center text-xs text-[#ffd100]">⚔</div>
+              <div class="w-10 h-10 rounded-full border-2 border-[#9e8655] bg-[#1e1a16]/85 flex items-center justify-center text-xs text-[#70c0ff]">❄</div>
+              <div class="w-10 h-10 rounded-full border-2 border-[#9e8655] bg-[#1e1a16]/85 flex items-center justify-center text-xs text-[#72e078]">✚</div>
+            </div>
+            <div class="w-16 h-16 rounded-full border-[3px] border-[#d6b360] bg-gradient-to-br from-[#611d1d] to-[#260b0b] flex items-center justify-center text-lg shadow-xl">⚔</div>
+          </div>
+        </div>
+
+        <!-- 右侧贴边常驻双小键（纯手游入口：设置中心 / 调整插件位置） -->
+        <div class="absolute right-2.5 top-1/2 -translate-y-1/2 z-30 flex flex-col gap-2">
+          <button id="sideMenuBtn" class="w-9 h-9 rounded-full border-2 border-[#c2a463] bg-[#211c17]/92 flex items-center justify-center text-sm shadow-lg cursor-pointer hover:brightness-115" title="插件管理与设置中心">⚙</button>
+          <button id="sideLayoutBtn" class="w-9 h-9 rounded-full border-2 border-[#8c7b60] bg-[#211c17]/92 flex items-center justify-center text-sm text-[#ffd100] shadow-lg cursor-pointer hover:brightness-115" title="调整插件框体位置">✥</button>
+        </div>
+
+        <!-- ══════════════════════════════════════════════════════════════════
+             方向 1：全局压暗遮罩 + 插件管理与设置中心 (AnillaAddonHub)
+             ══════════════════════════════════════════════════════════════════ -->
+        <div id="modalBackdrop" class="hidden absolute inset-0 bg-black/50 z-[60]"></div>
+
+        <div id="addonHub" class="hidden absolute inset-x-10 top-5 bottom-5 z-[70] wow-window flex flex-col transition-transform duration-200">
+          <div class="absolute -top-3 -left-3 w-12 h-12 rounded-full border-[3px] border-[#b09d7c] bg-gradient-to-br from-[#5c2c16] to-[#21140d] flex items-center justify-center shadow-xl z-10 text-xl">⚙</div>
+
+          <div class="h-11 px-4 pl-12 bg-[#211d1a] border-b-2 border-[#5c5347] flex items-center justify-between shrink-0 rounded-t">
+            <div class="flex items-center gap-3">
+              <span class="text-[15px] font-extrabold wow-gold tracking-wide">插件管理与设置中心</span>
+              <span class="text-[11px] px-2 py-0.5 rounded bg-[#141210] border border-[#544c42] text-[#cbbd9f]">纯手游触控适配 · 零键鼠组合</span>
+            </div>
+            <button id="hubCloseBtn" class="wow-close w-8 h-8 text-sm flex items-center justify-center">×</button>
+          </div>
+
+          <div class="px-4 pt-2 bg-[#161311] border-b border-[#5e5548] flex items-end gap-1.5 shrink-0">
+            <button class="hub-tab wow-tab active px-4 py-1.5 text-xs font-bold" data-tab="settings">插件设置 (Ace3 / 原生)</button>
+            <button class="hub-tab wow-tab px-4 py-1.5 text-xs font-bold" data-tab="manager">插件管理 (8)</button>
+            <button class="hub-tab wow-tab px-4 py-1.5 text-xs font-bold" data-tab="drawerPrefs">抽屉与手势偏好</button>
+          </div>
+
+          <div class="flex-1 min-h-0 p-3 flex flex-col">
+            <!-- Tab A：插件设置 -->
+            <div id="tabSettings" class="flex-1 min-h-0 flex gap-3">
+              <div class="w-[215px] shrink-0 wow-inset p-2 flex flex-col gap-1.5">
+                <input id="settingsTreeSearch" type="text" placeholder="🔍 搜索插件配置..."
+                  class="w-full h-8 px-2.5 rounded bg-[#0c0b0a] border border-[#61574b] text-xs text-white placeholder-[#8a8072] focus:border-[#ffd100] focus:outline-none" />
+                <div id="settingsTreeList" class="flex-1 overflow-y-auto wow-scroll space-y-1"></div>
+              </div>
+              <div class="flex-1 min-w-0 wow-inset p-3 flex flex-col">
+                <div class="flex items-center justify-between border-b border-[#453e36] pb-2 mb-2 shrink-0">
+                  <div>
+                    <div id="cfgPanelTitle" class="text-sm font-bold wow-gold"></div>
+                    <div id="cfgPanelSub" class="text-[11px] text-[#aba08d]"></div>
+                  </div>
+                  <button id="btnLayoutFromHub" class="wow-btn px-3 py-1.5 text-xs">✥ 调整框体位置</button>
+                </div>
+                <div id="cfgControlsArea" class="flex-1 overflow-y-auto wow-scroll space-y-2.5 pr-1"></div>
+              </div>
+            </div>
+
+            <!-- Tab B：插件管理 -->
+            <div id="tabManager" class="hidden flex-1 min-h-0 flex flex-col gap-2">
+              <div class="flex items-center justify-between gap-2 shrink-0">
+                <div class="flex items-center gap-1.5">
+                  <button class="mgr-filter wow-btn px-3 py-1 text-xs" data-filter="all">全部</button>
+                  <button class="mgr-filter wow-btn-stone px-3 py-1 text-xs" data-filter="enabled">已启用</button>
+                  <button class="mgr-filter wow-btn-stone px-3 py-1 text-xs" data-filter="disabled">已禁用</button>
+                </div>
+                <span id="mgrDirtyHint" class="text-xs text-[#aba08d]">启用或禁用插件后需重载界面生效</span>
+              </div>
+              <div id="mgrList" class="flex-1 overflow-y-auto wow-scroll grid grid-cols-2 gap-2 pr-1"></div>
+            </div>
+
+            <!-- Tab C：抽屉与手势偏好 -->
+            <div id="tabDrawerPrefs" class="hidden flex-1 min-h-0 grid grid-cols-2 gap-3">
+              <div class="wow-inset p-2.5 flex flex-col">
+                <div class="text-xs font-bold wow-gold mb-2 pb-1 border-b border-[#453e36]">小地图按钮收纳分配（实时生效）</div>
+                <div id="prefsButtonsList" class="flex-1 overflow-y-auto wow-scroll space-y-1.5 pr-1"></div>
+              </div>
+              <div class="wow-inset p-2.5 flex flex-col space-y-2.5">
+                <div class="text-xs font-bold wow-gold pb-1 border-b border-[#453e36]">纯手游操控偏好</div>
+                <label class="flex items-center justify-between p-2 rounded bg-[#1b1815] border border-[#4a4239] cursor-pointer">
+                  <div>
+                    <div class="text-xs font-bold text-[#f0e6d2]">轻点抽屉按钮后自动收起抽屉</div>
+                    <div class="text-[11px] text-[#9e9382]">打开插件主窗或设置时自动让出视野</div>
+                  </div>
+                  <input id="prefAutoClose" type="checkbox" checked class="w-5 h-5 accent-[#b52626] cursor-pointer" />
+                </label>
+                <label class="flex items-center justify-between p-2 rounded bg-[#1b1815] border border-[#4a4239] cursor-pointer">
+                  <div>
+                    <div class="text-xs font-bold text-[#f0e6d2]">进战自动保存并退出布局编辑</div>
+                    <div class="text-[11px] text-[#9e9382]">防止副本突然开怪时编辑层遮挡战斗技能</div>
+                  </div>
+                  <input id="prefCombatExit" type="checkbox" checked class="w-5 h-5 accent-[#b52626] cursor-pointer" />
+                </label>
+                <div class="p-2.5 rounded bg-[#161311] border border-[#4a4239] text-[11px] text-[#c7bca7] space-y-1.5">
+                  <div class="font-bold text-[#ffd100]">手游操控说明（零键盘依赖）</div>
+                  <div>• <span class="text-white">调位置 / 改大小</span>：点「✥ 调位置」进入全屏网格，直接单指拖放全部插件</div>
+                  <div>• <span class="text-white">发统计 / 切模式 / 队友菜单</span>：轻点数据行或长按任意插件框体 0.4 秒即弹大按钮菜单</div>
+                  <div>• <span class="text-white">小地图图标次级功能</span>：抽屉内长按或点「⋯」，自动翻译为中文功能键</div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="h-12 px-4 bg-[#1a1714] border-t border-[#544c42] flex items-center justify-between shrink-0 rounded-b">
+            <div class="text-[11px] text-[#aba08d]">战斗 HUD 已自动退让 · 轻点面板外暗色遮罩可关闭</div>
+            <div class="flex items-center gap-2">
+              <button id="hubReloadBtn" class="wow-btn px-4 py-1.5 text-xs" disabled>保存并重载 (/reload)</button>
+              <button id="hubDoneBtn" class="wow-btn px-4 py-1.5 text-xs">完 成</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- 手游化 ColorPickerFrame 调色弹窗 -->
+        <div id="colorPickerModal" class="hidden absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 z-[90] wow-window w-[360px] p-3 space-y-2.5">
+          <div class="flex items-center justify-between border-b border-[#544c42] pb-1.5">
+            <span class="text-xs font-bold wow-gold">手游化颜色选择器</span>
+            <button id="cpCloseBtn" class="wow-close w-6 h-6 text-xs flex items-center justify-center">×</button>
+          </div>
+          <div class="flex items-center gap-3">
+            <div id="cpPreview" class="w-16 h-16 rounded border-2 border-[#a89a84] shrink-0 shadow-inner"></div>
+            <div class="flex-1 grid grid-cols-5 gap-1.5" id="cpSwatches"></div>
+          </div>
+          <div class="space-y-1.5">
+            <div class="flex items-center gap-2 text-xs">
+              <span class="w-6 font-bold text-red-400">R</span>
+              <input id="cpR" type="range" min="0" max="255" class="wow-range flex-1" />
+              <span id="cpRVal" class="w-8 text-right font-mono text-[#ffd100]">217</span>
+            </div>
+            <div class="flex items-center gap-2 text-xs">
+              <span class="w-6 font-bold text-green-400">G</span>
+              <input id="cpG" type="range" min="0" max="255" class="wow-range flex-1" />
+              <span id="cpGVal" class="w-8 text-right font-mono text-[#ffd100]">56</span>
+            </div>
+            <div class="flex items-center gap-2 text-xs">
+              <span class="w-6 font-bold text-blue-400">B</span>
+              <input id="cpB" type="range" min="0" max="255" class="wow-range flex-1" />
+              <span id="cpBVal" class="w-8 text-right font-mono text-[#ffd100]">41</span>
+            </div>
+          </div>
+          <div class="flex justify-end gap-2 pt-1">
+            <button id="cpCancelBtn" class="wow-btn-stone px-4 py-1.5 text-xs">取 消</button>
+            <button id="cpOkBtn" class="wow-btn px-4 py-1.5 text-xs">确定配色</button>
+          </div>
+        </div>
+
+        <!-- 模拟安卓软键盘弹出（验证 EditBox 防遮挡自动上移） -->
+        <div id="fakeImeBar" class="hidden absolute bottom-0 inset-x-0 h-[112px] z-[95] bg-[#1e2128]/96 border-t-2 border-[#4d5669] px-6 py-2 flex flex-col justify-between">
+          <div class="flex items-center justify-between text-xs text-[#b8c3d9]">
+            <span>⌨ Android 软键盘已弹出（设置窗口已自动上移避让，输入框清晰可见）</span>
+            <button id="imeDoneBtn" class="px-3 py-1 rounded bg-[#2e68c4] text-white font-bold text-xs cursor-pointer">完成输入 ↵</button>
+          </div>
+          <div class="grid grid-cols-10 gap-1.5 text-center text-xs font-mono text-[#dce3f0]">
+            <div class="py-1.5 rounded bg-[#2f3542]">Q</div><div class="py-1.5 rounded bg-[#2f3542]">W</div><div class="py-1.5 rounded bg-[#2f3542]">E</div><div class="py-1.5 rounded bg-[#2f3542]">R</div><div class="py-1.5 rounded bg-[#2f3542]">T</div>
+            <div class="py-1.5 rounded bg-[#2f3542]">Y</div><div class="py-1.5 rounded bg-[#2f3542]">U</div><div class="py-1.5 rounded bg-[#2f3542]">I</div><div class="py-1.5 rounded bg-[#2f3542]">O</div><div class="py-1.5 rounded bg-[#2f3542]">P</div>
+          </div>
+        </div>
+
+      </div>
+    </div>
+
+    <!-- 底部开发验证监视条（位于手机壳外部，仅用于展示底层如何静默兼容原版 3.3.5a 插件） -->
+    <div class="bg-[var(--card)] border border-[var(--border)] rounded-xl px-3.5 py-2">
+      <div class="flex items-center justify-between mb-1">
+        <span class="text-xs font-semibold text-[var(--foreground)]">底层引擎静默兼容日志（玩家手机界面全程零修饰键，底层自动原子代发 3.3.5a 原生接口）</span>
+        <span id="liveModeReadout" class="text-xs font-mono text-[var(--muted-foreground)]">当前模式：正常游玩 · 零卡键风险</span>
+      </div>
+      <div id="engineLog" class="text-xs font-mono text-[var(--muted-foreground)] space-y-0.5 max-h-[60px] overflow-y-auto">
+        <div>[就绪] 试试：① 点小地图抽屉里任意插件的「⋯」看纯中文功能卡；② 点「✥ 调位置」单指直接拖放 DBM / Recount / Grid2；③ 轻点 Recount 某一行直接发统计到聊天。</div>
+      </div>
+    </div>
+
+  </div>
+
+  <script>
+    (() => {
+      // ── 8 款 WotLK 3.3.5a 插件模型：所有次级功能全部语义化为纯中文手游意图 ──
+      const addons = [
+        {
+          id: 'grid2', name: 'Grid2', cn: '团队治疗框体', icon: '✚', bg: '#1e5c3a', enabled: true, mem: '1.8 MB',
+          placement: 'drawer', hasSettings: true,
+          actions: [
+            { label: '显示 / 隐藏团队框体', primary: true, silentBridge: 'Grid2Btn:Click("LeftButton")', run: () => toggleFrame('addonGrid2', 'Grid2 团队框体') },
+            { label: '打开 Grid2 设置', silentBridge: 'Grid2Btn:Click("RightButton")', run: () => openHub('settings', 'grid2') },
+            { label: '切换 10 / 25 人布局', silentBridge: 'ANILLA_WITH_MODIFIERS(SHIFT, LeftClick) -> 立即清零', run: () => showToast('Grid2：已切换为 25 人紧凑团队布局') },
+            { label: '调整团队框体位置', silentBridge: '进入 AnillaAddonLayoutMode 并选中 Grid2', run: () => enterLayoutMode('grid2') },
+          ],
+        },
+        {
+          id: 'dbm', name: 'DBM', cn: '首领技能警报', icon: '⏱', bg: '#752020', enabled: true, mem: '2.4 MB',
+          placement: 'drawer', hasSettings: true,
+          actions: [
+            { label: '打开首领模块配置', primary: true, silentBridge: 'DBMBtn:Click("LeftButton")', run: () => openHub('settings', 'dbm') },
+            { label: '测试首领计时条', silentBridge: 'DBMBtn:Click("RightButton")', run: () => { $('addonDBM').classList.remove('hidden'); showToast('DBM：已触发演示计时条（凛冬将至 / 亵渎）'); } },
+            { label: '发起 5 秒开怪倒数', silentBridge: 'ANILLA_WITH_MODIFIERS(SHIFT, LeftClick) -> 立即清零', run: () => { addChat('<span class="text-[#ff6a4d]">[DBM 倒数] 5 秒后开怪！准备爆发！</span>'); showToast('DBM：已向团队发起 5 秒开怪倒数'); } },
+            { label: '移动计时条位置', silentBridge: '进入 AnillaAddonLayoutMode 并选中 DBM', run: () => enterLayoutMode('dbm') },
+          ],
+        },
+        {
+          id: 'recount', name: 'Recount', cn: '战斗伤害统计', icon: '📊', bg: '#6e4519', enabled: true, mem: '3.1 MB',
+          placement: 'drawer', hasSettings: true,
+          actions: [
+            { label: '显示 / 隐藏统计窗', primary: true, silentBridge: 'RecountBtn:Click("LeftButton")', run: () => toggleFrame('addonRecount', 'Recount 伤害统计') },
+            { label: '切换统计模式（伤害/治疗）', silentBridge: 'RecountBtn:Click("RightButton")', run: () => openRecountModeBubble() },
+            { label: '重置本次战斗统计', silentBridge: 'ANILLA_WITH_MODIFIERS(SHIFT, LeftClick) -> 立即清零', run: () => showToast('Recount：已清空并重置本次战斗统计') },
+            { label: '移动统计窗位置', silentBridge: '进入 AnillaAddonLayoutMode 并选中 Recount', run: () => enterLayoutMode('recount') },
+          ],
+        },
+        {
+          id: 'wa', name: 'WeakAuras', cn: '光环技能监控', icon: '✦', bg: '#4e2578', enabled: true, mem: '2.9 MB',
+          placement: 'drawer', hasSettings: true,
+          actions: [
+            { label: '打开光环监控设置', primary: true, silentBridge: 'WABtn:Click("LeftButton")', run: () => showToast('WeakAuras：已打开手游化光环配置器') },
+            { label: '锁定 / 解锁预览', silentBridge: 'WABtn:Click("RightButton")', run: () => showToast('WeakAuras：已切换光环预览显示') },
+            { label: '暂停监控加载', silentBridge: 'ANILLA_WITH_MODIFIERS(SHIFT, LeftClick) -> 立即清零', run: () => showToast('WeakAuras：已暂停自定义光环加载') },
+          ],
+        },
+        {
+          id: 'atlasloot', name: 'AtlasLoot', cn: '副本掉落查询', icon: '🗝', bg: '#70581b', enabled: true, mem: '1.4 MB',
+          placement: 'drawer', hasSettings: false,
+          actions: [
+            { label: '打开副本掉落表', primary: true, silentBridge: 'AtlasBtn:Click("LeftButton")', run: () => showToast('AtlasLoot：已打开冰冠堡垒掉落列表') },
+            { label: '打开我的愿望单', silentBridge: 'ANILLA_WITH_MODIFIERS(SHIFT, LeftClick) -> 立即清零', run: () => showToast('AtlasLoot：已打开装备愿望单') },
+            { label: '打开插件选项', silentBridge: 'AtlasBtn:Click("RightButton")', run: () => showToast('AtlasLoot：已打开手游选项面板') },
+          ],
+        },
+        {
+          id: 'postal', name: 'Postal', cn: '邮箱效率助手', icon: '✉', bg: '#274d75', enabled: true, mem: '0.4 MB',
+          placement: 'drawer', hasSettings: false,
+          actions: [
+            { label: '打开邮箱助手选项', primary: true, silentBridge: 'PostalBtn:Click("LeftButton")', run: () => showToast('Postal：已打开快捷设置') },
+            { label: '管理收件人白名单', silentBridge: 'PostalBtn:Click("RightButton")', run: () => showToast('Postal：已打开常用收件人名单') },
+          ],
+        },
+        {
+          id: 'omen', name: 'Omen', cn: '仇恨实时监视', icon: '🔥', bg: '#822c14', enabled: true, mem: '0.7 MB',
+          placement: 'drawer', hasSettings: false,
+          actions: [
+            { label: '显示 / 隐藏仇恨窗', primary: true, silentBridge: 'OmenBtn:Click("LeftButton")', run: () => showToast('Omen：已切换仇恨窗口显隐') },
+            { label: '向团队通告仇恨警报', silentBridge: 'ANILLA_WITH_MODIFIERS(SHIFT, LeftClick) -> 立即清零', run: () => { addChat('<span class="text-[#ff9c47]">[团队] Omen：OT 预警！当前仇恨 98%</span>'); showToast('Omen：已发送仇恨预警到团队'); } },
+            { label: '打开仇恨设置', silentBridge: 'OmenBtn:Click("RightButton")', run: () => showToast('Omen：已打开手游配置') },
+          ],
+        },
+        {
+          id: 'quartz', name: 'Quartz', cn: '模块化施法条', icon: '⚡', bg: '#1e4e63', enabled: true, mem: '0.6 MB',
+          placement: 'drawer', hasSettings: false,
+          actions: [
+            { label: '打开施法条设置', primary: true, silentBridge: 'QuartzBtn:Click("LeftButton")', run: () => showToast('Quartz：已打开施法条配置') },
+            { label: '显示并拖动施法条', silentBridge: '进入布局模式并显示 Quartz 测试条', run: () => { state.showTestBars = true; enterLayoutMode('quartz'); } },
+          ],
+        },
+      ];
+
+      const frameMeta = {
+        dbm: { elId: 'addonDBM', name: 'DBM 首领计时条', defX: 360, defY: 102, scale: 100 },
+        recount: { elId: 'addonRecount', name: 'Recount 伤害统计', defX: 610, defY: 194, scale: 100 },
+        grid2: { elId: 'addonGrid2', name: 'Grid2 团队框体', defX: 34, defY: 118, scale: 100 },
+        quartz: { elId: 'addonQuartz', name: 'Quartz 施法条', defX: 392, defY: 312, scale: 100 },
+      };
+
+      const cfgState = {
+        grid2: { locked: true, scale: 100, sort: '按小队编号', alertColor: '#d93829', announce: '/raid' },
+        dbm: { locked: true, scale: 100, sort: '向上增长', alertColor: '#2980d9', announce: '/rw' },
+        recount: { locked: true, scale: 100, sort: '按伤害总量', alertColor: '#c98829', announce: '/party' },
+        dragonui: { locked: true, scale: 80, sort: '紧凑手机布局', alertColor: '#ffd100', announce: '默认' },
+      };
+
+      const state = {
+        drawerOpen: false,
+        drawerView: 'grid',
+        sheetAddonId: null,
+        layoutMode: false,
+        layoutSnap: true,
+        layoutSelected: 'dbm',
+        showTestBars: false,
+        hubOpen: false,
+        hubTab: 'settings',
+        mgrFilter: 'all',
+        mgrDirty: false,
+        selectedCfg: 'grid2',
+        inCombat: false,
+        autoCloseDrawer: true,
+        combatExitLayout: true,
+        cpTargetKey: 'grid2',
+      };
+
+      const $ = (id) => document.getElementById(id);
+      const viewport = $('phoneViewport');
+
+      // ── Toast & 聊天 & 底层兼容日志 ──
+      let toastTimer = null;
+      function showToast(msg, actionLabel = null, onAction = null) {
+        $('gameToastText').textContent = msg;
+        const btn = $('gameToastAction');
+        if (actionLabel && onAction) {
+          btn.textContent = actionLabel;
+          btn.classList.remove('hidden');
+          btn.onclick = (e) => { e.stopPropagation(); $('gameToastWrap').classList.add('hidden'); onAction(); };
+        } else {
+          btn.classList.add('hidden');
+          btn.onclick = null;
+        }
+        $('gameToastWrap').classList.remove('hidden');
+        clearTimeout(toastTimer);
+        toastTimer = setTimeout(() => $('gameToastWrap').classList.add('hidden'), actionLabel ? 3600 : 2500);
+      }
+
+      function addChat(html) {
+        const log = $('chatLog');
+        const div = document.createElement('div');
+        div.innerHTML = html;
+        log.appendChild(div);
+        log.scrollTop = log.scrollHeight;
+      }
+
+      function logEngine(msg) {
+        const box = $('engineLog');
+        const row = document.createElement('div');
+        const t = new Date().toTimeString().slice(0, 8);
+        row.textContent = `[${t}] ${msg}`;
+        box.prepend(row);
+        while (box.children.length > 12) box.lastChild.remove();
+      }
+
+      function toggleFrame(elId, label) {
+        const el = $(elId);
+        el.classList.toggle('hidden');
+        showToast(el.classList.contains('hidden') ? `${label} 已隐藏` : `${label} 已显示`);
+      }
+
+      function updateModeReadout() {
+        const el = $('liveModeReadout');
+        if (state.layoutMode) {
+          const m = frameMeta[state.layoutSelected];
+          el.textContent = `当前模式：插件单指布局编辑（选中 ${m.name} ${m.scale}% · 吸附${state.layoutSnap ? '开' : '关'}）`;
+        } else if (state.hubOpen) {
+          el.textContent = '当前模式：插件管理与设置中心（战斗 HUD 自动退让）';
+        } else {
+          el.textContent = '当前模式：正常游玩 · 全界面零修饰键 · 永不卡键';
+        }
+      }
+
+      // ══════════════════════════════════════════════════════════════════════
+      // 方向 2 核心 A：统一「调整插件位置」单指布局编辑模式 (AnillaAddonLayoutMode)
+      // ══════════════════════════════════════════════════════════════════════
+      function applyFrameScale(key) {
+        const m = frameMeta[key];
+        const el = $(m.elId);
+        el.style.transform = `scale(${m.scale / 100})`;
+        el.style.transformOrigin = 'top left';
+        if (cfgState[key]) cfgState[key].scale = m.scale;
+      }
+
+      function renderLayoutMode() {
+        const on = state.layoutMode;
+        $('layoutGridOverlay').classList.toggle('hidden', !on);
+        $('layoutToolbar').classList.toggle('hidden', !on);
+        $('combatHudLayer').classList.toggle('combat-hud-yield', on || state.hubOpen);
+        $('sideLayoutBtn').style.borderColor = on ? '#ffd100' : '#8c7b60';
+
+        // Quartz 测试条仅在编辑态 + 显示测试条开启时出现
+        $('addonQuartz').classList.toggle('hidden', !(on && state.showTestBars));
+
+        Object.entries(frameMeta).forEach(([key, m]) => {
+          const el = $(m.elId);
+          el.classList.toggle('addon-editable', on);
+          el.classList.toggle('selected', on && state.layoutSelected === key);
+          el.querySelectorAll('.edit-drag-badge').forEach((b) => b.classList.toggle('hidden', !on));
+          el.querySelectorAll('.play-hint-badge').forEach((b) => b.classList.toggle('hidden', on));
+        });
+
+        if (on) {
+          const cur = frameMeta[state.layoutSelected];
+          $('layoutSelTag').textContent = `选中：${cur.name} (${cur.scale}%)`;
+          $('btnLayoutSnap').textContent = state.layoutSnap ? '网格吸附：开' : '网格吸附：关';
+          $('btnLayoutSnap').classList.toggle('active-gold', state.layoutSnap);
+          $('btnLayoutTestBars').classList.toggle('active-gold', state.showTestBars);
+          $('btnLayoutTestBars').textContent = state.showTestBars ? '隐藏测试条' : '显示测试条';
+        }
+        updateModeReadout();
+      }
+
+      function enterLayoutMode(focusKey = 'dbm') {
+        closeHub();
+        closeDrawer();
+        closeBubble();
+        if (state.inCombat) {
+          showToast('战斗中无法进入布局编辑，请脱战后再调整位置');
+          return;
+        }
+        state.layoutMode = true;
+        state.layoutSelected = frameMeta[focusKey] ? focusKey : 'dbm';
+        $(frameMeta[state.layoutSelected].elId).classList.remove('hidden');
+        renderLayoutMode();
+        showToast('已进入「调整插件位置」：直接单指拖动任意框体，拖完点顶部「保存并锁定」');
+        logEngine(`AnillaAddonLayoutMode:Enter("${state.layoutSelected}") -> 统一接管第三方框体单指拖放与缩放`);
+      }
+
+      function exitLayoutMode(save = true) {
+        state.layoutMode = false;
+        state.showTestBars = false;
+        renderLayoutMode();
+        if (save) {
+          showToast('插件位置与缩放已保存并锁定（防战斗误触）');
+          logEngine('AnillaAddonLayoutMode:SaveAndLock() -> 持久化写入 mobile-addons.txt 并恢复锁定');
+        }
+      }
+
+      $('btnLayoutSnap').addEventListener('click', (e) => {
+        e.stopPropagation();
+        state.layoutSnap = !state.layoutSnap;
+        renderLayoutMode();
+      });
+      $('btnLayoutZoomOut').addEventListener('click', (e) => {
+        e.stopPropagation();
+        const m = frameMeta[state.layoutSelected];
+        m.scale = Math.max(70, m.scale - 5);
+        applyFrameScale(state.layoutSelected);
+        renderLayoutMode();
+      });
+      $('btnLayoutZoomIn').addEventListener('click', (e) => {
+        e.stopPropagation();
+        const m = frameMeta[state.layoutSelected];
+        m.scale = Math.min(135, m.scale + 5);
+        applyFrameScale(state.layoutSelected);
+        renderLayoutMode();
+      });
+      $('btnLayoutTestBars').addEventListener('click', (e) => {
+        e.stopPropagation();
+        state.showTestBars = !state.showTestBars;
+        if (state.showTestBars) {
+          state.layoutSelected = 'quartz';
+          showToast('已显示隐藏插件测试条（Quartz 施法条），可直接单指拖动排版');
+        }
+        renderLayoutMode();
+      });
+      $('btnLayoutReset').addEventListener('click', (e) => {
+        e.stopPropagation();
+        const m = frameMeta[state.layoutSelected];
+        const el = $(m.elId);
+        el.style.left = m.defX + 'px';
+        el.style.top = m.defY + 'px';
+        m.scale = 100;
+        applyFrameScale(state.layoutSelected);
+        renderLayoutMode();
+        showToast(`已恢复 ${m.name} 默认位置与大小`);
+      });
+      $('btnLayoutSave').addEventListener('click', (e) => {
+        e.stopPropagation();
+        exitLayoutMode(true);
+      });
+
+      // ══════════════════════════════════════════════════════════════════════
+      // 方向 2 核心 B：游玩态「原地情境操作气泡」(AnillaAddonContextBubble)
+      // ══════════════════════════════════════════════════════════════════════
+      function openBubble(title, x, y, items) {
+        const el = $('contextBubble');
+        $('bubbleTitle').textContent = title;
+        const wrap = $('bubbleItems');
+        wrap.innerHTML = '';
+        items.forEach((it) => {
+          const btn = document.createElement('button');
+          btn.className = it.primary
+            ? 'wow-btn w-full h-9 px-3 text-xs text-left flex items-center justify-between'
+            : 'wow-btn-stone w-full h-9 px-3 text-xs font-bold text-left flex items-center justify-between';
+          btn.innerHTML = `<span>${it.label}</span><span class="text-[11px] opacity-75">${it.arrow || '›'}</span>`;
+          btn.addEventListener('click', (e) => {
+            e.stopPropagation();
+            closeBubble();
+            if (it.silentBridge) logEngine(`底层静默代发：${it.silentBridge}`);
+            it.run();
+          });
+          wrap.appendChild(btn);
+        });
+        const estH = 44 + items.length * 42;
+        el.style.left = Math.min(viewport.clientWidth - 236, Math.max(12, x)) + 'px';
+        el.style.top = Math.min(viewport.clientHeight - estH - 12, Math.max(36, y)) + 'px';
+        el.classList.remove('hidden');
+      }
+
+      function closeBubble() {
+        $('contextBubble').classList.add('hidden');
+      }
+      $('bubbleCloseBtn').addEventListener('click', (e) => { e.stopPropagation(); closeBubble(); });
+
+      function openRecountModeBubble() {
+        const r = $('addonRecount').getBoundingClientRect();
+        const vr = viewport.getBoundingClientRect();
+        openBubble('Recount · 切换模式', r.left - vr.left - 232, r.top - vr.top, [
+          { label: '伤害输出 (DPS)', primary: true, silentBridge: 'Recount:SetMainWindowMode(1)', run: () => { $('recountModeTitle').textContent = '📊 Recount · 伤害输出'; showToast('Recount 已切换为：伤害输出'); } },
+          { label: '治疗统计 (HPS)', silentBridge: 'Recount:SetMainWindowMode(2)', run: () => { $('recountModeTitle').textContent = '💚 Recount · 治疗统计'; showToast('Recount 已切换为：治疗统计'); } },
+          { label: '驱散与打断统计', silentBridge: 'Recount:SetMainWindowMode(3)', run: () => { $('recountModeTitle').textContent = '✨ Recount · 驱散统计'; showToast('Recount 已切换为：驱散统计'); } },
+          { label: '重置本次统计数据', silentBridge: 'Recount:ResetData()', run: () => showToast('Recount：已重置本次战斗数据') },
+          { label: '移动统计窗位置', silentBridge: '进入 AnillaAddonLayoutMode("recount")', run: () => enterLayoutMode('recount') },
+        ]);
+      }
+
+      // ── 绑定屏幕插件框体的统一手游交互（编辑态=单指直拖；游玩态=轻点/长按弹气泡） ──
+      function bindAddonFrame(key, playHandlers) {
+        const m = frameMeta[key];
+        const el = $(m.elId);
+        let down = false, moved = false, longTimer = null, longFired = false;
+        let sx = 0, sy = 0, ox = 0, oy = 0, downTarget = null, pid = null;
+
+        const clearLP = () => { if (longTimer) { clearTimeout(longTimer); longTimer = null; } };
+
+        el.addEventListener('contextmenu', (e) => {
+          // 桌面浏览器里试玩时，右键也可等价体验手机「长按 0.40s 弹出情境气泡」
+          e.preventDefault();
+          e.stopPropagation();
+          if (state.layoutMode) return;
+          const vr = viewport.getBoundingClientRect();
+          if (playHandlers.onLongPress) playHandlers.onLongPress(e.clientX - vr.left, e.clientY - vr.top, e.target);
+        });
+
+        el.addEventListener('pointerdown', (e) => {
+          if (e.button === 2) return;
+          e.stopPropagation();
+          down = true; moved = false; longFired = false;
+          pid = e.pointerId; downTarget = e.target;
+          sx = e.clientX; sy = e.clientY;
+          ox = el.offsetLeft; oy = el.offsetTop;
+
+          if (state.layoutMode) {
+            state.layoutSelected = key;
+            renderLayoutMode();
+          } else if (playHandlers.onLongPress) {
+            const vr = viewport.getBoundingClientRect();
+            const px = e.clientX - vr.left, py = e.clientY - vr.top;
+            longTimer = setTimeout(() => {
+              longFired = true;
+              down = false;
+              playHandlers.onLongPress(px, py, downTarget);
+            }, 400);
+          }
+        });
+
+        el.addEventListener('pointermove', (e) => {
+          if (!down) return;
+          const dx = e.clientX - sx, dy = e.clientY - sy;
+          if (!moved && Math.hypot(dx, dy) > 7) {
+            moved = true;
+            clearLP();
+            if (!state.layoutMode) {
+              // 正常游玩态误拖锁定框体：轻震 + 一键进入调整位置（彻底无需提示 Alt/Ctrl！）
+              el.classList.remove('shake-locked');
+              void el.offsetWidth;
+              el.classList.add('shake-locked');
+              showToast(`${m.name} 已锁定防误触`, '立即调整位置', () => enterLayoutMode(key));
+              down = false;
+              return;
+            }
+            try { el.setPointerCapture(pid); } catch (_) {}
+          }
+          if (moved && state.layoutMode) {
+            let nx = ox + dx, ny = oy + dy;
+            if (state.layoutSnap) {
+              nx = Math.round(nx / 16) * 16;
+              ny = Math.round(ny / 16) * 16;
+            }
+            const maxX = viewport.clientWidth - el.offsetWidth - 8;
+            const maxY = viewport.clientHeight - el.offsetHeight - 8;
+            el.style.left = Math.max(8, Math.min(maxX, nx)) + 'px';
+            el.style.top = Math.max(58, Math.min(maxY, ny)) + 'px';
+          }
+        });
+
+        el.addEventListener('pointerup', (e) => {
+          clearLP();
+          if (!down) return;
+          down = false;
+          if (moved && state.layoutMode) {
+            logEngine(`AnillaAddonLayoutMode -> ${m.name} 移动至 (${el.offsetLeft}, ${el.offsetTop})`);
+          } else if (!moved && !longFired && !state.layoutMode && playHandlers.onTap) {
+            const vr = viewport.getBoundingClientRect();
+            playHandlers.onTap(e.clientX - vr.left, e.clientY - vr.top, downTarget);
+          }
+        });
+        el.addEventListener('pointercancel', () => { clearLP(); down = false; });
+      }
+
+      // 1. DBM 框体交互
+      bindAddonFrame('dbm', {
+        onTap: (x, y) => openDbmBubble(x, y),
+        onLongPress: (x, y) => openDbmBubble(x, y),
+      });
+      function openDbmBubble(x, y) {
+        openBubble('DBM 首领计时条', x + 12, y - 10, [
+          { label: '发起 5 秒开怪倒数', primary: true, silentBridge: 'ANILLA_WITH_MODIFIERS(SHIFT, LeftClick) -> 立即清零', run: () => { addChat('<span class="text-[#ff6a4d]">[DBM 倒数] 5 秒后开怪！</span>'); showToast('DBM：已发送 5 秒开怪倒数'); } },
+          { label: '移动计时条位置', silentBridge: '进入 AnillaAddonLayoutMode("dbm")', run: () => enterLayoutMode('dbm') },
+          { label: '打开 DBM 设置', silentBridge: 'DBM:LoadGUI()', run: () => openHub('settings', 'dbm') },
+        ]);
+      }
+
+      // 2. Recount 框体交互（轻点数据行直接弹发聊天/切模式气泡！）
+      $('recountMoreBtn').addEventListener('click', (e) => {
+        e.stopPropagation();
+        if (!state.layoutMode) openRecountModeBubble();
+      });
+      bindAddonFrame('recount', {
+        onTap: (x, y, target) => {
+          const row = target && target.closest ? target.closest('.recount-row') : null;
+          if (row) {
+            const p = row.dataset.player, dps = row.dataset.dps;
+            openBubble(`Recount · ${p}`, x - 235, y - 18, [
+              { label: '发送统计到聊天栏', primary: true, silentBridge: `ANILLA_WITH_MODIFIERS(SHIFT, RowClick) -> SendChatMessage("${p}") -> 立即清零`, run: () => { addChat(`<span class="text-[#ff9c47]">[团队] Recount - ${p}：${dps}</span>`); showToast(`已发送 ${p} 的数据到聊天栏`); } },
+              { label: '切换统计模式（伤害/治疗）', silentBridge: 'Recount:OpenModeMenu()', run: () => openRecountModeBubble() },
+              { label: '重置本次统计', silentBridge: 'Recount:ResetData()', run: () => showToast('Recount：已清空统计数据') },
+              { label: '移动统计窗位置', silentBridge: '进入 AnillaAddonLayoutMode("recount")', run: () => enterLayoutMode('recount') },
+            ]);
+          } else {
+            openRecountModeBubble();
+          }
+        },
+        onLongPress: () => openRecountModeBubble(),
+      });
+
+      // 3. Grid2 团队方格（轻点选目标 / 长按弹大号队友菜单）
+      const raidMembers = [
+        { name: '杜若', cls: '#f48cba', hp: 96 }, { name: '冰霜战', cls: '#c69b6d', hp: 84 },
+        { name: '霜火法', cls: '#68ccef', hp: 100 }, { name: '暗影牧', cls: '#e8e8ee', hp: 74 },
+        { name: '恢复德', cls: '#ff7c0a', hp: 91 }, { name: '兽王猎', cls: '#aad372', hp: 88 },
+        { name: '邪恶死骑', cls: '#c41e3b', hp: 62 }, { name: '元素萨', cls: '#2459ff', hp: 100 },
+        { name: '毁灭术', cls: '#9382c9', hp: 79 }, { name: '刺杀贼', cls: '#fff468', hp: 95 },
+      ];
+      (() => {
+        const wrap = $('grid2Cells');
+        raidMembers.forEach((m) => {
+          const cell = document.createElement('div');
+          cell.className = 'grid2-cell h-9 rounded-sm border border-[#4a4239] hover:border-[#ffd100] bg-[#161412] relative overflow-hidden flex items-end p-0.5';
+          cell.dataset.member = m.name;
+          cell.dataset.hp = m.hp;
+          cell.innerHTML = `
+            <div class="absolute inset-x-0 bottom-0 opacity-80" style="height:${m.hp}%;background:${m.cls}"></div>
+            <span class="relative z-10 text-[9px] font-bold text-white drop-shadow leading-none truncate w-full">${m.name}</span>
+          `;
+          wrap.appendChild(cell);
+        });
+      })();
+
+      bindAddonFrame('grid2', {
+        onTap: (_x, _y, target) => {
+          const cell = target && target.closest ? target.closest('.grid2-cell') : null;
+          if (cell) {
+            $('targetName').textContent = cell.dataset.member;
+            $('targetHpBar').style.width = cell.dataset.hp + '%';
+            showToast(`已选中队友：${cell.dataset.member}（长按队友可开菜单）`);
+            logEngine(`Grid2Unit("${cell.dataset.member}"):LeftClick -> TargetUnit`);
+          }
+        },
+        onLongPress: (x, y, target) => {
+          const cell = target && target.closest ? target.closest('.grid2-cell') : null;
+          const who = cell ? cell.dataset.member : '团队框体';
+          openBubble(`Grid2 · ${who}`, x + 16, y - 10, [
+            { label: `观察 ${who} 装备`, primary: true, silentBridge: `Grid2Unit("${who}"):RightClick -> InspectUnit`, run: () => showToast(`正在观察 ${who} 的装备`) },
+            { label: `发送密语给 ${who}`, silentBridge: 'ChatFrame_SendTell', run: () => showToast(`已打开对 ${who} 的密语输入框`) },
+            { label: `将 ${who} 设为焦点`, silentBridge: 'FocusUnit', run: () => showToast(`已将 ${who} 设为焦点目标`) },
+            { label: '移动团队框体位置', silentBridge: '进入 AnillaAddonLayoutMode("grid2")', run: () => enterLayoutMode('grid2') },
+            { label: '打开 Grid2 设置', silentBridge: 'Grid2:OpenOptions()', run: () => openHub('settings', 'grid2') },
+          ]);
+        },
+      });
+
+      // 4. Quartz 测试施法条
+      bindAddonFrame('quartz', {});
+
+      // ══════════════════════════════════════════════════════════════════════
+      // 方向 3：小地图插件按钮收纳抽屉 + 纯中文语义操作卡
+      // ══════════════════════════════════════════════════════════════════════
+      function renderDrawerAndMinimap() {
+        const inDrawer = addons.filter((a) => a.enabled && a.placement === 'drawer');
+        const onMinimap = addons.filter((a) => a.enabled && a.placement === 'minimap');
+
+        $('drawerCountBadge').textContent = inDrawer.length;
+        $('drawerHeaderCount').textContent = inDrawer.length;
+        $('drawerBadgeBtn').classList.toggle('hidden', inDrawer.length === 0 && !state.drawerOpen);
+
+        const pinWrap = $('pinnedMinimapButtons');
+        pinWrap.innerHTML = '';
+        onMinimap.forEach((addon, idx) => {
+          const angle = (-155 + idx * 36) * (Math.PI / 180);
+          const cx = 66 + Math.cos(angle) * 68 - 14;
+          const cy = 66 + Math.sin(angle) * 68 - 14;
+          const b = document.createElement('button');
+          b.className = 'absolute w-7 h-7 rounded-full border-2 border-[#d1b26b] flex items-center justify-center text-xs shadow-lg cursor-pointer hover:scale-110 transition';
+          b.style.left = cx + 'px'; b.style.top = cy + 'px'; b.style.background = addon.bg;
+          b.title = `${addon.name}（已移出到小地图）`;
+          b.textContent = addon.icon;
+          b.addEventListener('click', (e) => { e.stopPropagation(); openActionSheet(addon.id); });
+          pinWrap.appendChild(b);
+        });
+
+        const body = $('drawerBody');
+        body.innerHTML = '';
+        $('drawerBtnView').textContent = state.drawerView === 'grid' ? '列表' : '网格';
+
+        if (inDrawer.length === 0) {
+          body.innerHTML = '<div class="py-6 text-center text-xs text-[#9e9380]">当前无收纳按钮（可在「抽屉与手势偏好」恢复）</div>';
+          return;
+        }
+
+        if (state.drawerView === 'grid') {
+          const grid = document.createElement('div');
+          grid.className = 'grid grid-cols-4 gap-2';
+          inDrawer.forEach((addon) => {
+            const cell = document.createElement('div');
+            cell.className = 'wow-slot relative p-1.5 flex flex-col items-center gap-1';
+            cell.innerHTML = `
+              <div class="w-11 h-11 rounded border border-[#94846b] flex items-center justify-center text-lg shadow-inner" style="background:${addon.bg}">${addon.icon}</div>
+              <div class="text-[11px] font-medium text-[#efe5d0] truncate w-full text-center leading-tight">${addon.name}</div>
+              <button class="sheet-trigger absolute top-0.5 right-0.5 w-5 h-5 rounded bg-[#1c1814]/90 border border-[#786b59] text-[10px] text-[#ffd100] flex items-center justify-center hover:border-[#ffd100]" title="查看快捷功能">⋯</button>
+            `;
+            bindDrawerCell(cell, addon);
+            grid.appendChild(cell);
+          });
+          body.appendChild(grid);
+        } else {
+          const list = document.createElement('div');
+          list.className = 'space-y-1.5';
+          inDrawer.forEach((addon) => {
+            const row = document.createElement('div');
+            row.className = 'wow-slot px-2 py-1.5 flex items-center justify-between gap-2';
+            row.innerHTML = `
+              <div class="flex items-center gap-2 min-w-0">
+                <div class="w-9 h-9 rounded border border-[#94846b] flex items-center justify-center text-base shrink-0" style="background:${addon.bg}">${addon.icon}</div>
+                <div class="min-w-0">
+                  <div class="text-xs font-bold text-[#ffd100] truncate">${addon.name} <span class="text-[#c7bca7] font-normal">· ${addon.cn}</span></div>
+                  <div class="text-[10px] text-[#a39885] truncate">轻点：${addon.actions[0].label}</div>
+                </div>
+              </div>
+              <button class="sheet-trigger wow-btn-stone px-2 py-1 text-[11px] text-[#ffd100] shrink-0">更多 ⋯</button>
+            `;
+            bindDrawerCell(row, addon);
+            list.appendChild(row);
+          });
+          body.appendChild(list);
+        }
+      }
+
+      function bindDrawerCell(el, addon) {
+        let timer = null, longHit = false;
+        el.querySelector('.sheet-trigger').addEventListener('click', (e) => {
+          e.stopPropagation();
+          openActionSheet(addon.id);
+        });
+        el.addEventListener('pointerdown', (e) => {
+          if (e.target.closest('.sheet-trigger')) return;
+          longHit = false;
+          timer = setTimeout(() => { longHit = true; openActionSheet(addon.id); }, 400);
+        });
+        const cancel = () => { if (timer) { clearTimeout(timer); timer = null; } };
+        el.addEventListener('pointerup', (e) => {
+          if (e.target.closest('.sheet-trigger')) return;
+          cancel();
+          if (!longHit) {
+            const act = addon.actions[0];
+            logEngine(`抽屉轻点 "${addon.name}" -> ${act.silentBridge}`);
+            act.run();
+            if (state.autoCloseDrawer) closeDrawer();
+          }
+        });
+        el.addEventListener('pointerleave', cancel);
+        el.addEventListener('pointercancel', cancel);
+      }
+
+      function openActionSheet(addonId) {
+        const addon = addons.find((a) => a.id === addonId);
+        if (!addon) return;
+        state.sheetAddonId = addonId;
+        $('sheetIcon').textContent = addon.icon;
+        $('sheetIcon').style.background = addon.bg;
+        $('sheetName').textContent = addon.name;
+        $('sheetDesc').textContent = addon.cn + ' · 快捷功能';
+
+        const wrap = $('sheetActionButtons');
+        wrap.innerHTML = '';
+        addon.actions.forEach((act) => {
+          const btn = document.createElement('button');
+          btn.className = act.primary
+            ? 'wow-btn w-full h-9 px-3 text-xs text-left flex items-center justify-between'
+            : 'wow-btn-stone w-full h-9 px-3 text-xs font-bold text-left flex items-center justify-between';
+          btn.innerHTML = `<span>${act.label}</span><span class="text-[11px] opacity-75">›</span>`;
+          btn.addEventListener('click', (e) => {
+            e.stopPropagation();
+            logEngine(`语义功能卡 "${act.label}" -> ${act.silentBridge}`);
+            closeActionSheet();
+            if (state.autoCloseDrawer) closeDrawer();
+            act.run();
+          });
+          wrap.appendChild(btn);
+        });
+
+        $('sheetTogglePinBtn').textContent = addon.placement === 'minimap' ? '收回收纳抽屉' : '移出到小地图';
+        $('addonActionSheet').classList.remove('hidden');
+      }
+
+      function closeActionSheet() { state.sheetAddonId = null; $('addonActionSheet').classList.add('hidden'); }
+      function closeDrawer() { state.drawerOpen = false; $('minimapDrawer').classList.add('hidden'); closeActionSheet(); }
+
+      $('sheetTogglePinBtn').addEventListener('click', (e) => {
+        e.stopPropagation();
+        const addon = addons.find((a) => a.id === state.sheetAddonId);
+        if (!addon) return;
+        addon.placement = addon.placement === 'minimap' ? 'drawer' : 'minimap';
+        showToast(addon.placement === 'minimap' ? `${addon.name} 已固定到小地图外缘` : `${addon.name} 已收回收纳抽屉`);
+        closeActionSheet(); renderDrawerAndMinimap(); renderPrefsButtons();
+      });
+      $('sheetHideBtn').addEventListener('click', (e) => {
+        e.stopPropagation();
+        const addon = addons.find((a) => a.id === state.sheetAddonId);
+        if (!addon) return;
+        addon.placement = 'hidden';
+        showToast(`${addon.name} 已隐藏（可在「抽屉与手势偏好」随时恢复）`);
+        closeActionSheet(); renderDrawerAndMinimap(); renderPrefsButtons();
+      });
+      $('sheetCloseBtn').addEventListener('click', (e) => { e.stopPropagation(); closeActionSheet(); });
+
+      $('drawerBadgeBtn').addEventListener('click', (e) => {
+        e.stopPropagation();
+        if (state.layoutMode) exitLayoutMode(false);
+        closeBubble();
+        state.drawerOpen = !state.drawerOpen;
+        $('minimapDrawer').classList.toggle('hidden', !state.drawerOpen);
+        if (!state.drawerOpen) closeActionSheet();
+        else renderDrawerAndMinimap();
+      });
+      $('drawerBtnClose').addEventListener('click', (e) => { e.stopPropagation(); closeDrawer(); });
+      $('drawerBtnView').addEventListener('click', (e) => {
+        e.stopPropagation();
+        state.drawerView = state.drawerView === 'grid' ? 'list' : 'grid';
+        renderDrawerAndMinimap();
+      });
+      $('drawerBtnLayout').addEventListener('click', (e) => { e.stopPropagation(); enterLayoutMode('dbm'); });
+      $('drawerBtnHub').addEventListener('click', (e) => { e.stopPropagation(); closeDrawer(); openHub('settings', 'grid2'); });
+      $('minimapCircle').addEventListener('click', (e) => {
+        e.stopPropagation();
+        showToast('小地图圆面未被遮挡：正常开关世界大地图');
+        logEngine('Minimap:OnMouseUp -> ToggleFrame(WorldMapFrame)');
+      });
+
+      // ══════════════════════════════════════════════════════════════════════
+      // 方向 1：插件管理与设置中心 (AnillaAddonHub)
+      // ══════════════════════════════════════════════════════════════════════
+      const cfgTreeItems = [
+        { key: 'grid2', title: 'Grid2 团队框体', sub: 'AceConfigDialog-3.0 手游适配 · 缩放与布局实时同步', badge: 'Ace3' },
+        { key: 'dbm', title: 'DBM 首领警报', sub: '自定义设置面板手游化 · 实时同步计时条缩放', badge: '插件' },
+        { key: 'recount', title: 'Recount 伤害统计', sub: 'AceGUI-3.0 步进滑条与大下拉适配 · 实时同步统计窗', badge: 'Ace3' },
+        { key: 'dragonui', title: 'DragonUI 设置', sub: '安全区钳制与 60fps 滑屏，保留 DragonUI 原皮肤', badge: '共存' },
+      ];
+
+      function openHub(tab = 'settings', cfgKey = null) {
+        if (state.layoutMode) exitLayoutMode(false);
+        closeBubble();
+        state.hubOpen = true;
+        state.hubTab = tab;
+        if (cfgKey) state.selectedCfg = cfgKey;
+        $('modalBackdrop').classList.remove('hidden');
+        $('addonHub').classList.remove('hidden');
+        $('combatHudLayer').classList.add('combat-hud-yield');
+        renderHubTabs(); renderSettingsTree(); renderSettingsForm(); renderManagerList(); renderPrefsButtons();
+        updateModeReadout();
+      }
+
+      function closeHub() {
+        state.hubOpen = false;
+        $('modalBackdrop').classList.add('hidden');
+        $('addonHub').classList.add('hidden');
+        $('combatHudLayer').classList.toggle('combat-hud-yield', state.layoutMode);
+        $('colorPickerModal').classList.add('hidden');
+        hideFakeIme();
+        updateModeReadout();
+      }
+
+      function renderHubTabs() {
+        document.querySelectorAll('.hub-tab').forEach((t) => t.classList.toggle('active', t.dataset.tab === state.hubTab));
+        $('tabSettings').classList.toggle('hidden', state.hubTab !== 'settings');
+        $('tabManager').classList.toggle('hidden', state.hubTab !== 'manager');
+        $('tabDrawerPrefs').classList.toggle('hidden', state.hubTab !== 'drawerPrefs');
+      }
+
+      function renderSettingsTree() {
+        const q = ($('settingsTreeSearch').value || '').trim().toLowerCase();
+        const wrap = $('settingsTreeList');
+        wrap.innerHTML = '';
+        cfgTreeItems.filter((it) => !q || it.title.toLowerCase().includes(q)).forEach((it) => {
+          const active = state.selectedCfg === it.key;
+          const btn = document.createElement('button');
+          btn.className = `w-full px-2.5 h-10 rounded flex items-center justify-between text-left text-xs font-bold cursor-pointer border transition ${
+            active ? 'bg-[#5c1414] border-[#ffd100] text-[#ffd100]' : 'bg-[#1a1714] border-[#453e36] text-[#dfd4be] hover:border-[#8c7d68]'
+          }`;
+          btn.innerHTML = `<span class="truncate">▸ ${it.title}</span><span class="text-[10px] px-1.5 py-0.5 rounded bg-black/45 text-[#cbbd9f]">${it.badge}</span>`;
+          btn.addEventListener('click', () => { state.selectedCfg = it.key; renderSettingsTree(); renderSettingsForm(); });
+          wrap.appendChild(btn);
+        });
+      }
+
+      function renderSettingsForm() {
+        const meta = cfgTreeItems.find((i) => i.key === state.selectedCfg) || cfgTreeItems[0];
+        const c = cfgState[meta.key];
+        $('cfgPanelTitle').textContent = meta.title + ' — 手机端配置';
+        $('cfgPanelSub').textContent = meta.sub;
+
+        $('cfgControlsArea').innerHTML = `
+          <div id="cfgRowLock" class="p-2.5 rounded bg-[#1b1815] border border-[#524a40] hover:border-[#a3947e] flex items-center justify-between cursor-pointer">
+            <div>
+              <div class="text-xs font-bold text-[#f4ead5]">战斗中防误触保护</div>
+              <div class="text-[11px] text-[#9e9380]">开启后平时不可误拖，需调整时点右上「✥ 调整框体位置」单指直拖</div>
+            </div>
+            <span class="px-3 py-1 rounded text-xs font-bold border ${c.locked ? 'bg-[#5e1515] border-[#ffd100] text-[#ffd100]' : 'bg-[#2a2520] border-[#665c50] text-[#bfb49d]'}">
+              ${c.locked ? '已开启 ✓' : '已关闭'}
+            </span>
+          </div>
+
+          <div class="p-2.5 rounded bg-[#1b1815] border border-[#524a40] space-y-2">
+            <div class="flex items-center justify-between text-xs">
+              <span class="font-bold text-[#f4ead5]">框体整体缩放（实时联动画面）</span>
+              <span id="cfgScaleVal" class="font-bold font-mono text-[#ffd100]">${c.scale}%</span>
+            </div>
+            <div class="flex items-center gap-2">
+              <button id="cfgScaleMinus" class="wow-btn w-10 h-9 text-base">−</button>
+              <input id="cfgScaleRange" type="range" min="70" max="135" step="5" value="${c.scale}" class="wow-range flex-1" />
+              <button id="cfgScalePlus" class="wow-btn w-10 h-9 text-base">+</button>
+            </div>
+          </div>
+
+          <div class="p-2.5 rounded bg-[#1b1815] border border-[#524a40] flex items-center justify-between gap-2">
+            <div>
+              <div class="text-xs font-bold text-[#f4ead5]">排列与显示模式</div>
+              <div class="text-[11px] text-[#9e9380]">点击弹出 40px 大行距手游下拉选单</div>
+            </div>
+            <button id="cfgDropBtn" class="wow-btn-stone px-3 h-9 text-xs font-bold text-[#ffd100] min-w-[148px] flex items-center justify-between gap-2">
+              <span>${c.sort}</span><span>▼</span>
+            </button>
+          </div>
+
+          <div class="p-2.5 rounded bg-[#1b1815] border border-[#524a40] flex items-center justify-between gap-2">
+            <div>
+              <div class="text-xs font-bold text-[#f4ead5]">高亮警报颜色</div>
+              <div class="text-[11px] text-[#9e9380]">点击打开大色块 + RGB 滑条调色窗</div>
+            </div>
+            <button id="cfgColorBtn" class="wow-btn-stone px-3 h-9 text-xs font-bold flex items-center gap-2">
+              <span class="w-5 h-5 rounded border border-white/60 inline-block" style="background:${c.alertColor}"></span>
+              <span class="font-mono text-[#ffd100]">${c.alertColor.toUpperCase()}</span>
+            </button>
+          </div>
+
+          <div class="p-2.5 rounded bg-[#1b1815] border border-[#524a40] flex items-center justify-between gap-3">
+            <div class="shrink-0">
+              <div class="text-xs font-bold text-[#f4ead5]">通告输出频道（点击模拟软键盘防遮挡）</div>
+              <div class="text-[11px] text-[#9e9380]">聚焦时设置窗自动上移避让软键盘</div>
+            </div>
+            <input id="cfgAnnounceInput" type="text" value="${c.announce}"
+              class="w-36 h-9 px-2.5 rounded bg-[#0c0b0a] border border-[#706455] text-xs text-white focus:border-[#ffd100] focus:outline-none" />
+          </div>
+        `;
+
+        $('cfgRowLock').addEventListener('click', () => {
+          c.locked = !c.locked;
+          renderSettingsForm();
+          showToast(`${meta.title}：防误触保护${c.locked ? '已开启' : '已关闭'}`);
+        });
+
+        const setScale = (v) => {
+          c.scale = Math.max(70, Math.min(135, v));
+          $('cfgScaleVal').textContent = c.scale + '%';
+          $('cfgScaleRange').value = c.scale;
+          if (frameMeta[meta.key]) { frameMeta[meta.key].scale = c.scale; applyFrameScale(meta.key); }
+        };
+        $('cfgScaleMinus').addEventListener('click', () => setScale(c.scale - 5));
+        $('cfgScalePlus').addEventListener('click', () => setScale(c.scale + 5));
+        $('cfgScaleRange').addEventListener('input', (e) => setScale(Number(e.target.value)));
+
+        $('cfgDropBtn').addEventListener('click', (e) => {
+          e.stopPropagation();
+          const r = e.currentTarget.getBoundingClientRect();
+          const vr = viewport.getBoundingClientRect();
+          const opts = meta.key === 'grid2'
+            ? ['按小队编号', '按职业分组', '按职责(坦克/治疗/输出)', '紧凑 25 人横排']
+            : meta.key === 'dbm'
+              ? ['向上增长', '向下增长', '巨型居中提示条']
+              : ['按伤害总量', '按每秒伤害 (DPS)', '按治疗总量', '按过量治疗'];
+          openBubble('选择排列模式', r.left - vr.left - 40, r.bottom - vr.top + 4, opts.map((opt) => ({
+            label: (opt === c.sort ? '✓ ' : '') + opt,
+            primary: opt === c.sort,
+            arrow: '',
+            run: () => { c.sort = opt; renderSettingsForm(); showToast(`已切换为：${opt}`); },
+          })));
+        });
+
+        $('cfgColorBtn').addEventListener('click', () => openColorPicker(meta.key));
+        const inp = $('cfgAnnounceInput');
+        inp.addEventListener('focus', showFakeIme);
+        inp.addEventListener('input', (e) => { c.announce = e.target.value; });
+      }
+
+      // ── 模拟安卓软键盘自动避让 ──
+      function showFakeIme() {
+        $('fakeImeBar').classList.remove('hidden');
+        $('addonHub').style.transform = 'translateY(-36px)';
+      }
+      function hideFakeIme() {
+        $('fakeImeBar').classList.add('hidden');
+        $('addonHub').style.transform = '';
+      }
+      $('imeDoneBtn').addEventListener('click', () => { if (document.activeElement) document.activeElement.blur(); hideFakeIme(); });
+
+      // ── 手游化 ColorPickerFrame ──
+      const cpPalette = ['#d93829', '#e67e22', '#ffd100', '#2ecc71', '#1abc9c', '#3498db', '#9b59b6', '#f48cba', '#ecf0f1', '#95a5a6'];
+      const hexToRgb = (h) => { const v = parseInt(h.replace('#', ''), 16); return [(v >> 16) & 255, (v >> 8) & 255, v & 255]; };
+      const rgbToHex = (r, g, b) => '#' + [r, g, b].map((n) => n.toString(16).padStart(2, '0')).join('');
+      function updateCpPreview() {
+        const r = Number($('cpR').value), g = Number($('cpG').value), b = Number($('cpB').value);
+        $('cpRVal').textContent = r; $('cpGVal').textContent = g; $('cpBVal').textContent = b;
+        $('cpPreview').style.background = rgbToHex(r, g, b);
+      }
+      function openColorPicker(cfgKey) {
+        state.cpTargetKey = cfgKey;
+        const [r, g, b] = hexToRgb(cfgState[cfgKey].alertColor);
+        $('cpR').value = r; $('cpG').value = g; $('cpB').value = b;
+        updateCpPreview();
+        const sw = $('cpSwatches');
+        sw.innerHTML = '';
+        cpPalette.forEach((hex) => {
+          const d = document.createElement('button');
+          d.className = 'h-7 rounded border border-white/40 hover:border-[#ffd100] cursor-pointer';
+          d.style.background = hex;
+          d.addEventListener('click', () => {
+            const [sr, sg, sb] = hexToRgb(hex);
+            $('cpR').value = sr; $('cpG').value = sg; $('cpB').value = sb;
+            updateCpPreview();
+          });
+          sw.appendChild(d);
+        });
+        $('colorPickerModal').classList.remove('hidden');
+      }
+      ['cpR', 'cpG', 'cpB'].forEach((id) => $(id).addEventListener('input', updateCpPreview));
+      $('cpCloseBtn').addEventListener('click', () => $('colorPickerModal').classList.add('hidden'));
+      $('cpCancelBtn').addEventListener('click', () => $('colorPickerModal').classList.add('hidden'));
+      $('cpOkBtn').addEventListener('click', () => {
+        const hex = rgbToHex(Number($('cpR').value), Number($('cpG').value), Number($('cpB').value));
+        cfgState[state.cpTargetKey].alertColor = hex;
+        $('colorPickerModal').classList.add('hidden');
+        renderSettingsForm();
+        showToast(`配色已更新为 ${hex.toUpperCase()}`);
+      });
+
+      // ── Tab B：插件管理 ──
+      function renderManagerList() {
+        const wrap = $('mgrList');
+        wrap.innerHTML = '';
+        addons.filter((a) => state.mgrFilter === 'all' ? true : state.mgrFilter === 'enabled' ? a.enabled : !a.enabled).forEach((a) => {
+          const card = document.createElement('div');
+          card.className = 'p-2 rounded bg-[#1b1815] border border-[#4a4239] flex items-center justify-between gap-2';
+          card.innerHTML = `
+            <div class="flex items-center gap-2 min-w-0">
+              <div class="w-9 h-9 rounded border border-[#8a7c66] flex items-center justify-center text-base shrink-0 ${a.enabled ? '' : 'opacity-40 grayscale'}" style="background:${a.bg}">${a.icon}</div>
+              <div class="min-w-0">
+                <div class="text-xs font-bold ${a.enabled ? 'text-[#ffd100]' : 'text-[#8a8072]'} truncate">${a.name} <span class="font-normal text-[#bfb49d]">· ${a.cn}</span></div>
+                <div class="text-[10px] text-[#8f8575]">${a.enabled ? '已加载 · ' + a.mem : '已禁用'}</div>
+              </div>
+            </div>
+            <div class="flex items-center gap-1.5 shrink-0">
+              ${a.hasSettings && a.enabled ? '<button class="mgr-cfg wow-btn-stone px-2 py-1 text-[11px] text-[#ffd100]">设置</button>' : ''}
+              <button class="mgr-toggle ${a.enabled ? 'wow-btn' : 'wow-btn-stone'} px-2.5 py-1 text-[11px]">${a.enabled ? '已启' : '禁用'}</button>
+            </div>
+          `;
+          const cfgBtn = card.querySelector('.mgr-cfg');
+          if (cfgBtn) cfgBtn.addEventListener('click', () => {
+            state.hubTab = 'settings';
+            state.selectedCfg = ['grid2', 'dbm', 'recount'].includes(a.id) ? a.id : 'grid2';
+            renderHubTabs(); renderSettingsTree(); renderSettingsForm();
+          });
+          card.querySelector('.mgr-toggle').addEventListener('click', () => {
+            a.enabled = !a.enabled;
+            state.mgrDirty = true;
+            $('hubReloadBtn').disabled = false;
+            $('mgrDirtyHint').textContent = '检测到变更 · 点右下角「保存并重载」生效';
+            $('mgrDirtyHint').style.color = '#ffd100';
+            renderManagerList(); renderDrawerAndMinimap(); renderPrefsButtons();
+          });
+          wrap.appendChild(card);
+        });
+      }
+
+      document.querySelectorAll('.mgr-filter').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          state.mgrFilter = btn.dataset.filter;
+          document.querySelectorAll('.mgr-filter').forEach((b) => {
+            b.className = `mgr-filter ${b.dataset.filter === state.mgrFilter ? 'wow-btn' : 'wow-btn-stone'} px-3 py-1 text-xs`;
+          });
+          renderManagerList();
+        });
+      });
+
+      // ── Tab C：抽屉与手势偏好 ──
+      function renderPrefsButtons() {
+        const wrap = $('prefsButtonsList');
+        wrap.innerHTML = '';
+        addons.forEach((a) => {
+          const row = document.createElement('div');
+          row.className = 'p-1.5 rounded bg-[#1b1815] border border-[#453e36] flex items-center justify-between gap-2';
+          row.innerHTML = `
+            <div class="flex items-center gap-2 min-w-0">
+              <span class="w-7 h-7 rounded border border-[#7d705d] flex items-center justify-center text-xs shrink-0" style="background:${a.bg}">${a.icon}</span>
+              <span class="text-xs font-bold text-[#efe5d0] truncate">${a.name}</span>
+            </div>
+            <div class="flex items-center gap-1 shrink-0">
+              <button class="pref-pos px-2 py-1 text-[10px] rounded border cursor-pointer ${a.placement === 'drawer' ? 'bg-[#5c1414] border-[#ffd100] text-[#ffd100]' : 'bg-[#26221e] border-[#574f45] text-[#bfb49d]'}" data-p="drawer">抽屉</button>
+              <button class="pref-pos px-2 py-1 text-[10px] rounded border cursor-pointer ${a.placement === 'minimap' ? 'bg-[#5c1414] border-[#ffd100] text-[#ffd100]' : 'bg-[#26221e] border-[#574f45] text-[#bfb49d]'}" data-p="minimap">小地图</button>
+              <button class="pref-pos px-2 py-1 text-[10px] rounded border cursor-pointer ${a.placement === 'hidden' ? 'bg-[#5c1414] border-[#ffd100] text-[#ffd100]' : 'bg-[#26221e] border-[#574f45] text-[#bfb49d]'}" data-p="hidden">隐藏</button>
+            </div>
+          `;
+          row.querySelectorAll('.pref-pos').forEach((pb) => {
+            pb.addEventListener('click', () => {
+              a.placement = pb.dataset.p;
+              renderDrawerAndMinimap(); renderPrefsButtons();
+              showToast(`${a.name} 已设为：${pb.textContent}`);
+            });
+          });
+          wrap.appendChild(row);
+        });
+      }
+
+      $('prefAutoClose').addEventListener('change', (e) => { state.autoCloseDrawer = e.target.checked; });
+      $('prefCombatExit').addEventListener('change', (e) => { state.combatExitLayout = e.target.checked; });
+
+      // ── 通用导航与顶部演练快捷按钮 ──
+      document.querySelectorAll('.hub-tab').forEach((t) => t.addEventListener('click', () => { state.hubTab = t.dataset.tab; renderHubTabs(); }));
+      $('settingsTreeSearch').addEventListener('input', renderSettingsTree);
+      $('hubCloseBtn').addEventListener('click', closeHub);
+      $('hubDoneBtn').addEventListener('click', closeHub);
+      $('modalBackdrop').addEventListener('click', closeHub);
+      $('hubReloadBtn').addEventListener('click', () => {
+        state.mgrDirty = false;
+        $('hubReloadBtn').disabled = true;
+        $('mgrDirtyHint').textContent = '已完成重载（/reload）';
+        $('mgrDirtyHint').style.color = '#6fe078';
+        showToast('已保存插件状态并执行 ReloadUI()');
+        logEngine('Lua -> SaveAddOns() + ReloadUI()');
+      });
+      $('btnLayoutFromHub').addEventListener('click', () => enterLayoutMode(frameMeta[state.selectedCfg] ? state.selectedCfg : 'dbm'));
+      $('sideMenuBtn').addEventListener('click', (e) => { e.stopPropagation(); closeDrawer(); openHub('settings', 'grid2'); });
+      $('sideLayoutBtn').addEventListener('click', (e) => {
+        e.stopPropagation();
+        if (state.layoutMode) exitLayoutMode(true);
+        else enterLayoutMode('dbm');
+      });
+
+      $('worldBackdrop').addEventListener('click', () => {
+        if (state.drawerOpen) closeDrawer();
+        closeBubble();
+      });
+
+      $('btnDemoDrawer').addEventListener('click', () => {
+        if (state.layoutMode) exitLayoutMode(false);
+        closeHub(); closeBubble();
+        state.drawerOpen = true;
+        $('minimapDrawer').classList.remove('hidden');
+        renderDrawerAndMinimap();
+        openActionSheet('dbm');
+        showToast('小地图抽屉 + DBM 纯中文快捷功能卡已展开（全程零修饰键）');
+      });
+      $('btnDemoLayout').addEventListener('click', () => enterLayoutMode('dbm'));
+      $('btnDemoBubble').addEventListener('click', () => {
+        if (state.layoutMode) exitLayoutMode(false);
+        closeHub(); closeDrawer();
+        $('addonRecount').classList.remove('hidden');
+        const r = $('addonRecount').getBoundingClientRect();
+        const vr = viewport.getBoundingClientRect();
+        openBubble('Recount · 1. 杜若', r.left - vr.left - 234, r.top - vr.top + 24, [
+          { label: '发送统计到聊天栏', primary: true, silentBridge: 'ANILLA_WITH_MODIFIERS(SHIFT, RowClick) -> 立即清零', run: () => { addChat('<span class="text-[#ff9c47]">[团队] Recount - 1. 杜若：8,420 DPS (34.2%)</span>'); showToast('已发送 1. 杜若 的数据到聊天栏'); } },
+          { label: '切换统计模式（伤害/治疗）', silentBridge: 'Recount:OpenModeMenu()', run: () => openRecountModeBubble() },
+          { label: '重置本次统计', silentBridge: 'Recount:ResetData()', run: () => showToast('Recount：已清空统计数据') },
+          { label: '移动统计窗位置', silentBridge: '进入 AnillaAddonLayoutMode("recount")', run: () => enterLayoutMode('recount') },
+        ]);
+        showToast('轻点 Recount 行或长按任意框体即弹此手游操作气泡，点「发送统计到聊天栏」试试！');
+      });
+      $('btnDemoHub').addEventListener('click', () => { closeDrawer(); openHub('settings', 'grid2'); });
+      $('btnDemoCombat').addEventListener('click', () => {
+        state.inCombat = !state.inCombat;
+        $('combatBadge').classList.toggle('hidden', !state.inCombat);
+        $('btnDemoCombat').textContent = state.inCombat ? '🕊 退出战斗' : '⚔ 模拟进战';
+        if (state.inCombat) {
+          if (state.hubOpen) closeHub();
+          if (state.layoutMode && state.combatExitLayout) {
+            exitLayoutMode(true);
+            showToast('⚔ 进入战斗！已自动保存插件位置并退出布局编辑');
+          } else {
+            showToast('⚔ 进入战斗！已收起设置窗口');
+          }
+        } else {
+          showToast('已脱离战斗');
+        }
+      });
+      $('btnDemoReset').addEventListener('click', () => {
+        Object.entries(frameMeta).forEach(([k, m]) => {
+          const el = $(m.elId);
+          el.style.left = m.defX + 'px'; el.style.top = m.defY + 'px';
+          m.scale = 100; applyFrameScale(k);
+          if (k !== 'quartz') el.classList.remove('hidden');
+        });
+        addons.forEach((a) => { a.enabled = true; a.placement = 'drawer'; });
+        state.inCombat = false; $('combatBadge').classList.add('hidden');
+        $('btnDemoCombat').textContent = '⚔ 模拟进战';
+        closeHub(); closeBubble();
+        state.layoutMode = false; state.showTestBars = false;
+        renderLayoutMode();
+        state.drawerOpen = true; $('minimapDrawer').classList.remove('hidden');
+        renderDrawerAndMinimap();
+        showToast('已重置全部演示状态');
+      });
+
+      // 初始启动态：默认展开小地图抽屉 + DBM 纯中文语义卡，立刻展示「零修饰键纯手游」理念
+      state.drawerOpen = true;
+      $('minimapDrawer').classList.remove('hidden');
+      renderDrawerAndMinimap();
+      openActionSheet('dbm');
+      updateModeReadout();
+    })();
+  </script>
+</body>
+</html>

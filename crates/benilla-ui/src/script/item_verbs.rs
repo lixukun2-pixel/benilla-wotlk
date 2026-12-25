@@ -475,6 +475,57 @@ pub(super) fn install_mobile_helpers(lua: &Lua) -> mlua::Result<()> {
             Ok((true, Value::Nil))
         })?,
     )?;
+
+    // AnillaWithModifiers(mask, fn, ...): 移动端静默原子修饰键代发（0x01=Shift, 0x04=Ctrl, 0x10=Alt）。
+    // 在调用 `fn(...)` 期间临时叠加指定修饰位，无论正常返回或抛出 Lua 错误均由 Drop 守卫立即恢复，
+    // 让 3.3.5a 旧插件检测 `IsShiftKeyDown/IsControlKeyDown/IsAltKeyDown` 完整生效且永不卡键。
+    g.set(
+        "AnillaWithModifiers",
+        lua.create_function(|lua, args: MultiValue| {
+            let mut it = args.into_iter();
+            let mask_val = it.next().unwrap_or(Value::Nil);
+            let func_val = it.next().unwrap_or(Value::Nil);
+            let Value::Function(func) = func_val else {
+                return Ok(MultiValue::new());
+            };
+            let mask = lua
+                .coerce_number(mask_val)?
+                .map_or(0, |n| ftol(n).clamp(0, 0x3f) as u8);
+            let call_args = MultiValue::from_iter(it);
+
+            struct ModifierRestoreGuard<'a> {
+                lua: &'a Lua,
+                prev_modifiers: (bool, bool, bool),
+                prev_keys: u8,
+            }
+            impl Drop for ModifierRestoreGuard<'_> {
+                fn drop(&mut self) {
+                    let mut model = crate::script::model_mut_of(self.lua);
+                    model.modifiers = self.prev_modifiers;
+                    model.modifier_keys = self.prev_keys;
+                }
+            }
+
+            let (prev_modifiers, prev_keys) = {
+                let mut model = crate::script::model_mut_of(lua);
+                let prev = (model.modifiers, model.modifier_keys);
+                let next_keys = prev.1 | (mask & 0x3f);
+                model.modifier_keys = next_keys;
+                model.modifiers = (
+                    next_keys & 0x3 != 0,
+                    next_keys & 0xc != 0,
+                    next_keys & 0x30 != 0,
+                );
+                prev
+            };
+            let _restore = ModifierRestoreGuard {
+                lua,
+                prev_modifiers,
+                prev_keys,
+            };
+            func.call::<MultiValue>(call_args)
+        })?,
+    )?;
     Ok(())
 }
 
@@ -590,6 +641,39 @@ mod tests {
         );
         assert!(s
             .eval::<bool>(r#"return GetItemStats("item:7002") == nil"#)
+            .unwrap());
+    }
+
+    #[test]
+    fn anilla_with_modifiers_sets_and_always_restores() {
+        let s = UiScript::new().unwrap();
+        s.install_mobile_helpers().unwrap();
+        let (s1, c1, a1, ret) = s
+            .eval::<(bool, bool, bool, i64)>(
+                r#"
+                local rs, rc, ra
+                local v = AnillaWithModifiers(0x11, function(x)
+                    rs = IsShiftKeyDown() == 1
+                    rc = IsControlKeyDown() == 1
+                    ra = IsAltKeyDown() == 1
+                    return x + 1
+                end, 41)
+                return rs, rc, ra, v
+                "#,
+            )
+            .unwrap();
+        assert_eq!((s1, c1, a1, ret), (true, false, true, 42));
+        assert!(s
+            .eval::<bool>(
+                "return IsShiftKeyDown() == nil and IsControlKeyDown() == nil and IsAltKeyDown() == nil"
+            )
+            .unwrap());
+        // 回调抛出 Lua 错误时同样无条件复原修饰键，绝不卡键。
+        let _ = s.run(r#"pcall(AnillaWithModifiers, 0x05, function() error("boom") end)"#);
+        assert!(s
+            .eval::<bool>(
+                "return IsShiftKeyDown() == nil and IsControlKeyDown() == nil and IsAltKeyDown() == nil"
+            )
             .unwrap());
     }
 }

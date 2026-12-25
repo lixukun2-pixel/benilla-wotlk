@@ -26,6 +26,10 @@ pub(crate) const MOBILE_UI_MODULES: &[(&str, &str)] = &[
     // P3 飞行与大地图（策略 A 遇巨龙 UI 自动退让）+ 成就、宏编辑器与系统设置热区放大
     ("15_taxi_worldmap", include_str!("15_taxi_worldmap.lua")),
     ("16_achievement_macro_options", include_str!("16_achievement_macro_options.lua")),
+    // 第三方插件纯手游化通用底座（零修饰键：核心与布局编辑 / 小地图收纳抽屉 / 设置中心与通用配置增强）
+    ("17_addons_core", include_str!("17_addons_core.lua")),
+    ("18_addons_drawer", include_str!("18_addons_drawer.lua")),
+    ("19_addons_settings", include_str!("19_addons_settings.lua")),
 ];
 
 /// 内嵌新版羊皮纸背景贴图在 `WorldAssets::generated_sprite` 中的永久缓存键。

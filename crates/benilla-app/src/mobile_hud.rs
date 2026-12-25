@@ -392,6 +392,25 @@ impl MobileSettings {
     }
 }
 
+/// 移动端插件通用底座配置路径（小地图收纳分配、插件框体位置/缩放与手势偏好，独立于玩家 `WTF/`）。
+fn addon_prefs_file() -> Option<std::path::PathBuf> {
+    crate::config_dir().map(|d| d.join("mobile-addons.txt"))
+}
+
+fn load_addon_prefs() -> String {
+    addon_prefs_file()
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .unwrap_or_default()
+}
+
+fn save_addon_prefs(raw: &str) {
+    if let Some(p) = addon_prefs_file() {
+        if let Err(e) = std::fs::write(&p, raw) {
+            warn!("mobile_hud: failed to save {}: {e}", p.display());
+        }
+    }
+}
+
 /// 单个宠物动作条槽位只读状态（3.3.5a 固定 10 格）。
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct MobilePetSlot {
@@ -1590,6 +1609,21 @@ if not ANILLA_MOBILE_BOOTED then
         refreshPerfUi()
       end)
 
+      local btnAddons = CreateFrame("Button", "GameMenuButtonAddons", GameMenuFrame, "GameMenuButtonTemplate")
+      btnAddons:SetText("插件管理与设置")
+      btnAddons:SetScript("OnClick", function()
+        if HideUIPanel then
+          HideUIPanel(GameMenuFrame)
+        else
+          GameMenuFrame:Hide()
+        end
+        pcall(function()
+          if AnillaUI and AnillaUI.OpenAddonHub then
+            AnillaUI.OpenAddonHub("settings")
+          end
+        end)
+      end)
+
       local btnDui = nil
       if _G.DragonUI and _G.DragonUI.ToggleOptionsUI then
         btnDui = CreateFrame("Button", "GameMenuButtonDragonUi", GameMenuFrame, "GameMenuButtonTemplate")
@@ -1608,8 +1642,8 @@ if not ANILLA_MOBILE_BOOTED then
         end)
       end
 
-      local lastBtn = btnDui or btnPerf
-      local extraH = btnDui and 122 or 98
+      local lastBtn = btnDui or btnAddons
+      local extraH = btnDui and 146 or 122
       local anchor = GameMenuButtonKeybindings or GameMenuButtonUIOptions or GameMenuButtonOptions
       if anchor then
         local pt, rel, relPt, ox, oy = anchor:GetPoint(1)
@@ -1618,8 +1652,9 @@ if not ANILLA_MOBILE_BOOTED then
           btnCam:SetPoint("TOP", btnEdit, "BOTTOM", 0, -2)
           btnGfx:SetPoint("TOP", btnCam, "BOTTOM", 0, -2)
           btnPerf:SetPoint("TOP", btnGfx, "BOTTOM", 0, -2)
+          btnAddons:SetPoint("TOP", btnPerf, "BOTTOM", 0, -2)
           if btnDui then
-            btnDui:SetPoint("TOP", btnPerf, "BOTTOM", 0, -2)
+            btnDui:SetPoint("TOP", btnAddons, "BOTTOM", 0, -2)
           end
           anchor:ClearAllPoints()
           anchor:SetPoint("TOP", lastBtn, "BOTTOM", 0, -2)
@@ -1632,8 +1667,9 @@ if not ANILLA_MOBILE_BOOTED then
           btnCam:SetPoint("TOP", btnEdit, "BOTTOM", 0, -2)
           btnGfx:SetPoint("TOP", btnCam, "BOTTOM", 0, -2)
           btnPerf:SetPoint("TOP", btnGfx, "BOTTOM", 0, -2)
+          btnAddons:SetPoint("TOP", btnPerf, "BOTTOM", 0, -2)
           if btnDui then
-            btnDui:SetPoint("TOP", btnPerf, "BOTTOM", 0, -2)
+            btnDui:SetPoint("TOP", btnAddons, "BOTTOM", 0, -2)
           end
         end
       else
@@ -1641,8 +1677,9 @@ if not ANILLA_MOBILE_BOOTED then
         btnCam:SetPoint("TOP", btnEdit, "BOTTOM", 0, -2)
         btnGfx:SetPoint("TOP", btnCam, "BOTTOM", 0, -2)
         btnPerf:SetPoint("TOP", btnGfx, "BOTTOM", 0, -2)
+        btnAddons:SetPoint("TOP", btnPerf, "BOTTOM", 0, -2)
         if btnDui then
-          btnDui:SetPoint("TOP", btnPerf, "BOTTOM", 0, -2)
+          btnDui:SetPoint("TOP", btnAddons, "BOTTOM", 0, -2)
         end
       end
 
@@ -3098,6 +3135,17 @@ if not ANILLA_MOBILE_BOOTED then
       out[idx] = "P|0"
     end
 
+    if ANILLA_ADDON_PREFS_DIRTY and ANILLA_EXPORT_ADDON_PREFS then
+      local ok, raw = pcall(ANILLA_EXPORT_ADDON_PREFS)
+      if ok and type(raw) == "string" then
+        ANILLA_ADDON_PREFS_DIRTY = false
+        local enc = string.gsub(raw, "\\", "\\\\")
+        enc = string.gsub(enc, "\r", "")
+        enc = string.gsub(enc, "\n", "\\n")
+        out[#out + 1] = "X|" .. enc
+      end
+    end
+
     return table.concat(out, "\n")
   end
 end
@@ -3716,6 +3764,14 @@ pub(crate) fn drive_mobile_hud_in_dispatch(world: &mut World) {
             );
             let _ = crate::ui_script::safe_world::lend(world, |s| s.run(&sync_lua));
         }
+        let addon_prefs = load_addon_prefs();
+        if !addon_prefs.is_empty() {
+            let escaped = escape_lua_multiline(&addon_prefs);
+            let code = format!(
+                r#"if ANILLA_SYNC_ADDON_PREFS then ANILLA_SYNC_ADDON_PREFS("{escaped}") end"#
+            );
+            let _ = crate::ui_script::safe_world::lend(world, |s| s.run(&code));
+        }
         // 新 VM 挂载完毕后立即重放上一次缓存的原版框体偏移。
         let cached_layout = world
             .get_resource::<MobileUiQueue>()
@@ -4089,6 +4145,41 @@ fn escape_lua_string(s: &str) -> String {
     out
 }
 
+fn escape_lua_multiline(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' | '\0' => {}
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn unescape_poll_multiline(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.next() {
+                Some('n') => out.push('\n'),
+                Some('\\') => out.push('\\'),
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
 /// 将移动端「画质与性能」面板配置实时热应用到引擎 CVar 与草丛系统（仅在首次加载或玩家改值时调用）。
 fn apply_mobile_graphics_settings(world: &mut World, s: MobileSettings) {
     let prev_vsync = world
@@ -4419,6 +4510,11 @@ fn parse_poll_payload(
                     on_cooldown: on_cd,
                     is_ground_aoe: prev_aoe,
                 };
+            }
+            "X" => {
+                if let Some(raw) = line.strip_prefix("X|") {
+                    save_addon_prefs(&unescape_poll_multiline(raw));
+                }
             }
             _ => {}
         }

@@ -395,11 +395,10 @@ impl UiScript {
                             })
                         {
                             hit_drag_btn = true;
-                            if frame
-                                .name
-                                .as_deref()
-                                .is_some_and(|n| n.starts_with("AnillaSpellDrag"))
-                            {
+                            if frame.name.as_deref().is_some_and(|n| {
+                                n.starts_with("AnillaSpellDrag")
+                                    || n.starts_with("AnillaAddonDrag")
+                            }) {
                                 hit_spell_drag = true;
                             }
                         }
