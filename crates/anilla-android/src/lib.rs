@@ -337,6 +337,9 @@ fn ensure_sample_env_file(path: &std::path::Path) {
 # WOW_BASE_MIP=0
 # WOW_TEX_MAX_DIM=512
 #
+# 阶段一画质增强预设（默认原版复古 0；1=均衡增强，2=电影光影，亦可在 ESC 画质菜单实时开关）：
+# WOW_GFX_ENHANCE=0
+#
 # 触控 HUD 与蓝牙手柄开关（1=开启，0=关闭）：
 # ANILLA_TOUCH=1
 # ANILLA_GAMEPAD=1

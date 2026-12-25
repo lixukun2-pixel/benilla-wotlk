@@ -15,7 +15,8 @@ struct FfxCombine {
     // x = zone glow weight `w` (both combines), y = FFXDeath gate (1 while a ghost, no ramp),
     // z = haze mix, w = deband dither on.
     lane: vec4<f32>,
-    // xy = the GlowWave phases `(t mod 3174)/3174` and `(t mod 2805)/2805`, t in ms; zw unused.
+    // xy = the GlowWave phases `(t mod 3174)/3174` and `(t mod 2805)/2805`, t in ms;
+    // z = 阶段一电影级色调映射强度 (0..1), w = 轻量鲜活度强度 (0..1)。
     wave: vec4<f32>,
 }
 @group(0) @binding(3) var<uniform> ffx: FfxCombine;
@@ -88,6 +89,34 @@ fn combine_out(outg: vec3<f32>, alpha: f32, frag_coord: vec2<f32>) -> vec4<f32> 
 #endif
 }
 
+// 阶段一轻量电影级色调映射（Narkowicz ACES Filmic 拟合）与独立色彩鲜活度。
+// 仅在 3D 世界底图合成中执行，ACES 与鲜活度各自独立可自由混搭。
+fn apply_filmic_grade(gamma_rgb: vec3<f32>, strength: f32, vibrance: f32) -> vec3<f32> {
+    let g = clamp(gamma_rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+    var out_g = g;
+    if strength > 0.001 {
+        let lin = pow(g, vec3<f32>(2.2)) * 1.12;
+        let a = 2.51;
+        let b = 0.03;
+        let c = 2.43;
+        let d = 0.59;
+        let e = 0.14;
+        let mapped = clamp((lin * (a * lin + b)) / (lin * (c * lin + d) + e), vec3<f32>(0.0), vec3<f32>(1.0));
+        let aces_g = pow(mapped, vec3<f32>(1.0 / 2.2));
+        out_g = mix(g, aces_g, clamp(strength, 0.0, 1.0));
+    }
+    // 温和鲜活度：优先提亮低饱和色，避免原本鲜艳的草地/装备过饱和。
+    if vibrance > 0.001 {
+        let luma = dot(out_g, vec3<f32>(0.299, 0.587, 0.114));
+        let max_c = max(out_g.r, max(out_g.g, out_g.b));
+        let min_c = min(out_g.r, min(out_g.g, out_g.b));
+        let sat = max_c - min_c;
+        let boost = vibrance * (1.0 - sat);
+        out_g = clamp(mix(vec3<f32>(luma), out_g, 1.0 + boost), vec3<f32>(0.0), vec3<f32>(1.0));
+    }
+    return out_g;
+}
+
 // Both combines, at the plain or the warped UV; `frag_coord` stays unwarped for the dither.
 fn combine_body(uv: vec2<f32>, frag_coord: vec2<f32>) -> vec4<f32> {
     let scene = textureSample(in_tex, in_samp, uv);
@@ -108,7 +137,10 @@ fn combine_body(uv: vec2<f32>, frag_coord: vec2<f32>) -> vec4<f32> {
     // The haze fades toward the blur before the glow add; z is the larger of the drunk fraction
     // and 84/255 while submerged.
     let hazed = mix(sg, min(bg, vec3<f32>(1.0)), ffx.lane.z);
-    let outg = min(hazed + ffx.lane.x * bg * bg, vec3<f32>(1.0));
+    var outg = min(hazed + ffx.lane.x * bg * bg, vec3<f32>(1.0));
+    if ffx.wave.z > 0.001 || ffx.wave.w > 0.001 {
+        outg = apply_filmic_grade(outg, ffx.wave.z, ffx.wave.w);
+    }
     return combine_out(outg, scene.a, frag_coord);
 }
 

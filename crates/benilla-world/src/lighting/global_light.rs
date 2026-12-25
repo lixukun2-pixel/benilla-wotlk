@@ -11,6 +11,7 @@ use bevy::render::render_resource::{Buffer, BufferDescriptor, BufferUsages};
 use bevy::render::renderer::{RenderDevice, RenderQueue};
 use bevy::render::{Render, RenderApp, RenderSystems};
 
+use super::enhance::VisualEnhancement;
 use super::prop_probes::MAX_PROP_PROBES;
 use super::{sh, WowLighting};
 use crate::dev_state::DebugState;
@@ -18,6 +19,8 @@ use crate::ext_shadow::{shadow_value, ExtShadowQuality};
 use crate::view::ViewDistance;
 use crate::view::Viewer;
 use crate::view::WorldCamera;
+use crate::weather::{WeatherKind, WeatherState};
+use crate::world_map::CurrentMap;
 
 /// The shared light, std430-packed as `vec4<f32>` rows (all `vec4`, so std430 equals std140). Every
 /// shader that binds the buffer (`wow_model`, `terrain`, `liquid`, `wdl`, `wow_effect`,
@@ -31,7 +34,15 @@ use crate::view::WorldCamera;
 ///   18 wmo_fog_color · 19 wmo_fog_params (x=start y=end): the interior fog triple, read by
 ///      interior-tagged content in place of 4-5 ·
 ///   20 point_count (x = live entries, y = the horizon's far plane, read by `wdl`, z = the scene
-///      fog's rate, w = the interior fog's) · 21+ the point-light table, two rows per light,
+///      fog's rate, w = the interior fog's) ·
+///   21-26 阶段一画质增强参数（默认全 0 走原版路径）：
+///      21 enh_flags (`x`=活水, `y`=大气强度, `z`=逐像素多点光, `w`=平滑雨天湿润度) ·
+///      22 enh_fog (`x`=高度雾密度, `y`=高度衰减 k, `z`=平滑低谷基准高度, `w`=天体散射强度) ·
+///      23 enh_celestial (`xyz`=当前主天体方向, `w`=85 yd 内近景光源数) ·
+///      24 enh_sky_horizon (`rgb`=地平线天色, `w`=深邃夜晚强度) ·
+///      25 enh_sky_zenith (`rgb`=高空天色, `w`=实时降雨涟漪强度) ·
+///      26 enh_celestial_tint (`rgb`=天体散射与波光色, `w`=截断动画时钟秒) ·
+///   27+ the point-light table, two rows per light,
 ///      `[pos.xyz, range]` and `[rgb, 0]`, here because Bevy's clusterable buffer is
 ///      fragment-only in the view layout and the point term is per vertex.
 ///
@@ -45,8 +56,8 @@ struct LightStd430 {
     points: [[f32; 4]; 2 * MAX_POINT_LIGHTS],
 }
 
-/// Header row count of the layout above (rows 0..=20), which every light blob sizes against.
-pub const LIGHT_HEADER_ROWS: usize = 21;
+/// Header row count of the layout above (rows 0..=26), which every light blob sizes against.
+pub const LIGHT_HEADER_ROWS: usize = 27;
 
 /// Packs the model-lighting core from `(ambient, diffuse, sun_dir)` and leaves every other lane
 /// alone: rows 0-2, the SH block (6-11 and 12 `.xyz`, ambient in the DC `.w` lanes) and the sun's
@@ -126,7 +137,7 @@ struct WowLightData(LightStd430);
 impl Default for WowLightData {
     fn default() -> Self {
         Self(LightStd430 {
-            rows: [[0.0; 4]; 21],
+            rows: [[0.0; 4]; LIGHT_HEADER_ROWS],
             points: [[0.0; 4]; 2 * MAX_POINT_LIGHTS],
         })
     }
@@ -199,11 +210,30 @@ pub(super) fn per_frame_blob_bytes() -> u64 {
     std::mem::size_of::<LightStd430>() as u64
 }
 
+/// 阶段一画质增强每帧平滑态（挂载于 `build_light_data` 的 `Local`，零额外 ECS 系统）。
+#[derive(Default)]
+struct EnhFrameState {
+    /// 平滑跟踪后的相机海拔高度，用于计算各海拔地图自适应的高度雾基准面。
+    smooth_cam_y: Option<f32>,
+    /// 雨天平滑湿润度（0..1，淋雨约 15 秒湿透，停雨约 28 秒风干）。
+    wetness: f32,
+    /// 上一帧所在地图 ID，切图时重置湿润与高度缓存。
+    last_map: Option<u32>,
+    /// 上一帧相机世界坐标，大跨度瞬移时直接重置高度缓存。
+    last_cam: Option<Vec3>,
+}
+
+/// 近景逐像素点光源距离上限（码），供片元阶段快速剪枝循环。
+const NEAR_POINT_RADIUS_SQ: f32 = 85.0 * 85.0;
+
 /// Packs the resolved [`WowLighting`], the fog toggle, the farclip and the nearest point lights
 /// into the std430 blob.
 #[allow(clippy::type_complexity)]
 fn build_light_data(
     light: Res<WowLighting>,
+    enhance: Option<Res<VisualEnhancement>>,
+    weather: Option<Res<WeatherState>>,
+    map: Option<Res<CurrentMap>>,
     debug: Res<DebugState>,
     view: Res<ViewDistance>,
     character_ambient: Option<Res<super::CharacterAmbient>>,
@@ -216,23 +246,56 @@ fn build_light_data(
     portals: Query<&crate::wmo_portal::WmoPortalInstance>,
     mut data: ResMut<WowLightData>,
     time: Res<Time>,
+    mut enh_state: Local<EnhFrameState>,
     mut last_dump: Local<f64>,
     mut last_rows_dump: Local<f64>,
 ) {
     let l = &*light;
+    let enh = enhance.map_or(VisualEnhancement::VANILLA, |e| e.sanitized());
     let terrain = terrain.map_or_else(Default::default, |t| *t);
     let fog_enable = if debug.lighting.disable_fog { 0.0 } else { 1.0 };
     let farclip = view.farclip;
     // River and lake share the non-ocean swatch.
     let (rs, rd, rsa, rda) = l.water_colors(LiquidKind::Still);
     let (os, od, osa, oda) = l.water_colors(LiquidKind::Ocean);
+
+    // 深邃夜晚压暗：仅当开启 `night_darken` 且处于夜间（`sidn_night > 0`）时压低环境光与雾色，
+    // 略偏冷蓝月光色温并保留最低可见下限，确保手机户外不黑屏且火把/窗户反差立体。
+    let nd = (enh.night_darken * l.sidn_night).clamp(0.0, 1.0);
+    let (eff_ambient, eff_diffuse, eff_fog_color) = if nd > 0.001 {
+        let amb = [
+            (l.ambient[0] * (1.0 - 0.50 * nd)).max(0.045),
+            (l.ambient[1] * (1.0 - 0.46 * nd)).max(0.048),
+            (l.ambient[2] * (1.0 - 0.36 * nd)).max(0.058),
+        ];
+        let diff = [
+            l.diffuse[0] * (1.0 - 0.18 * nd),
+            l.diffuse[1] * (1.0 - 0.18 * nd),
+            l.diffuse[2] * (1.0 - 0.14 * nd),
+        ];
+        let fog = [
+            l.fog_color[0] * (1.0 - 0.42 * nd),
+            l.fog_color[1] * (1.0 - 0.40 * nd),
+            l.fog_color[2] * (1.0 - 0.34 * nd),
+        ];
+        (amb, diff, fog)
+    } else {
+        (l.ambient, l.diffuse, l.fog_color)
+    };
+
     // Built in a scratch copy and written through `ResMut` only when a row moved: the extract
-    // clones this 8.5 KB blob every frame it reads as changed.
+    // clones this 8.6 KB blob every frame it reads as changed.
     let mut fresh = data.0;
     fresh.rows = [[0.0; 4]; LIGHT_HEADER_ROWS];
     let rows = &mut fresh.rows;
     rows[3] = [l.spec[0], l.spec[1], l.spec[2], 20.0]; // 3 light_spec (w=terrain shininess 20)
-    rows[4] = [l.fog_color[0], l.fog_color[1], l.fog_color[2], fog_enable]; // 4 fog_color (w=enable)
+    // 4 fog_color (w=enable)
+    rows[4] = [
+        eff_fog_color[0],
+        eff_fog_color[1],
+        eff_fog_color[2],
+        fog_enable,
+    ];
     rows[5] = [l.fog_start, l.fog_end, 0.0, farclip]; // 5 fog_params (z below; w=farclip)
     rows[13] = [rs[0], rs[1], rs[2], rsa]; // 13 water river shallow (w=alpha)
     rows[14] = [rd[0], rd[1], rd[2], rda]; // 14 water river deep
@@ -254,7 +317,7 @@ fn build_light_data(
         if terrain.low_mip { 1.0 } else { 0.0 },  // 19.w Terrain Texture Low's half-size maps
     ];
     // Rows 0-2, 6-12.xyz and 17.yzw: the model-light core.
-    pack_model_core_rows(rows, l.ambient, l.diffuse, l.sun_dir);
+    pack_model_core_rows(rows, eff_ambient, eff_diffuse, l.sun_dir);
     // Row 0 `.w`: the factor on a unit's ambient (`0x7c1968`); off-world blobs keep the 1.
     rows[0][3] = character_ambient.map_or(1.0, |c| c.factor);
     // The point table: lights within [`POINT_PACK_RADIUS`], nearest first past capacity. Dividing
@@ -294,9 +357,137 @@ fn build_light_data(
     // The fog curves' exponents, `factor = linear^rate` in every world shader (`0x7ecd80`).
     fresh.rows[20][2] = l.fog_rate;
     fresh.rows[20][3] = l.wmo_fog_rate;
-    for (i, (_, p, range, rgb)) in pts.iter().enumerate() {
+
+    let time_sec = (time.elapsed_secs_f64() % 3600.0) as f32;
+    let pixel_lights_on = enh.point_light_scale > 0.001;
+    let point_night_boost = if pixel_lights_on {
+        (1.0 + 0.38 * nd) * enh.point_light_scale
+    } else {
+        1.0
+    };
+    let mut near_point_count = 0u32;
+    for (i, (d2, p, range, rgb)) in pts.iter().enumerate() {
+        if *d2 <= NEAR_POINT_RADIUS_SQ && near_point_count < 48 {
+            near_point_count += 1;
+        }
+        let mut out_rgb = *rgb;
+        if pixel_lights_on {
+            // 暖色火焰类光源（火把/壁炉/灯笼）增加克制的低频呼吸摇曳与夜间对比提亮。
+            let warm_fire = out_rgb[0] > out_rgb[2] * 1.25 && out_rgb[0] > 0.25;
+            let flicker = if warm_fire {
+                let phase = p.x * 1.7 + p.z * 2.3;
+                1.0 + 0.055 * (time_sec * 5.1 + phase).sin()
+                    + 0.025 * (time_sec * 11.3 + phase * 1.7).sin()
+            } else {
+                1.0
+            };
+            let scale = point_night_boost * flicker;
+            out_rgb = [out_rgb[0] * scale, out_rgb[1] * scale, out_rgb[2] * scale];
+        }
         fresh.points[2 * i] = [p.x, p.y, p.z, *range];
-        fresh.points[2 * i + 1] = [rgb[0], rgb[1], rgb[2], 0.0];
+        fresh.points[2 * i + 1] = [out_rgb[0], out_rgb[1], out_rgb[2], 0.0];
+    }
+
+    // 仅在启用任意画质增强时写入 rows[21..27]，原版复古模式下全 0 且不引入动态时钟，
+    // 保证静止帧的脏检测（`data.0 != fresh`）与原版 100% 一致、零多余上传。
+    if !enh.is_vanilla() {
+        let dt = time.delta_secs().clamp(0.0, 0.25);
+        let cur_map = map.as_deref().map(|m| m.0);
+        let teleported = enh_state.last_map != cur_map
+            || enh_state
+                .last_cam
+                .is_some_and(|prev| prev.distance_squared(cam_pos) > 60.0 * 60.0);
+        if teleported || enh_state.smooth_cam_y.is_none() {
+            enh_state.smooth_cam_y = Some(cam_pos.y);
+            if enh_state.last_map != cur_map {
+                enh_state.wetness = 0.0;
+            }
+        } else if let Some(prev_y) = enh_state.smooth_cam_y {
+            let alpha = 1.0 - (-dt * 1.5).exp();
+            enh_state.smooth_cam_y = Some(prev_y + (cam_pos.y - prev_y) * alpha);
+        }
+        enh_state.last_map = cur_map;
+        enh_state.last_cam = Some(cam_pos);
+
+        let rain_dens = weather
+            .as_deref()
+            .filter(|w| w.kind == WeatherKind::Rain && w.effect_density > 0.05)
+            .map_or(0.0, |w| w.effect_density.clamp(0.0, 1.0));
+        let weather_dens = weather
+            .as_deref()
+            .map_or(0.0, |w| w.effect_density.clamp(0.0, 1.0));
+
+        if enh.wet_strength > 0.001 {
+            let target_wet = (rain_dens * 1.15).min(1.0);
+            if target_wet > enh_state.wetness {
+                enh_state.wetness = (enh_state.wetness + dt * 0.07).min(target_wet);
+            } else {
+                enh_state.wetness = (enh_state.wetness - dt * 0.035).max(target_wet);
+            }
+        } else {
+            enh_state.wetness = 0.0;
+        }
+
+        // 确定当前主天体（白天太阳，夜晚白月）及对应散射/波光色温。
+        let sun_up = l.celestial_dir.y > 0.02;
+        let cel_dir = if sun_up {
+            l.celestial_dir.normalize_or(Vec3::Y)
+        } else {
+            l.moon_dir_white.normalize_or(Vec3::Y)
+        };
+        // 黎明/黄昏低空太阳略增雾与暖金散射；暴风雨阴天减弱天体光晕。
+        let low_sun = if sun_up {
+            (1.0 - (cel_dir.y / 0.35).clamp(0.0, 1.0)) * 0.25
+        } else {
+            0.0
+        };
+        let storm_clear = (1.0 - 0.65 * l.storm_bcc).clamp(0.15, 1.0);
+        let h_density = enh.height_fog * (0.0055 + 0.0065 * weather_dens) * (1.0 + low_sun);
+        let h_falloff = 0.042;
+        let h_base_y = enh_state.smooth_cam_y.unwrap_or(cam_pos.y) - 14.0;
+        let scatter_strength = enh.scatter * if sun_up { 0.42 } else { 0.20 } * storm_clear;
+        let atmo_gate = enh.height_fog.max(enh.scatter);
+
+        let cel_tint = if sun_up {
+            [
+                (l.celestial_tint[0] * (1.0 + 0.15 * low_sun)).min(1.15),
+                l.celestial_tint[1],
+                l.celestial_tint[2] * (1.0 - 0.20 * low_sun),
+            ]
+        } else {
+            [0.62, 0.76, 0.96]
+        };
+
+        let sky_dim = 1.0 - 0.42 * nd;
+        let sky_hor = [
+            l.sky[4][0] * sky_dim,
+            l.sky[4][1] * sky_dim,
+            l.sky[4][2] * sky_dim,
+        ];
+        let sky_zen = [
+            0.5 * (l.sky[1][0] + l.sky[2][0]) * sky_dim,
+            0.5 * (l.sky[1][1] + l.sky[2][1]) * sky_dim,
+            0.5 * (l.sky[1][2] + l.sky[2][2]) * sky_dim,
+        ];
+        let anim_clock = if enh.water > 0.001 || pixel_lights_on {
+            time_sec
+        } else {
+            0.0
+        };
+
+        fresh.rows[21] = [
+            enh.water,
+            atmo_gate,
+            enh.point_light_scale,
+            enh_state.wetness * enh.wet_strength,
+        ];
+        fresh.rows[22] = [h_density, h_falloff, h_base_y, scatter_strength];
+        fresh.rows[23] = [cel_dir.x, cel_dir.y, cel_dir.z, near_point_count as f32];
+        fresh.rows[24] = [sky_hor[0], sky_hor[1], sky_hor[2], enh.night_darken];
+        fresh.rows[25] = [sky_zen[0], sky_zen[1], sky_zen[2], rain_dens];
+        fresh.rows[26] = [cel_tint[0], cel_tint[1], cel_tint[2], anim_clock];
+    } else {
+        enh_state.wetness = 0.0;
     }
     // `WOW_POINTS_DUMP=1` prints the nearest 8 packed lights once a second; `=frame` every frame,
     // which a pool that changes frame to frame needs.
@@ -580,5 +771,83 @@ mod tests {
                 eval0(n, 2.5)
             );
         }
+    }
+
+    #[test]
+    fn vanilla_mode_leaves_enhancement_rows_zero_and_lighting_untouched() {
+        let mut app = App::new();
+        app.insert_resource(WowLighting {
+            ambient: [0.4, 0.4, 0.5],
+            diffuse: [0.8, 0.7, 0.6],
+            fog_color: [0.5, 0.6, 0.7],
+            sidn_night: 1.0,
+            ..Default::default()
+        })
+        .insert_resource(VisualEnhancement::VANILLA)
+        .init_resource::<crate::dev_state::DebugState>()
+        .init_resource::<crate::view::ViewDistance>()
+        .init_resource::<WowLightData>()
+        .init_resource::<Time>()
+        .add_systems(Update, build_light_data);
+        app.world_mut()
+            .spawn((crate::view::WorldCamera, GlobalTransform::IDENTITY));
+        app.update();
+
+        let blob = &app.world().resource::<WowLightData>().0;
+        assert_eq!(blob.rows[0][0], 0.4);
+        assert_eq!(blob.rows[4][0], 0.5);
+        for row in 21..LIGHT_HEADER_ROWS {
+            assert_eq!(blob.rows[row], [0.0; 4], "vanilla row {row} must be zero");
+        }
+    }
+
+    #[test]
+    fn enhancement_packs_night_darken_near_count_and_wetness() {
+        let mut app = App::new();
+        app.insert_resource(WowLighting {
+            ambient: [0.4, 0.4, 0.4],
+            diffuse: [0.6, 0.6, 0.6],
+            fog_color: [0.5, 0.5, 0.5],
+            sidn_night: 1.0,
+            celestial_dir: Vec3::new(0.0, -0.5, 1.0).normalize(),
+            moon_dir_white: Vec3::new(0.0, 0.6, 0.8).normalize(),
+            ..Default::default()
+        })
+        .insert_resource(VisualEnhancement::CINEMATIC)
+        .insert_resource({
+            let mut ws = WeatherState::default();
+            ws.kind = WeatherKind::Rain;
+            ws.effect_density = 1.0;
+            ws
+        })
+        .init_resource::<crate::dev_state::DebugState>()
+        .init_resource::<crate::view::ViewDistance>()
+        .init_resource::<WowLightData>()
+        .init_resource::<Time>()
+        .add_systems(Update, build_light_data);
+        app.world_mut()
+            .spawn((crate::view::WorldCamera, GlobalTransform::IDENTITY));
+        app.world_mut().spawn((
+            crate::terrain_stream::point_light([1.0, 0.5, 0.2], 2.0),
+            GlobalTransform::from_translation(Vec3::new(10.0, 1.0, 0.0)),
+        ));
+        app.world_mut().spawn((
+            crate::terrain_stream::point_light([1.0, 0.5, 0.2], 2.0),
+            GlobalTransform::from_translation(Vec3::new(150.0, 1.0, 0.0)),
+        ));
+        app.world_mut()
+            .resource_mut::<Time>()
+            .advance_by(std::time::Duration::from_millis(200));
+        app.update();
+
+        let blob = &app.world().resource::<WowLightData>().0;
+        assert!(blob.rows[0][0] < 0.30, "night darken should dim ambient");
+        assert!(blob.rows[4][0] < 0.40, "night darken should dim fog");
+        assert_eq!(blob.rows[21][0], 1.0, "water enabled");
+        assert_eq!(blob.rows[21][1], 1.0, "atmosphere gate");
+        assert_eq!(blob.rows[21][2], 1.25, "cinematic pixel light scale");
+        assert!(blob.rows[21][3] > 0.0, "rain should increase wetness");
+        assert_eq!(blob.rows[23][3], 1.0, "only the 10yd light is within 85yd");
+        assert_eq!(blob.rows[25][3], 1.0, "rain ripples reflect rain density");
     }
 }

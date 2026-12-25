@@ -59,6 +59,14 @@ struct WowLight {
     wmo_fog_color: vec4<f32>,      // 18 rgb = interior fog (block 2); w = enable
     wmo_fog_params: vec4<f32>,     // 19 x = start yd; y = end yd
     point_count: vec4<f32>,        // 20 z = the scene fog's rate, w = the interior fog's
+    // 21-26: 阶段一零额外 Pass 画质增强参数（原版模式全 0）。
+    enh_flags: vec4<f32>,          // 21 x = 活水, y = 大气强度, z = 逐像素点光, w = 湿润度
+    enh_fog: vec4<f32>,            // 22 x = 高度雾密度, y = 衰减 k, z = 基准海拔, w = 天体散射
+    enh_celestial: vec4<f32>,      // 23 xyz = 主天体方向, w = 85yd 近景光源数
+    enh_sky_horizon: vec4<f32>,    // 24 rgb = 地平线天色, w = 深邃夜晚
+    enh_sky_zenith: vec4<f32>,     // 25 rgb = 高空天色, w = 降雨涟漪强度
+    enh_celestial_tint: vec4<f32>, // 26 rgb = 天体波光/散射色, w = 动画时钟秒
+    points: array<vec4<f32>, 512>, // 27+ 动态点光源表（供夜间水面灯光倒影）
 };
 @group(#{MATERIAL_BIND_GROUP}) @binding(90) var<storage, read> wow_light: WowLight;
 
@@ -128,7 +136,8 @@ fn apply_fog(rgb: vec3<f32>, world_pos: vec3<f32>, room_fog: u32) -> vec3<f32> {
     var fog_color = wow_light.fog_color;
     var fog_span = wow_light.fog_params.xy;
     var fog_rate = wow_light.point_count.z;
-    if (w.kind.z > 0.5 && room_fog != 0u) {
+    let is_interior_fog = w.kind.z > 0.5 && room_fog != 0u;
+    if (is_interior_fog) {
         fog_color = wow_light.wmo_fog_color;
         fog_span = wow_light.wmo_fog_params.xy;
         fog_rate = wow_light.point_count.w;
@@ -141,8 +150,154 @@ fn apply_fog(rgb: vec3<f32>, world_pos: vec3<f32>, room_fog: u32) -> vec3<f32> {
         return rgb;
     }
     let eye_z = -(view.view_from_world * vec4<f32>(world_pos, 1.0)).z;
-    let factor = fog_curve(fog_span, fog_rate, eye_z);
-    return mix(fog_color.xyz, rgb, factor);
+    var factor = fog_curve(fog_span, fog_rate, eye_z);
+    var out_fog_rgb = fog_color.xyz;
+    // 阶段一大气增强：室外水面叠加独立的解析指数高度雾与天体前向散射。
+    if (wow_light.enh_flags.y > 0.001 && !is_interior_fog) {
+        let to_pos = world_pos - view.world_position.xyz;
+        let dist = length(to_pos);
+        if (wow_light.enh_fog.x > 0.00001) {
+            let h_falloff = wow_light.enh_fog.y;
+            let h0 = clamp(view.world_position.y - wow_light.enh_fog.z, -40.0, 120.0);
+            let kd = h_falloff * to_pos.y;
+            let base_exp = exp(-h_falloff * h0);
+            let safe_kd = select(kd, 1.0, abs(kd) < 1e-3);
+            let height_int = select(
+                base_exp * (1.0 - exp(-clamp(kd, -20.0, 20.0))) / safe_kd,
+                base_exp,
+                abs(kd) < 1e-3,
+            );
+            let near_gate = smoothstep(18.0, 65.0, dist);
+            let h_fog = clamp(1.0 - exp(-wow_light.enh_fog.x * dist * height_int), 0.0, 0.68) * near_gate;
+            factor = factor * (1.0 - h_fog);
+        }
+        if (wow_light.enh_fog.w > 0.001) {
+            let v_dir = to_pos / max(dist, 1e-4);
+            let cos_t = max(dot(v_dir, wow_light.enh_celestial.xyz), 0.0);
+            let mie = pow(cos_t, 6.0) * wow_light.enh_fog.w;
+            out_fog_rgb = mix(out_fog_rgb, wow_light.enh_celestial_tint.rgb, clamp(mie, 0.0, 0.55));
+        }
+    }
+    return mix(out_fog_rgb, rgb, factor);
+}
+
+// 阶段一活水增强：三波叠加程序化法线 + 可选雨滴涟漪（纯 ALU，零额外纹理采样）。
+fn living_water_normal(world_pos: vec3<f32>, t: f32, rain: f32, eye_z: f32, detail_a: f32) -> vec3<f32> {
+    let p = world_pos.xz;
+    let speed = 1.0 + 0.55 * rain;
+    let amp_boost = 1.0 + 0.35 * rain;
+
+    let d1 = vec2<f32>(0.86, 0.51);
+    let d2 = vec2<f32>(-0.34, 0.94);
+    let d3 = vec2<f32>(0.47, -0.88);
+
+    var slope = vec2<f32>(0.0);
+    slope += d1 * (cos(dot(p, d1) * 0.42 + t * 1.35 * speed) * 0.045 * 0.42);
+    slope += d2 * (cos(dot(p, d2) * 0.78 + t * 1.85 * speed) * 0.032 * 0.78);
+    slope += d3 * (cos(dot(p, d3) * 1.48 + t * 2.40 * speed) * 0.018 * 1.48);
+    slope *= amp_boost;
+    // 借用原版波纹贴图细节增加高频微起伏。
+    slope += vec2<f32>(detail_a - 0.5, 0.5 - detail_a) * 0.055;
+
+    // 降雨涟漪：近距 38 码内生成随机相位扩散同心圆环斜率。
+    if (rain > 0.02 && eye_z < 38.0) {
+        let cell_uv = p * 0.65;
+        let id = floor(cell_uv);
+        let f = fract(cell_uv) - vec2<f32>(0.5);
+        let h = fract(sin(dot(id, vec2<f32>(127.1, 311.7))) * 43758.5453);
+        let cycle = fract(t * 1.15 + h);
+        let rad = cycle * 0.46;
+        let dist_c = length(f);
+        let ring = dist_c - rad;
+        let fade_r = (1.0 - smoothstep(22.0, 38.0, eye_z)) * rain * (1.0 - cycle);
+        let pulse = exp(-ring * ring * 95.0) * fade_r;
+        let dir = f / max(dist_c, 1e-3);
+        slope += dir * (ring * 14.0 * pulse);
+    }
+
+    // 远距平滑衰减波幅，避免手机屏幕高对比摩尔纹闪烁。
+    let wave_fade = clamp(1.0 - eye_z / 180.0, 0.14, 1.0);
+    return normalize(vec3<f32>(-slope.x * wave_fade, 1.0, -slope.y * wave_fade));
+}
+
+// 阶段一活水合成：菲涅尔天空反射 + 日月波光闪烁 + 近景夜间灯火倒影 + 岸边轻柔水沫。
+fn shade_living_water(
+    base_rgb: vec3<f32>,
+    world_pos: vec3<f32>,
+    eye_z: f32,
+    depth: f32,
+    detail_a: f32,
+    is_ocean: bool,
+) -> vec3<f32> {
+    let to_eye = view.world_position.xyz - world_pos;
+    let v_len = max(length(to_eye), 1e-4);
+    let V = to_eye / v_len;
+    // 潜入水下仰望水面时不做强天空反射，避免水底画面发白刺眼。
+    if (V.y <= 0.02) {
+        return base_rgb;
+    }
+
+    let t = wow_light.enh_celestial_tint.w;
+    let rain = wow_light.enh_sky_zenith.w;
+    let N = living_water_normal(world_pos, t, rain, eye_z, detail_a);
+
+    // 菲涅尔天空反射（Schlick 近似），浅水区减弱反射以保留水底通透感。
+    let ndotv = clamp(dot(N, V), 0.0, 1.0);
+    let fresnel = 0.04 + 0.96 * pow(1.0 - ndotv, 4.0);
+    let R = reflect(-V, N);
+    let sky_refl = mix(
+        wow_light.enh_sky_horizon.rgb,
+        wow_light.enh_sky_zenith.rgb,
+        clamp(R.y * 1.45, 0.0, 1.0),
+    );
+    let depth_refl = smoothstep(0.0, 0.35, depth);
+    let refl_w = fresnel * mix(0.24, 0.78, depth_refl);
+    var rgb = mix(base_rgb, sky_refl, refl_w);
+
+    // 太阳 / 月亮波光闪烁（仅天体在地平线以上时生效）。
+    if (wow_light.enh_celestial.y > 0.03) {
+        let L = normalize(wow_light.enh_celestial.xyz);
+        let H = normalize(L + V);
+        let ndoth = max(dot(N, H), 0.0);
+        let glitter = pow(ndoth, 140.0) * 1.10 + pow(ndoth, 24.0) * 0.20;
+        let shimmer = 0.65 + 0.55 * detail_a;
+        rgb += wow_light.enh_celestial_tint.rgb * (glitter * shimmer);
+    }
+
+    // 近景火把 / 路灯在水面的镜面倒影光柱。
+    if (eye_z < 90.0) {
+        let near_n = min(u32(wow_light.enh_celestial.w), 20u);
+        for (var i = 0u; i < near_n; i = i + 1u) {
+            let pos_range = wow_light.points[2u * i];
+            if (pos_range.y < world_pos.y - 1.0) {
+                continue;
+            }
+            let to_l = pos_range.xyz - world_pos;
+            let d2 = dot(to_l, to_l);
+            let max_r = max(pos_range.w * 1.25, 34.0);
+            if (d2 >= max_r * max_r) {
+                continue;
+            }
+            let d = sqrt(max(d2, 1e-4));
+            let h_l = normalize(to_l / d + V);
+            let spec_l = pow(max(dot(N, h_l), 0.0), 48.0);
+            let win = max(1.0 - d2 / (max_r * max_r), 0.0);
+            let l_rgb = wow_light.points[2u * i + 1u].rgb;
+            rgb += l_rgb * (spec_l * win * win * 0.55);
+        }
+    }
+
+    // 岸边轻柔拍岸水沫（利用原版顶点水深通道，海洋略宽于河流）。
+    let foam_edge = select(0.14, 0.20, is_ocean);
+    if (depth < foam_edge) {
+        let shore = 1.0 - smoothstep(0.0, foam_edge, depth);
+        let wave_line = 0.5 + 0.5 * sin(t * 2.1 - depth * 30.0 + world_pos.x * 0.35 + world_pos.z * 0.35);
+        let foam_a = shore * (0.28 + 0.42 * wave_line * detail_a) * clamp(1.0 - eye_z / 120.0, 0.0, 1.0);
+        let foam_lit = clamp(wow_light.light_ambient.rgb + wow_light.light_diffuse.rgb * 0.75, vec3<f32>(0.18), vec3<f32>(1.0));
+        rgb = mix(rgb, foam_lit, foam_a * 0.55);
+    }
+
+    return clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
 @vertex
@@ -268,7 +423,12 @@ fn fragment(in: LiquidVsOut) -> @location(0) vec4<f32> {
             vec3<f32>(0.0),
             vec3<f32>(1.0),
         ) * deep.rgb;
-        let rgb_ext = primary_ext + detail.rgb + in.secondary_vtx * detail.a;
+        var rgb_ext = primary_ext + detail.rgb + in.secondary_vtx * detail.a;
+        if (wow_light.enh_flags.x > 0.001) {
+            let eye_z = -(view.view_from_world * vec4<f32>(in.world_position.xyz, 1.0)).z;
+            let living = shade_living_water(rgb_ext, in.world_position.xyz, eye_z, depth, detail.a, false);
+            rgb_ext = mix(rgb_ext, living, clamp(wow_light.enh_flags.x, 0.0, 1.0));
+        }
         // Alpha is `fragment.color.primary` alone: the bound program bypasses the texture
         // environment, so the interior arm's `+ At` does not apply.
         return vec4<f32>(apply_fog(rgb_ext, in.world_position.xyz, in.room_fog), vtx_alpha);
@@ -291,6 +451,11 @@ fn fragment(in: LiquidVsOut) -> @location(0) vec4<f32> {
 
     // The `ocean0_s.bls` combine.
     var rgb = primary * swatch.rgb + detail.rgb + (secondary + vec3<f32>(0.25)) * detail.a;
+    if (wow_light.enh_flags.x > 0.001) {
+        let eye_z = -(view.view_from_world * vec4<f32>(in.world_position.xyz, 1.0)).z;
+        let living = shade_living_water(rgb, in.world_position.xyz, eye_z, depth, detail.a, w.kind.y > 0.5);
+        rgb = mix(rgb, living, clamp(wow_light.enh_flags.x, 0.0, 1.0));
+    }
 
     // `colorTex.a`, over the same V as the colour: deeper water is more opaque.
     let alpha = swatch.w;

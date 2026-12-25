@@ -2,6 +2,7 @@
 //! shared light buffer every world shader reads; the shaders do the lighting themselves.
 
 use bevy::prelude::*;
+use bevy::render::extract_resource::ExtractResourcePlugin;
 
 use benilla_assets::AssetSet;
 use benilla_formats::{LightCatalog, LiquidKind};
@@ -9,6 +10,7 @@ use benilla_formats::{LightCatalog, LiquidKind};
 mod blob; // off-world light blobs (portrait booths, body panes, glue scene)
 mod character_ambient; // the area's ambient multiplier on units
 mod daynight; // the sun, moon and day/night curves
+mod enhance; // 阶段一零额外 Pass 画质增强运行态配置
 mod global_light; // the shared global-light storage buffer
 mod overrides; // the server's light overrides
 mod prop_probes; // the interior-prop SH probe table
@@ -17,6 +19,7 @@ mod sh; // the model SH probe fold
 pub use blob::LightBlob;
 pub(crate) use character_ambient::unit_ambient;
 pub use character_ambient::CharacterAmbient;
+pub use enhance::VisualEnhancement;
 pub use global_light::{new_shared_light_buffer, LightRooms, SharedLightBuffer, WorldPointLight};
 pub use overrides::LightOverrides;
 pub use prop_probes::{PropProbeSlot, PropProbes, MAX_PROP_PROBES};
@@ -221,6 +224,8 @@ impl Plugin for LightingPlugin {
         // Readers of the resolve run after it.
         configure_lighting_sets(app);
         app.init_resource::<WowLighting>()
+            .init_resource::<VisualEnhancement>()
+            .add_plugins(ExtractResourcePlugin::<VisualEnhancement>::default())
             .init_resource::<CharacterAmbient>()
             .init_resource::<PropProbes>()
             .init_resource::<GameClock>()

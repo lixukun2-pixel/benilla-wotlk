@@ -35,7 +35,13 @@ struct WowLight {
     fog_color: vec4<f32>,      // 4 rgb = Light.dbc row 7 (gamma 0..1); w = enable (>0.5 ⇒ blend)
     fog_params: vec4<f32>,     // 5 xy = scene fog start/end (unread); w = farclip wall (0 = off)
     _rows_6_19: array<vec4<f32>, 14>,
-    point_count: vec4<f32>,    // 20 x = live point lights (unread); y = the horizon's far plane
+    point_count: vec4<f32>,        // 20 x = live point lights (unread); y = the horizon's far plane
+    enh_flags: vec4<f32>,          // 21 y = 大气增强强度
+    enh_fog: vec4<f32>,            // 22 w = 天体前向散射强度
+    enh_celestial: vec4<f32>,      // 23 xyz = 主天体方向
+    enh_sky_horizon: vec4<f32>,    // 24
+    enh_sky_zenith: vec4<f32>,     // 25
+    enh_celestial_tint: vec4<f32>, // 26 rgb = 天体散射色
 };
 @group(#{MATERIAL_BIND_GROUP}) @binding(90) var<storage, read> w: WowLight;
 
@@ -80,6 +86,13 @@ fn fragment(in: WdlVsOut) -> WdlFsOut {
     var rgb = vec3<f32>(1.0);
     if (w.fog_color.w > 0.5) {
         rgb = w.fog_color.xyz;
+        // 阶段一大气增强：远景山体同步施加独立的天体前向散射雾色，与近景地形无缝衔接。
+        if (w.enh_fog.w > 0.001) {
+            let v_dir = normalize(in.world_position.xyz - view.world_position.xyz);
+            let cos_t = max(dot(v_dir, w.enh_celestial.xyz), 0.0);
+            let mie = pow(cos_t, 6.0) * w.enh_fog.w;
+            rgb = mix(rgb, w.enh_celestial_tint.rgb, clamp(mie, 0.0, 0.55));
+        }
     }
 
     var out: WdlFsOut;

@@ -172,6 +172,24 @@ pub struct MobileSettings {
     pub loot_y: f32,
     /// 姓名板防穿墙遮挡（隐藏隔墙、隔山、副本隔房间的怪物血条，默认开启）。
     pub nameplate_los: bool,
+    /// 阶段一画质增强预设（0 = 原版复古，1 = 均衡增强，2 = 电影光影，3 = 自定义）。
+    pub gfx_enh_preset: u8,
+    /// 活水增强强度（0.0 = 原版水面，0.0..=1.0）。
+    pub gfx_enh_water: f32,
+    /// 山谷高度雾浓度（0.0 = 关，0.0..=1.0）。
+    pub gfx_enh_fog: f32,
+    /// 天体前向散射 / 日月光晕强度（0.0 = 关，0.0..=1.0）。
+    pub gfx_enh_scatter: f32,
+    /// 雨天湿润表面反光强度（0.0 = 关，0.0..=1.0）。
+    pub gfx_enh_wet: f32,
+    /// 深邃夜晚压暗强度（0.0 = 原版夜晚，0.0..=1.0）。
+    pub gfx_enh_night: f32,
+    /// 动态点光强度倍率（0.0 = 原版 3 盏顶点光；> 0.0 解锁 8 盏逐像素 + 室外 WMO 受光，最高 1.5）。
+    pub gfx_enh_lights: f32,
+    /// 电影级色调映射 ACES 强度（0.0 = 关，0.0..=1.0）。
+    pub gfx_enh_tonemap: f32,
+    /// 色彩鲜活度 Vibrance 强度（0.0 = 关，0.0..=1.0）。
+    pub gfx_enh_vibrance: f32,
 }
 
 impl Default for MobileSettings {
@@ -198,11 +216,61 @@ impl Default for MobileSettings {
             loot_x: 58.0,
             loot_y: -110.0,
             nameplate_los: true,
+            // 默认保持原版 3.3.5a 复古视觉（全部增强为 0.0）。
+            gfx_enh_preset: 0,
+            gfx_enh_water: 0.0,
+            gfx_enh_fog: 0.0,
+            gfx_enh_scatter: 0.0,
+            gfx_enh_wet: 0.0,
+            gfx_enh_night: 0.0,
+            gfx_enh_lights: 0.0,
+            gfx_enh_tonemap: 0.0,
+            gfx_enh_vibrance: 0.0,
         }
     }
 }
 
 impl MobileSettings {
+    /// 将移动端 8 项自由滑块参数转换为渲染器消费的 [`benilla_world::lighting::VisualEnhancement`]。
+    pub fn visual_enhancement(&self) -> benilla_world::lighting::VisualEnhancement {
+        benilla_world::lighting::VisualEnhancement {
+            water: self.gfx_enh_water,
+            height_fog: self.gfx_enh_fog,
+            scatter: self.gfx_enh_scatter,
+            wet_strength: self.gfx_enh_wet,
+            night_darken: self.gfx_enh_night,
+            point_light_scale: self.gfx_enh_lights,
+            tonemap: self.gfx_enh_tonemap,
+            vibrance: self.gfx_enh_vibrance,
+        }
+        .sanitized()
+    }
+
+    fn matches_preset(&self, p: benilla_world::lighting::VisualEnhancement) -> bool {
+        let eq = |a: f32, b: f32| (a - b).abs() < 0.015;
+        eq(self.gfx_enh_water, p.water)
+            && eq(self.gfx_enh_fog, p.height_fog)
+            && eq(self.gfx_enh_scatter, p.scatter)
+            && eq(self.gfx_enh_wet, p.wet_strength)
+            && eq(self.gfx_enh_night, p.night_darken)
+            && eq(self.gfx_enh_lights, p.point_light_scale)
+            && eq(self.gfx_enh_tonemap, p.tonemap)
+            && eq(self.gfx_enh_vibrance, p.vibrance)
+    }
+
+    fn infer_enh_preset(&self) -> u8 {
+        use benilla_world::lighting::VisualEnhancement;
+        if self.matches_preset(VisualEnhancement::VANILLA) {
+            0
+        } else if self.matches_preset(VisualEnhancement::BALANCED) {
+            1
+        } else if self.matches_preset(VisualEnhancement::CINEMATIC) {
+            2
+        } else {
+            3
+        }
+    }
+
     /// 以当前进程的 `WOW_*` 启动环境变量推导缺省画质基准，保证未写过 `gfx_*` 的旧配置
     /// 仍能准确反映 `android-env.txt` 中的覆盖值。
     fn default_from_env() -> Self {
@@ -254,6 +322,18 @@ impl MobileSettings {
         if std::env::var_os("WOW_NO_FFX").is_some() {
             s.gfx_glow = false;
         }
+        let env_enh = benilla_world::lighting::VisualEnhancement::from_env();
+        if !env_enh.is_vanilla() {
+            s.gfx_enh_water = env_enh.water;
+            s.gfx_enh_fog = env_enh.height_fog;
+            s.gfx_enh_scatter = env_enh.scatter;
+            s.gfx_enh_wet = env_enh.wet_strength;
+            s.gfx_enh_night = env_enh.night_darken;
+            s.gfx_enh_lights = env_enh.point_light_scale;
+            s.gfx_enh_tonemap = env_enh.tonemap;
+            s.gfx_enh_vibrance = env_enh.vibrance;
+            s.gfx_enh_preset = s.infer_enh_preset();
+        }
         s.clamped()
     }
 
@@ -277,11 +357,12 @@ impl MobileSettings {
 
     fn clamped(mut self) -> Self {
         let fix = |v: f32, lo: f32, hi: f32, d: f32| if v.is_finite() { v.clamp(lo, hi) } else { d };
+        let snap05 = |v: f32, hi: f32| (fix(v, 0.0, hi, 0.0) * 20.0).round() / 20.0;
         self.cam_sens_x = fix(self.cam_sens_x, 0.2, 3.0, 1.0);
         self.cam_sens_y = fix(self.cam_sens_y, 0.2, 3.0, 1.0);
         self.cam_slop_px = fix(self.cam_slop_px, 4.0, 48.0, 16.0);
         self.gfx_render_scale = (fix(self.gfx_render_scale, 0.50, 1.00, 0.75) * 20.0).round() / 20.0;
-        self.gfx_farclip = (fix(self.gfx_farclip, 200.0, 800.0, 350.0) / 50.0).round() * 50.0;
+        self.gfx_farclip = (fix(self.gfx_farclip, 200.0, 800.0, 350.0) / 25.0).round() * 25.0;
         self.gfx_fps_cap = Self::normalize_fps_cap(self.gfx_fps_cap);
         self.gfx_particle_density =
             (fix(self.gfx_particle_density, 0.2, 1.0, 0.7) * 10.0).round() / 10.0;
@@ -293,6 +374,15 @@ impl MobileSettings {
         self.gfx_vsync_mode = self.gfx_vsync_mode.min(2);
         self.loot_x = fix(self.loot_x, 0.0, 2400.0, 58.0).round();
         self.loot_y = fix(self.loot_y, -1600.0, 0.0, -110.0).round();
+        self.gfx_enh_water = snap05(self.gfx_enh_water, 1.0);
+        self.gfx_enh_fog = snap05(self.gfx_enh_fog, 1.0);
+        self.gfx_enh_scatter = snap05(self.gfx_enh_scatter, 1.0);
+        self.gfx_enh_wet = snap05(self.gfx_enh_wet, 1.0);
+        self.gfx_enh_night = snap05(self.gfx_enh_night, 1.0);
+        self.gfx_enh_lights = snap05(self.gfx_enh_lights, 1.5);
+        self.gfx_enh_tonemap = snap05(self.gfx_enh_tonemap, 1.0);
+        self.gfx_enh_vibrance = snap05(self.gfx_enh_vibrance, 1.0);
+        self.gfx_enh_preset = self.infer_enh_preset();
         self
     }
 
@@ -308,6 +398,15 @@ impl MobileSettings {
             || self.gfx_glow != other.gfx_glow
             || self.gfx_vsync_mode != other.gfx_vsync_mode
             || self.gfx_drs != other.gfx_drs
+            || self.gfx_enh_preset != other.gfx_enh_preset
+            || (self.gfx_enh_water - other.gfx_enh_water).abs() > 0.001
+            || (self.gfx_enh_fog - other.gfx_enh_fog).abs() > 0.001
+            || (self.gfx_enh_scatter - other.gfx_enh_scatter).abs() > 0.001
+            || (self.gfx_enh_wet - other.gfx_enh_wet).abs() > 0.001
+            || (self.gfx_enh_night - other.gfx_enh_night).abs() > 0.001
+            || (self.gfx_enh_lights - other.gfx_enh_lights).abs() > 0.001
+            || (self.gfx_enh_tonemap - other.gfx_enh_tonemap).abs() > 0.001
+            || (self.gfx_enh_vibrance - other.gfx_enh_vibrance).abs() > 0.001
     }
 
     fn serialize(&self) -> String {
@@ -315,7 +414,9 @@ impl MobileSettings {
             "cam_sens_x={:.2}\ncam_sens_y={:.2}\ncam_slop_px={:.0}\ncam_invert_y={}\nperf_overlay={}\n\
              gfx_render_scale={:.2}\ngfx_farclip={:.0}\ngfx_fps_cap={}\ngfx_particle_density={:.1}\n\
              gfx_clutter={}\ngfx_shadow={}\ngfx_base_mip={}\ngfx_tex_filter={}\ngfx_tex_max_dim={}\n\
-             gfx_glow={}\ngfx_vsync_mode={}\ngfx_drs={}\nbag_merge={}\nloot_x={:.0}\nloot_y={:.0}\nnameplate_los={}\n",
+             gfx_glow={}\ngfx_vsync_mode={}\ngfx_drs={}\nbag_merge={}\nloot_x={:.0}\nloot_y={:.0}\nnameplate_los={}\n\
+             gfx_enh_preset={}\ngfx_enh_water={:.2}\ngfx_enh_fog={:.2}\ngfx_enh_scatter={:.2}\n\
+             gfx_enh_wet={:.2}\ngfx_enh_night={:.2}\ngfx_enh_lights={:.2}\ngfx_enh_tonemap={:.2}\ngfx_enh_vibrance={:.2}\n",
             self.cam_sens_x,
             self.cam_sens_y,
             self.cam_slop_px,
@@ -337,6 +438,15 @@ impl MobileSettings {
             self.loot_x,
             self.loot_y,
             u8::from(self.nameplate_los),
+            self.gfx_enh_preset,
+            self.gfx_enh_water,
+            self.gfx_enh_fog,
+            self.gfx_enh_scatter,
+            self.gfx_enh_wet,
+            self.gfx_enh_night,
+            self.gfx_enh_lights,
+            self.gfx_enh_tonemap,
+            self.gfx_enh_vibrance,
         )
     }
 
@@ -371,6 +481,31 @@ impl MobileSettings {
                 "loot_x" => s.loot_x = v.parse().unwrap_or(s.loot_x),
                 "loot_y" => s.loot_y = v.parse().unwrap_or(s.loot_y),
                 "nameplate_los" => s.nameplate_los = v != "0",
+                "gfx_enh_preset" => s.gfx_enh_preset = v.parse().unwrap_or(s.gfx_enh_preset),
+                "gfx_enh_water" => s.gfx_enh_water = v.parse().unwrap_or(s.gfx_enh_water),
+                "gfx_enh_fog" => s.gfx_enh_fog = v.parse().unwrap_or(s.gfx_enh_fog),
+                "gfx_enh_scatter" => s.gfx_enh_scatter = v.parse().unwrap_or(s.gfx_enh_scatter),
+                "gfx_enh_wet" => s.gfx_enh_wet = v.parse().unwrap_or(s.gfx_enh_wet),
+                "gfx_enh_night" => s.gfx_enh_night = v.parse().unwrap_or(s.gfx_enh_night),
+                "gfx_enh_lights" => s.gfx_enh_lights = v.parse().unwrap_or(s.gfx_enh_lights),
+                "gfx_enh_tonemap" => s.gfx_enh_tonemap = v.parse().unwrap_or(s.gfx_enh_tonemap),
+                "gfx_enh_vibrance" => s.gfx_enh_vibrance = v.parse().unwrap_or(s.gfx_enh_vibrance),
+                // 向下兼容旧版合并键名（`gfx_enh_atmo`、`gfx_enh_lighting`）平滑迁移。
+                "gfx_enh_atmo" if v == "1" => {
+                    s.gfx_enh_fog = 0.75;
+                    s.gfx_enh_scatter = 0.70;
+                }
+                "gfx_enh_lighting" => match v.parse::<u8>().unwrap_or(0) {
+                    1 => {
+                        s.gfx_enh_night = 0.45;
+                        s.gfx_enh_lights = 1.0;
+                    }
+                    2.. => {
+                        s.gfx_enh_night = 0.80;
+                        s.gfx_enh_lights = 1.25;
+                    }
+                    _ => {}
+                },
                 _ => {}
             }
         }
@@ -738,6 +873,17 @@ if not ANILLA_MOBILE_BOOTED then
   if ANILLA_LOOT_X == nil then ANILLA_LOOT_X = 58 end
   if ANILLA_LOOT_Y == nil then ANILLA_LOOT_Y = -110 end
   if ANILLA_NAMEPLATE_LOS == nil then ANILLA_NAMEPLATE_LOS = true end
+  ANILLA_GFX_ACTIVE_TAB = ANILLA_GFX_ACTIVE_TAB or 1
+  ANILLA_GFX_PEEK_LOCKED = ANILLA_GFX_PEEK_LOCKED or false
+  ANILLA_GFX_ENH_PRESET = ANILLA_GFX_ENH_PRESET or 0
+  ANILLA_GFX_ENH_WATER = ANILLA_GFX_ENH_WATER or 0.0
+  ANILLA_GFX_ENH_FOG = ANILLA_GFX_ENH_FOG or 0.0
+  ANILLA_GFX_ENH_SCATTER = ANILLA_GFX_ENH_SCATTER or 0.0
+  ANILLA_GFX_ENH_WET = ANILLA_GFX_ENH_WET or 0.0
+  ANILLA_GFX_ENH_NIGHT = ANILLA_GFX_ENH_NIGHT or 0.0
+  ANILLA_GFX_ENH_LIGHTS = ANILLA_GFX_ENH_LIGHTS or 0.0
+  ANILLA_GFX_ENH_TONEMAP = ANILLA_GFX_ENH_TONEMAP or 0.0
+  ANILLA_GFX_ENH_VIBRANCE = ANILLA_GFX_ENH_VIBRANCE or 0.0
 
   local function safeHide(f)
     if not f then return end
@@ -1231,61 +1377,235 @@ if not ANILLA_MOBILE_BOOTED then
     return dlg
   end
 
-  -- 3b2. 画质与性能设置窗口（ESC 菜单 -> 画质与性能，M4-A）
+  -- 3b2. 画质与性能设置窗口（双页签 + 原生 Slider 零劫持直拖 + 拖拽自动半透视预览）
   local gfxWidgets = {}
+  local gfxSuppressSlider = false
+
+  local ENH_PRESETS = {
+    [0] = { water = 0.00, fog = 0.00, scatter = 0.00, wet = 0.00, night = 0.00, lights = 0.00, tonemap = 0.00, vibrance = 0.00 },
+    [1] = { water = 0.85, fog = 0.75, scatter = 0.70, wet = 0.80, night = 0.45, lights = 1.00, tonemap = 0.70, vibrance = 0.50 },
+    [2] = { water = 1.00, fog = 1.00, scatter = 1.00, wet = 1.00, night = 0.80, lights = 1.25, tonemap = 0.90, vibrance = 0.65 },
+  }
+
+  local function approxEq(a, b)
+    return math.abs((tonumber(a) or 0) - (tonumber(b) or 0)) < 0.015
+  end
+
+  local function inferEnhPreset()
+    for idx = 0, 2 do
+      local p = ENH_PRESETS[idx]
+      if approxEq(ANILLA_GFX_ENH_WATER, p.water)
+        and approxEq(ANILLA_GFX_ENH_FOG, p.fog)
+        and approxEq(ANILLA_GFX_ENH_SCATTER, p.scatter)
+        and approxEq(ANILLA_GFX_ENH_WET, p.wet)
+        and approxEq(ANILLA_GFX_ENH_NIGHT, p.night)
+        and approxEq(ANILLA_GFX_ENH_LIGHTS, p.lights)
+        and approxEq(ANILLA_GFX_ENH_TONEMAP, p.tonemap)
+        and approxEq(ANILLA_GFX_ENH_VIBRANCE, p.vibrance)
+      then
+        return idx
+      end
+    end
+    return 3
+  end
+
+  local function inferPerfPreset()
+    local rs = tonumber(ANILLA_GFX_RENDER_SCALE) or 0.75
+    local fc = tonumber(ANILLA_GFX_FARCLIP) or 350
+    local fps = tonumber(ANILLA_GFX_FPS_CAP) or 60
+    local pt = tonumber(ANILLA_GFX_PARTICLE) or 0.7
+    local cl = tonumber(ANILLA_GFX_CLUTTER) or 0
+    local sh = tonumber(ANILLA_GFX_SHADOW) or 0
+    local mip = tonumber(ANILLA_GFX_BASE_MIP) or 0
+    local fl = tonumber(ANILLA_GFX_TEX_FILTER) or 0
+    local vm = tonumber(ANILLA_GFX_VSYNC_MODE) or 0
+    if approxEq(rs, 0.60) and math.abs(fc - 250) < 2 and fps == 45 and approxEq(pt, 0.4) and cl == 0 and sh == 0 and mip == 1 and fl == 0 and vm == 0 and ANILLA_GFX_DRS then
+      return 0
+    elseif approxEq(rs, 0.75) and math.abs(fc - 350) < 2 and fps == 60 and approxEq(pt, 0.7) and cl == 0 and sh == 0 and mip == 0 and fl == 0 and vm == 0 and not ANILLA_GFX_DRS then
+      return 1
+    elseif approxEq(rs, 0.85) and math.abs(fc - 500) < 2 and fps == 60 and approxEq(pt, 1.0) and cl == 1 and sh == 0 and mip == 0 and fl == 2 and vm == 1 and not ANILLA_GFX_DRS then
+      return 2
+    end
+    return -1
+  end
+
+  local function fpsCapToIdx(cap)
+    local c = tonumber(cap) or 60
+    if c == 0 then return 3
+    elseif c <= 37 then return 0
+    elseif c <= 52 then return 1
+    else return 2 end
+  end
+
+  local function idxToFpsCap(idx)
+    local i = math.floor((tonumber(idx) or 2) + 0.5)
+    if i <= 0 then return 30
+    elseif i == 1 then return 45
+    elseif i == 2 then return 60
+    else return 0 end
+  end
+
+  local function stylePillBtn(btn, active)
+    if not btn then return end
+    if btn.SetBackdropColor then
+      if active then
+        btn:SetBackdropColor(0.32, 0.23, 0.08, 0.96)
+        btn:SetBackdropBorderColor(0.98, 0.82, 0.34, 1.0)
+      else
+        btn:SetBackdropColor(0.09, 0.10, 0.14, 0.92)
+        btn:SetBackdropBorderColor(0.42, 0.36, 0.24, 0.82)
+      end
+    end
+    if btn.__labelFs then
+      if active then
+        btn.__labelFs:SetTextColor(1.0, 0.92, 0.56, 1.0)
+      else
+        btn.__labelFs:SetTextColor(0.84, 0.82, 0.76, 0.94)
+      end
+    end
+  end
+
+  local function updateGfxPeekVisual(draggingRow)
+    local dlg = gfxWidgets.dlg
+    if not dlg then return end
+    local peek = (draggingRow ~= nil) or (ANILLA_GFX_PEEK_LOCKED and true or false)
+    if dlg.SetBackdropColor then
+      if peek then
+        dlg:SetBackdropColor(0.04, 0.04, 0.06, 0.22)
+        dlg:SetBackdropBorderColor(0.82, 0.68, 0.38, 0.36)
+      else
+        dlg:SetBackdropColor(0.05, 0.05, 0.08, 0.94)
+        dlg:SetBackdropBorderColor(0.82, 0.68, 0.38, 0.96)
+      end
+    end
+    if gfxWidgets.allSliderRows then
+      for _, row in ipairs(gfxWidgets.allSliderRows) do
+        if draggingRow ~= nil then
+          row:SetAlpha(row == draggingRow and 1.0 or 0.34)
+        elseif ANILLA_GFX_PEEK_LOCKED then
+          row:SetAlpha(0.86)
+        else
+          row:SetAlpha(1.0)
+        end
+      end
+    end
+    if gfxWidgets.chromeParts then
+      local a = (draggingRow ~= nil) and 0.32 or (ANILLA_GFX_PEEK_LOCKED and 0.72 or 1.0)
+      for _, f in ipairs(gfxWidgets.chromeParts) do
+        if f and f.SetAlpha then f:SetAlpha(a) end
+      end
+    end
+    stylePillBtn(gfxWidgets.peekBtn, ANILLA_GFX_PEEK_LOCKED and true or false)
+  end
+
   local function refreshGraphicsDialog()
+    ANILLA_GFX_ENH_PRESET = inferEnhPreset()
+    local activeTab = (tonumber(ANILLA_GFX_ACTIVE_TAB) == 2) and 2 or 1
+
+    if gfxWidgets.tab1Pane then
+      if activeTab == 1 then gfxWidgets.tab1Pane:Show() else gfxWidgets.tab1Pane:Hide() end
+    end
+    if gfxWidgets.tab2Pane then
+      if activeTab == 2 then gfxWidgets.tab2Pane:Show() else gfxWidgets.tab2Pane:Hide() end
+    end
+    if gfxWidgets.tab1Btn and gfxWidgets.tab2Btn then
+      stylePillBtn(gfxWidgets.tab1Btn, activeTab == 1)
+      stylePillBtn(gfxWidgets.tab2Btn, activeTab == 2)
+      if gfxWidgets.tab1Underline then
+        if activeTab == 1 then gfxWidgets.tab1Underline:Show() else gfxWidgets.tab1Underline:Hide() end
+      end
+      if gfxWidgets.tab2Underline then
+        if activeTab == 2 then gfxWidgets.tab2Underline:Show() else gfxWidgets.tab2Underline:Hide() end
+      end
+    end
+
+    -- Tab 1 预设高亮与状态徽章
+    if gfxWidgets.enhPresetBtns then
+      for idx = 0, 2 do
+        stylePillBtn(gfxWidgets.enhPresetBtns[idx], ANILLA_GFX_ENH_PRESET == idx)
+      end
+    end
+    if gfxWidgets.enhBadgeFs then
+      local ep = ANILLA_GFX_ENH_PRESET
+      local lbl = (ep == 0 and "原版复古") or (ep == 1 and "均衡增强") or (ep == 2 and "电影光影") or "自定义"
+      gfxWidgets.enhBadgeFs:SetText("当前：" .. lbl)
+    end
+
+    -- Tab 2 性能预设高亮
+    local perfP = inferPerfPreset()
+    if gfxWidgets.perfPresetBtns then
+      for idx = 0, 2 do
+        stylePillBtn(gfxWidgets.perfPresetBtns[idx], perfP == idx)
+      end
+    end
+
+    -- 刷新全部原生 Slider
+    gfxSuppressSlider = true
+    if gfxWidgets.enhWater then gfxWidgets.enhWater.refresh(ANILLA_GFX_ENH_WATER) end
+    if gfxWidgets.enhFog then gfxWidgets.enhFog.refresh(ANILLA_GFX_ENH_FOG) end
+    if gfxWidgets.enhScatter then gfxWidgets.enhScatter.refresh(ANILLA_GFX_ENH_SCATTER) end
+    if gfxWidgets.enhWet then gfxWidgets.enhWet.refresh(ANILLA_GFX_ENH_WET) end
+    if gfxWidgets.enhNight then gfxWidgets.enhNight.refresh(ANILLA_GFX_ENH_NIGHT) end
+    if gfxWidgets.enhLights then gfxWidgets.enhLights.refresh(ANILLA_GFX_ENH_LIGHTS) end
+    if gfxWidgets.enhTonemap then gfxWidgets.enhTonemap.refresh(ANILLA_GFX_ENH_TONEMAP) end
+    if gfxWidgets.enhVibrance then gfxWidgets.enhVibrance.refresh(ANILLA_GFX_ENH_VIBRANCE) end
     if gfxWidgets.renderScale then gfxWidgets.renderScale.refresh(ANILLA_GFX_RENDER_SCALE) end
     if gfxWidgets.farclip then gfxWidgets.farclip.refresh(ANILLA_GFX_FARCLIP) end
     if gfxWidgets.particle then gfxWidgets.particle.refresh(ANILLA_GFX_PARTICLE) end
-    if gfxWidgets.fpsBtn then
-      local cap = tonumber(ANILLA_GFX_FPS_CAP) or 60
-      gfxWidgets.fpsBtn:SetText(cap == 0 and "帧率上限：不限" or ("帧率上限：" .. cap .. " FPS"))
-    end
+    if gfxWidgets.fpsSlider then gfxWidgets.fpsSlider.refresh(fpsCapToIdx(ANILLA_GFX_FPS_CAP)) end
+    gfxSuppressSlider = false
+
+    -- 刷新 Tab 2 下半区 8 个双行档位按钮
     if gfxWidgets.clutterBtn then
       local c = tonumber(ANILLA_GFX_CLUTTER) or 0
-      local lbl = (c == 0 and "关") or (c == 1 and "中") or "高"
-      gfxWidgets.clutterBtn:SetText("地表植被：" .. lbl)
+      gfxWidgets.clutterBtn.setVal((c == 0 and "关") or (c == 1 and "中") or "高", c > 0)
     end
     if gfxWidgets.shadowBtn then
       local sh = tonumber(ANILLA_GFX_SHADOW) or 0
-      local lbl = (sh == 0 and "关(省电)") or (sh == 1 and "低") or "中"
-      gfxWidgets.shadowBtn:SetText("动态阴影：" .. lbl)
+      gfxWidgets.shadowBtn.setVal((sh == 0 and "关(省电)") or (sh == 1 and "低") or "中", sh > 0)
     end
     if gfxWidgets.mipBtn then
       local m = tonumber(ANILLA_GFX_BASE_MIP) or 0
-      gfxWidgets.mipBtn:SetText(m == 1 and "贴图采样：省显存" or "贴图采样：高清")
+      gfxWidgets.mipBtn.setVal(m == 1 and "省显存" or "高清", m == 0)
     end
     if gfxWidgets.filterBtn then
       local fl = tonumber(ANILLA_GFX_TEX_FILTER) or 0
-      local lbl = (fl == 0 and "双线性") or (fl == 1 and "三线性") or (fl == 2 and "2x过滤") or "4x过滤"
-      gfxWidgets.filterBtn:SetText("贴图过滤：" .. lbl)
+      gfxWidgets.filterBtn.setVal((fl == 0 and "双线性") or (fl == 1 and "三线性") or (fl == 2 and "2x过滤") or "4x过滤", fl > 0)
     end
     if gfxWidgets.texMaxBtn then
       local td = tonumber(ANILLA_GFX_TEX_MAX_DIM) or 0
-      local lbl = (td == 0 and "原画") or (td .. "px")
-      gfxWidgets.texMaxBtn:SetText("贴图上限*：" .. lbl)
+      gfxWidgets.texMaxBtn.setVal(td == 0 and "原画" or (td .. "px"), td == 0 or td >= 1024)
     end
     if gfxWidgets.glowBtn then
-      gfxWidgets.glowBtn:SetText(ANILLA_GFX_GLOW and "全屏辉光：开" or "全屏辉光：关(高帧)")
+      gfxWidgets.glowBtn.setVal(ANILLA_GFX_GLOW and "开" or "关", ANILLA_GFX_GLOW and true or false)
     end
     if gfxWidgets.vsyncBtn then
       local vm = tonumber(ANILLA_GFX_VSYNC_MODE) or 0
-      local lbl = (vm == 0 and "三缓冲") or (vm == 1 and "关(极速)") or "标准"
-      gfxWidgets.vsyncBtn:SetText("垂直同步：" .. lbl)
+      gfxWidgets.vsyncBtn.setVal((vm == 0 and "三缓冲") or (vm == 1 and "关(极速)") or "标准", vm ~= 2)
     end
     if gfxWidgets.drsBtn then
-      gfxWidgets.drsBtn:SetText(ANILLA_GFX_DRS and "动态稳帧：开" or "动态稳帧：关")
+      gfxWidgets.drsBtn.setVal(ANILLA_GFX_DRS and "开" or "关", ANILLA_GFX_DRS and true or false)
     end
+
+    if gfxWidgets.resetBtn then
+      gfxWidgets.resetBtn:SetText(activeTab == 1 and "重置画面增强" or "重置基础性能")
+    end
+
     if gfxWidgets.hintFs then
       local boot = ANILLA_GFX_BOOT_TEX_MAX
-      if boot ~= nil and boot ~= (tonumber(ANILLA_GFX_TEX_MAX_DIM) or 0) then
+      if activeTab == 2 and boot ~= nil and boot ~= (tonumber(ANILLA_GFX_TEX_MAX_DIM) or 0) then
         gfxWidgets.hintFs:SetTextColor(1.0, 0.84, 0.28, 1.0)
-        gfxWidgets.hintFs:SetText("* 贴图上限已保存，重启客户端后生效；其余画质项已立即生效")
+        gfxWidgets.hintFs:SetText("* 贴图上限已保存，重启客户端后生效；其余项已立即生效")
+      elseif activeTab == 1 then
+        gfxWidgets.hintFs:SetTextColor(0.76, 0.78, 0.82, 0.92)
+        gfxWidgets.hintFs:SetText("按住滑块左右拖动实时预览 · 拖拽时面板自动半透明")
       else
-        gfxWidgets.hintFs:SetTextColor(0.76, 0.76, 0.78, 0.92)
-        gfxWidgets.hintFs:SetText("所有画质与帧率调节实时生效并自动保存（带 * 项需重启生效）")
+        gfxWidgets.hintFs:SetTextColor(0.76, 0.78, 0.82, 0.92)
+        gfxWidgets.hintFs:SetText("带 * 项重启客户端后生效，其余调节实时生效并自动保存")
       end
     end
+
+    updateGfxPeekVisual(nil)
   end
 
   local function ensureGraphicsSettingsDialog()
@@ -1297,9 +1617,9 @@ if not ANILLA_MOBILE_BOOTED then
     local dlg = CreateFrame("Frame", "AnillaGraphicsSettingsFrame", UIParent)
     dlg:SetFrameStrata("DIALOG")
     dlg:SetFrameLevel(122)
-    dlg:SetWidth(520)
-    dlg:SetHeight(444)
-    dlg:SetPoint("CENTER", UIParent, "CENTER", 0, 12)
+    dlg:SetWidth(640)
+    dlg:SetHeight(456)
+    dlg:SetPoint("CENTER", UIParent, "CENTER", 0, -4)
     if dlg.EnableMouse then dlg:EnableMouse(true) end
     if dlg.SetBackdrop then
       pcall(function()
@@ -1309,18 +1629,394 @@ if not ANILLA_MOBILE_BOOTED then
           tile = true, tileSize = 32, edgeSize = 24,
           insets = { left = 8, right = 8, top = 8, bottom = 8 },
         })
-        dlg:SetBackdropColor(0.05, 0.05, 0.07, 0.96)
+        dlg:SetBackdropColor(0.05, 0.05, 0.08, 0.94)
+        dlg:SetBackdropBorderColor(0.82, 0.68, 0.38, 0.96)
       end)
     end
 
-    local title = dlg:CreateFontString(nil, "OVERLAY")
-    pcall(function() title:SetFont(fontPath, 15, fontFlags) end)
-    title:SetTextColor(1.0, 0.84, 0.24, 1.0)
-    title:SetPoint("TOP", dlg, "TOP", 0, -16)
-    title:SetText("移动端画质与性能设置")
+    gfxWidgets.dlg = dlg
+    gfxWidgets.allSliderRows = {}
+    gfxWidgets.chromeParts = {}
 
-    -- 顶部三档一键预设（省电流畅 / 均衡推荐 / 旗舰高清）
-    local function applyPreset(rs, fc, fps, pt, cl, sh, mip, fl, td, gl, vm, drs)
+    local function makePillBtn(name, parent, w, h, label, onClick)
+      local b = CreateFrame("Button", name, parent)
+      b:SetWidth(w)
+      b:SetHeight(h)
+      if b.EnableMouse then b:EnableMouse(true) end
+      if b.SetBackdrop then
+        pcall(function()
+          b:SetBackdrop({
+            bgFile = "Interface\\Tooltips\\UI-Tooltip-Background",
+            edgeFile = "Interface\\Tooltips\\UI-Tooltip-Border",
+            tile = true, tileSize = 16, edgeSize = 10,
+            insets = { left = 3, right = 3, top = 3, bottom = 3 },
+          })
+        end)
+      end
+      local fs = b:CreateFontString(nil, "OVERLAY")
+      pcall(function() fs:SetFont(fontPath, 12, fontFlags) end)
+      fs:SetPoint("CENTER", b, "CENTER", 0, 0)
+      fs:SetText(label)
+      b.__labelFs = fs
+      stylePillBtn(b, false)
+      b:SetScript("OnClick", onClick)
+      return b
+    end
+
+    -- 顶部标题栏 + 透视预览 + 关闭按钮
+    local title = dlg:CreateFontString(nil, "OVERLAY")
+    pcall(function() title:SetFont(fontPath, 16, fontFlags) end)
+    title:SetTextColor(1.0, 0.85, 0.30, 1.0)
+    title:SetPoint("TOP", dlg, "TOP", 0, -15)
+    title:SetText("画质与性能")
+    table.insert(gfxWidgets.chromeParts, title)
+
+    local closeBtn = CreateFrame("Button", "AnillaGfxCloseBtn", dlg, "UIPanelButtonTemplate")
+    closeBtn:SetWidth(24)
+    closeBtn:SetHeight(24)
+    closeBtn:SetPoint("TOPRIGHT", dlg, "TOPRIGHT", -16, -12)
+    closeBtn:SetText("×")
+    closeBtn:SetScript("OnClick", function()
+      ANILLA_GFX_PEEK_LOCKED = false
+      dlg:Hide()
+    end)
+
+    local peekBtn = makePillBtn("AnillaGfxPeekBtn", dlg, 82, 24, "透视预览", function()
+      ANILLA_GFX_PEEK_LOCKED = not ANILLA_GFX_PEEK_LOCKED
+      updateGfxPeekVisual(nil)
+    end)
+    peekBtn:SetPoint("RIGHT", closeBtn, "LEFT", -8, 0)
+    gfxWidgets.peekBtn = peekBtn
+
+    -- 双页签栏（记住上次停留页签）
+    local tabBar = CreateFrame("Frame", "AnillaGfxTabBar", dlg)
+    tabBar:SetWidth(600)
+    tabBar:SetHeight(30)
+    tabBar:SetPoint("TOP", dlg, "TOP", 0, -44)
+    table.insert(gfxWidgets.chromeParts, tabBar)
+
+    local tab1Btn = makePillBtn("AnillaGfxTab1Btn", tabBar, 296, 28, "画面增强", function()
+      ANILLA_GFX_ACTIVE_TAB = 1
+      refreshGraphicsDialog()
+    end)
+    tab1Btn:SetPoint("LEFT", tabBar, "LEFT", 0, 0)
+    local tab1Line = tab1Btn:CreateTexture(nil, "OVERLAY")
+    tab1Line:SetTexture("Interface\\TargetingFrame\\UI-StatusBar")
+    tab1Line:SetVertexColor(1.0, 0.84, 0.28, 1.0)
+    tab1Line:SetHeight(2)
+    tab1Line:SetPoint("BOTTOMLEFT", tab1Btn, "BOTTOMLEFT", 4, 2)
+    tab1Line:SetPoint("BOTTOMRIGHT", tab1Btn, "BOTTOMRIGHT", -4, 2)
+    gfxWidgets.tab1Btn = tab1Btn
+    gfxWidgets.tab1Underline = tab1Line
+
+    local tab2Btn = makePillBtn("AnillaGfxTab2Btn", tabBar, 296, 28, "性能与基础", function()
+      ANILLA_GFX_ACTIVE_TAB = 2
+      refreshGraphicsDialog()
+    end)
+    tab2Btn:SetPoint("RIGHT", tabBar, "RIGHT", 0, 0)
+    local tab2Line = tab2Btn:CreateTexture(nil, "OVERLAY")
+    tab2Line:SetTexture("Interface\\TargetingFrame\\UI-StatusBar")
+    tab2Line:SetVertexColor(1.0, 0.84, 0.28, 1.0)
+    tab2Line:SetHeight(2)
+    tab2Line:SetPoint("BOTTOMLEFT", tab2Btn, "BOTTOMLEFT", 4, 2)
+    tab2Line:SetPoint("BOTTOMRIGHT", tab2Btn, "BOTTOMRIGHT", -4, 2)
+    gfxWidgets.tab2Btn = tab2Btn
+    gfxWidgets.tab2Underline = tab2Line
+
+    -- 通用原生 Slider 构造器：命中 `FrameKind::Slider` 触发 `ui_direct_drag` 零劫持左右直拖
+    local function makeTouchSlider(parent, idPrefix, xOffset, yOffset, width, label, minV, maxV, stepV, fmtFn, getFn, setFn, onChanged)
+      local row = CreateFrame("Frame", idPrefix .. "Row", parent)
+      row:SetWidth(width)
+      row:SetHeight(52)
+      row:SetPoint("TOPLEFT", parent, "TOPLEFT", xOffset, yOffset)
+      table.insert(gfxWidgets.allSliderRows, row)
+
+      local lbl = row:CreateFontString(nil, "OVERLAY")
+      pcall(function() lbl:SetFont(fontPath, 12, fontFlags) end)
+      lbl:SetTextColor(0.96, 0.93, 0.84, 1.0)
+      lbl:SetPoint("TOPLEFT", row, "TOPLEFT", 2, 0)
+      lbl:SetText(label)
+
+      local valFs = row:CreateFontString(nil, "OVERLAY")
+      pcall(function() valFs:SetFont(fontPath, 12, fontFlags) end)
+      valFs:SetTextColor(1.0, 0.85, 0.30, 1.0)
+      valFs:SetPoint("TOPRIGHT", row, "TOPRIGHT", -2, 0)
+
+      local refresh
+
+      local minusBtn = makePillBtn(idPrefix .. "MinusBtn", row, 24, 22, "-", function()
+        local raw = (tonumber(getFn()) or minV) - stepV
+        local snapped = minV + math.floor((raw - minV) / stepV + 0.5) * stepV
+        local nv = clampNum(snapped, minV, maxV)
+        setFn(nv)
+        if refresh then refresh(nv) end
+        if onChanged then onChanged(nv) end
+      end)
+      minusBtn:SetPoint("TOPLEFT", row, "TOPLEFT", 0, -20)
+
+      local plusBtn = makePillBtn(idPrefix .. "PlusBtn", row, 24, 22, "+", function()
+        local raw = (tonumber(getFn()) or minV) + stepV
+        local snapped = minV + math.floor((raw - minV) / stepV + 0.5) * stepV
+        local nv = clampNum(snapped, minV, maxV)
+        setFn(nv)
+        if refresh then refresh(nv) end
+        if onChanged then onChanged(nv) end
+      end)
+      plusBtn:SetPoint("TOPRIGHT", row, "TOPRIGHT", 0, -20)
+
+      local trackW = width - 60
+      local trackBg = CreateFrame("Frame", idPrefix .. "TrackBg", row)
+      trackBg:SetWidth(trackW)
+      trackBg:SetHeight(12)
+      trackBg:SetPoint("LEFT", minusBtn, "RIGHT", 6, 0)
+      if trackBg.SetBackdrop then
+        pcall(function()
+          trackBg:SetBackdrop({
+            bgFile = "Interface\\Tooltips\\UI-Tooltip-Background",
+            edgeFile = "Interface\\Tooltips\\UI-Tooltip-Border",
+            tile = true, tileSize = 16, edgeSize = 8,
+            insets = { left = 2, right = 2, top = 2, bottom = 2 },
+          })
+          trackBg:SetBackdropColor(0.05, 0.06, 0.09, 0.94)
+          trackBg:SetBackdropBorderColor(0.55, 0.46, 0.30, 0.90)
+        end)
+      end
+
+      local fill = trackBg:CreateTexture(nil, "ARTWORK")
+      fill:SetTexture("Interface\\TargetingFrame\\UI-StatusBar")
+      fill:SetVertexColor(0.88, 0.70, 0.28, 0.96)
+      fill:SetPoint("TOPLEFT", trackBg, "TOPLEFT", 3, -3)
+      fill:SetPoint("BOTTOMLEFT", trackBg, "BOTTOMLEFT", 3, 3)
+      fill:SetWidth(2)
+
+      local sld = CreateFrame("Slider", idPrefix .. "Slider", row)
+      sld:SetWidth(trackW)
+      sld:SetHeight(24)
+      sld:SetPoint("CENTER", trackBg, "CENTER", 0, 0)
+      if sld.EnableMouse then sld:EnableMouse(true) end
+      if sld.SetOrientation then sld:SetOrientation("HORIZONTAL") end
+      if sld.SetMinMaxValues then sld:SetMinMaxValues(minV, maxV) end
+      if sld.SetValueStep then sld:SetValueStep(stepV) end
+      if sld.SetThumbTexture then
+        sld:SetThumbTexture("Interface\\Buttons\\UI-SliderBar-Button-Horizontal")
+      end
+      if sld.GetThumbTexture then
+        local thumb = sld:GetThumbTexture()
+        if thumb and thumb.SetWidth and thumb.SetHeight then
+          thumb:SetWidth(24)
+          thumb:SetHeight(24)
+        end
+      end
+
+      local function updateVisual(v)
+        local c = clampNum(v, minV, maxV)
+        valFs:SetText(fmtFn(c))
+        local ratio = (c - minV) / math.max(0.0001, maxV - minV)
+        local innerW = math.max(4, trackW - 6)
+        if ratio <= 0.001 then
+          fill:Hide()
+        else
+          fill:Show()
+          fill:SetWidth(math.max(3, innerW * ratio))
+        end
+      end
+
+      refresh = function(v)
+        local c = clampNum(v, minV, maxV)
+        updateVisual(c)
+        if sld.SetValue then
+          local prev = gfxSuppressSlider
+          gfxSuppressSlider = true
+          sld:SetValue(c)
+          gfxSuppressSlider = prev
+        end
+      end
+
+      sld:SetScript("OnMouseDown", function()
+        updateGfxPeekVisual(row)
+      end)
+      sld:SetScript("OnMouseUp", function()
+        updateGfxPeekVisual(nil)
+      end)
+      sld:SetScript("OnValueChanged", function(_, value)
+        if gfxSuppressSlider then return end
+        local snapped = minV + math.floor((value - minV) / stepV + 0.5) * stepV
+        local nv = clampNum(snapped, minV, maxV)
+        setFn(nv)
+        updateVisual(nv)
+        if onChanged then onChanged(nv) end
+      end)
+
+      refresh(getFn())
+      return { refresh = refresh, row = row }
+    end
+
+    -- ===================== Tab 1：画面增强 =====================
+    local tab1Pane = CreateFrame("Frame", "AnillaGfxTab1Pane", dlg)
+    tab1Pane:SetWidth(604)
+    tab1Pane:SetHeight(320)
+    tab1Pane:SetPoint("TOP", dlg, "TOP", 0, -82)
+    gfxWidgets.tab1Pane = tab1Pane
+
+    local function applyEnhPreset(idx)
+      local p = ENH_PRESETS[idx]
+      if not p then return end
+      ANILLA_GFX_ENH_PRESET = idx
+      ANILLA_GFX_ENH_WATER = p.water
+      ANILLA_GFX_ENH_FOG = p.fog
+      ANILLA_GFX_ENH_SCATTER = p.scatter
+      ANILLA_GFX_ENH_WET = p.wet
+      ANILLA_GFX_ENH_NIGHT = p.night
+      ANILLA_GFX_ENH_LIGHTS = p.lights
+      ANILLA_GFX_ENH_TONEMAP = p.tonemap
+      ANILLA_GFX_ENH_VIBRANCE = p.vibrance
+      refreshGraphicsDialog()
+    end
+
+    local enhPresetBar = CreateFrame("Frame", "AnillaGfxEnhPresetBar", tab1Pane)
+    enhPresetBar:SetWidth(600)
+    enhPresetBar:SetHeight(30)
+    enhPresetBar:SetPoint("TOP", tab1Pane, "TOP", 0, 0)
+    table.insert(gfxWidgets.chromeParts, enhPresetBar)
+
+    gfxWidgets.enhPresetBtns = {}
+    local enhPresetDefs = {
+      { idx = 0, name = "AnillaGfxEnhPreset0", label = "原版复古", x = 0 },
+      { idx = 1, name = "AnillaGfxEnhPreset1", label = "均衡增强", x = 132 },
+      { idx = 2, name = "AnillaGfxEnhPreset2", label = "电影光影", x = 264 },
+    }
+    for _, p in ipairs(enhPresetDefs) do
+      local pb = makePillBtn(p.name, enhPresetBar, 122, 26, p.label, function()
+        applyEnhPreset(p.idx)
+      end)
+      pb:SetPoint("LEFT", enhPresetBar, "LEFT", p.x, 0)
+      gfxWidgets.enhPresetBtns[p.idx] = pb
+    end
+
+    local badge = CreateFrame("Frame", "AnillaGfxEnhBadge", enhPresetBar)
+    badge:SetWidth(140)
+    badge:SetHeight(24)
+    badge:SetPoint("RIGHT", enhPresetBar, "RIGHT", 0, 0)
+    if badge.SetBackdrop then
+      pcall(function()
+        badge:SetBackdrop({
+          bgFile = "Interface\\Tooltips\\UI-Tooltip-Background",
+          edgeFile = "Interface\\Tooltips\\UI-Tooltip-Border",
+          tile = true, tileSize = 16, edgeSize = 8,
+          insets = { left = 2, right = 2, top = 2, bottom = 2 },
+        })
+        badge:SetBackdropColor(0.28, 0.21, 0.08, 0.88)
+        badge:SetBackdropBorderColor(0.92, 0.76, 0.34, 0.90)
+      end)
+    end
+    local badgeFs = badge:CreateFontString(nil, "OVERLAY")
+    pcall(function() badgeFs:SetFont(fontPath, 11, fontFlags) end)
+    badgeFs:SetTextColor(1.0, 0.90, 0.50, 1.0)
+    badgeFs:SetPoint("CENTER", badge, "CENTER", 0, 0)
+    gfxWidgets.enhBadgeFs = badgeFs
+
+    -- 分组小标题：水体与大气 / 光影与色彩
+    local leftHdr = tab1Pane:CreateFontString(nil, "OVERLAY")
+    pcall(function() leftHdr:SetFont(fontPath, 11, fontFlags) end)
+    leftHdr:SetTextColor(0.86, 0.74, 0.42, 0.96)
+    leftHdr:SetPoint("TOPLEFT", tab1Pane, "TOPLEFT", 4, -38)
+    leftHdr:SetText("水体与大气")
+    table.insert(gfxWidgets.chromeParts, leftHdr)
+
+    local rightHdr = tab1Pane:CreateFontString(nil, "OVERLAY")
+    pcall(function() rightHdr:SetFont(fontPath, 11, fontFlags) end)
+    rightHdr:SetTextColor(0.86, 0.74, 0.42, 0.96)
+    rightHdr:SetPoint("TOPLEFT", tab1Pane, "TOPLEFT", 316, -38)
+    rightHdr:SetText("光影与色彩")
+    table.insert(gfxWidgets.chromeParts, rightHdr)
+
+    local function onEnhSliderMoved()
+      ANILLA_GFX_ENH_PRESET = inferEnhPreset()
+      if gfxWidgets.enhPresetBtns then
+        for idx = 0, 2 do
+          stylePillBtn(gfxWidgets.enhPresetBtns[idx], ANILLA_GFX_ENH_PRESET == idx)
+        end
+      end
+      if gfxWidgets.enhBadgeFs then
+        local ep = ANILLA_GFX_ENH_PRESET
+        local lbl = (ep == 0 and "原版复古") or (ep == 1 and "均衡增强") or (ep == 2 and "电影光影") or "自定义"
+        gfxWidgets.enhBadgeFs:SetText("当前：" .. lbl)
+      end
+    end
+
+    local function fmtPct(v)
+      return string.format("%d%%", math.floor(v * 100 + 0.5))
+    end
+    local function snap05(v)
+      return math.floor(v * 20 + 0.5) / 20
+    end
+
+    gfxWidgets.enhWater = makeTouchSlider(
+      tab1Pane, "AnillaEnhWater", 2, -58, 288, "活水增强",
+      0.0, 1.0, 0.05, fmtPct,
+      function() return ANILLA_GFX_ENH_WATER end,
+      function(v) ANILLA_GFX_ENH_WATER = snap05(v) end,
+      onEnhSliderMoved
+    )
+    gfxWidgets.enhFog = makeTouchSlider(
+      tab1Pane, "AnillaEnhFog", 2, -120, 288, "山谷高度雾",
+      0.0, 1.0, 0.05, fmtPct,
+      function() return ANILLA_GFX_ENH_FOG end,
+      function(v) ANILLA_GFX_ENH_FOG = snap05(v) end,
+      onEnhSliderMoved
+    )
+    gfxWidgets.enhScatter = makeTouchSlider(
+      tab1Pane, "AnillaEnhScatter", 2, -182, 288, "天体散射光晕",
+      0.0, 1.0, 0.05, fmtPct,
+      function() return ANILLA_GFX_ENH_SCATTER end,
+      function(v) ANILLA_GFX_ENH_SCATTER = snap05(v) end,
+      onEnhSliderMoved
+    )
+    gfxWidgets.enhWet = makeTouchSlider(
+      tab1Pane, "AnillaEnhWet", 2, -244, 288, "雨天湿润反光",
+      0.0, 1.0, 0.05, fmtPct,
+      function() return ANILLA_GFX_ENH_WET end,
+      function(v) ANILLA_GFX_ENH_WET = snap05(v) end,
+      onEnhSliderMoved
+    )
+
+    gfxWidgets.enhNight = makeTouchSlider(
+      tab1Pane, "AnillaEnhNight", 314, -58, 288, "深邃夜晚",
+      0.0, 1.0, 0.05, fmtPct,
+      function() return ANILLA_GFX_ENH_NIGHT end,
+      function(v) ANILLA_GFX_ENH_NIGHT = snap05(v) end,
+      onEnhSliderMoved
+    )
+    gfxWidgets.enhLights = makeTouchSlider(
+      tab1Pane, "AnillaEnhLights", 314, -120, 288, "动态点光强度",
+      0.0, 1.5, 0.05, fmtPct,
+      function() return ANILLA_GFX_ENH_LIGHTS end,
+      function(v) ANILLA_GFX_ENH_LIGHTS = snap05(v) end,
+      onEnhSliderMoved
+    )
+    gfxWidgets.enhTonemap = makeTouchSlider(
+      tab1Pane, "AnillaEnhTonemap", 314, -182, 288, "电影色调 ACES",
+      0.0, 1.0, 0.05, fmtPct,
+      function() return ANILLA_GFX_ENH_TONEMAP end,
+      function(v) ANILLA_GFX_ENH_TONEMAP = snap05(v) end,
+      onEnhSliderMoved
+    )
+    gfxWidgets.enhVibrance = makeTouchSlider(
+      tab1Pane, "AnillaEnhVibrance", 314, -244, 288, "色彩鲜活度",
+      0.0, 1.0, 0.05, fmtPct,
+      function() return ANILLA_GFX_ENH_VIBRANCE end,
+      function(v) ANILLA_GFX_ENH_VIBRANCE = snap05(v) end,
+      onEnhSliderMoved
+    )
+
+    -- ===================== Tab 2：性能与基础 =====================
+    local tab2Pane = CreateFrame("Frame", "AnillaGfxTab2Pane", dlg)
+    tab2Pane:SetWidth(604)
+    tab2Pane:SetHeight(320)
+    tab2Pane:SetPoint("TOP", dlg, "TOP", 0, -82)
+    gfxWidgets.tab2Pane = tab2Pane
+
+    local function applyPerfPreset(rs, fc, fps, pt, cl, sh, mip, fl, td, gl, vm, drs)
       ANILLA_GFX_RENDER_SCALE = rs
       ANILLA_GFX_FARCLIP = fc
       ANILLA_GFX_FPS_CAP = fps
@@ -1330,215 +2026,187 @@ if not ANILLA_MOBILE_BOOTED then
       ANILLA_GFX_BASE_MIP = mip
       ANILLA_GFX_TEX_FILTER = fl
       ANILLA_GFX_TEX_MAX_DIM = td
-      if gl ~= nil then ANILLA_GFX_GLOW = gl end
-      if vm ~= nil then ANILLA_GFX_VSYNC_MODE = vm end
-      if drs ~= nil then ANILLA_GFX_DRS = drs end
+      ANILLA_GFX_GLOW = gl
+      ANILLA_GFX_VSYNC_MODE = vm
+      ANILLA_GFX_DRS = drs
       refreshGraphicsDialog()
     end
 
-    local presetDefs = {
-      { name = "AnillaGfxPresetLow", label = "省电流畅", x = -158, fn = function() applyPreset(0.60, 250, 45, 0.4, 0, 0, 1, 0, 512, false, 0, true) end },
-      { name = "AnillaGfxPresetMid", label = "均衡高帧", x = 0, fn = function() applyPreset(0.75, 350, 60, 0.7, 0, 0, 0, 0, 512, false, 0, false) end },
-      { name = "AnillaGfxPresetHigh", label = "旗舰高清", x = 158, fn = function() applyPreset(0.85, 500, 60, 1.0, 1, 0, 0, 2, 0, false, 1, false) end },
+    local perfPresetBar = CreateFrame("Frame", "AnillaGfxPerfPresetBar", tab2Pane)
+    perfPresetBar:SetWidth(600)
+    perfPresetBar:SetHeight(30)
+    perfPresetBar:SetPoint("TOP", tab2Pane, "TOP", 0, 0)
+    table.insert(gfxWidgets.chromeParts, perfPresetBar)
+
+    gfxWidgets.perfPresetBtns = {}
+    local perfDefs = {
+      { idx = 0, name = "AnillaGfxPresetLow", label = "省电流畅", x = 0, fn = function() applyPerfPreset(0.60, 250, 45, 0.4, 0, 0, 1, 0, 512, false, 0, true) end },
+      { idx = 1, name = "AnillaGfxPresetMid", label = "均衡高帧", x = 204, fn = function() applyPerfPreset(0.75, 350, 60, 0.7, 0, 0, 0, 0, 512, false, 0, false) end },
+      { idx = 2, name = "AnillaGfxPresetHigh", label = "旗舰高清", x = 408, fn = function() applyPerfPreset(0.85, 500, 60, 1.0, 1, 0, 0, 2, 0, false, 1, false) end },
     }
-    for _, p in ipairs(presetDefs) do
-      local pb = CreateFrame("Button", p.name, dlg, "UIPanelButtonTemplate")
-      pb:SetWidth(146)
-      pb:SetHeight(24)
-      pb:SetPoint("TOP", dlg, "TOP", p.x, -42)
-      pb:SetText(p.label)
-      pb:SetScript("OnClick", p.fn)
+    for _, p in ipairs(perfDefs) do
+      local pb = makePillBtn(p.name, perfPresetBar, 192, 26, p.label, p.fn)
+      pb:SetPoint("LEFT", perfPresetBar, "LEFT", p.x, 0)
+      gfxWidgets.perfPresetBtns[p.idx] = pb
     end
 
-    local function makeGfxStepper(idPrefix, yOffset, label, minV, maxV, stepV, fmtFn, getFn, setFn)
-      local lbl = dlg:CreateFontString(nil, "OVERLAY")
-      pcall(function() lbl:SetFont(fontPath, 12, fontFlags) end)
-      lbl:SetTextColor(0.96, 0.92, 0.80, 1.0)
-      lbl:SetPoint("TOPLEFT", dlg, "TOPLEFT", 24, yOffset)
-      lbl:SetText(label)
-
-      local valFs = dlg:CreateFontString(nil, "OVERLAY")
-      pcall(function() valFs:SetFont(fontPath, 12, fontFlags) end)
-      valFs:SetTextColor(1.0, 0.86, 0.32, 1.0)
-      valFs:SetPoint("TOPRIGHT", dlg, "TOPRIGHT", -24, yOffset)
-
-      local minusBtn = CreateFrame("Button", idPrefix .. "MinusBtn", dlg, "UIPanelButtonTemplate")
-      minusBtn:SetWidth(36)
-      minusBtn:SetHeight(22)
-      minusBtn:SetPoint("TOPLEFT", dlg, "TOPLEFT", 24, yOffset - 18)
-      minusBtn:SetText("-")
-
-      local plusBtn = CreateFrame("Button", idPrefix .. "PlusBtn", dlg, "UIPanelButtonTemplate")
-      plusBtn:SetWidth(36)
-      plusBtn:SetHeight(22)
-      plusBtn:SetPoint("TOPRIGHT", dlg, "TOPRIGHT", -24, yOffset - 18)
-      plusBtn:SetText("+")
-
-      local track = CreateFrame("Button", idPrefix .. "TrackBtn", dlg)
-      track:SetHeight(16)
-      track:SetPoint("LEFT", minusBtn, "RIGHT", 10, 0)
-      track:SetPoint("RIGHT", plusBtn, "LEFT", -10, 0)
-      if track.SetBackdrop then
-        pcall(function()
-          track:SetBackdrop({
-            bgFile = "Interface\\Tooltips\\UI-Tooltip-Background",
-            edgeFile = "Interface\\Tooltips\\UI-Tooltip-Border",
-            tile = true, tileSize = 16, edgeSize = 8,
-            insets = { left = 2, right = 2, top = 2, bottom = 2 },
-          })
-          track:SetBackdropColor(0.05, 0.05, 0.07, 0.92)
-          track:SetBackdropBorderColor(0.75, 0.64, 0.39, 0.85)
-        end)
+    local function onPerfSliderMoved()
+      local perfP = inferPerfPreset()
+      if gfxWidgets.perfPresetBtns then
+        for idx = 0, 2 do
+          stylePillBtn(gfxWidgets.perfPresetBtns[idx], perfP == idx)
+        end
       end
-
-      local fill = track:CreateTexture(nil, "ARTWORK")
-      fill:SetTexture("Interface\\TargetingFrame\\UI-StatusBar")
-      fill:SetVertexColor(0.84, 0.68, 0.28, 0.94)
-      fill:SetPoint("TOPLEFT", track, "TOPLEFT", 3, -3)
-      fill:SetPoint("BOTTOMLEFT", track, "BOTTOMLEFT", 3, 3)
-      fill:SetWidth(40)
-
-      local function refresh(v)
-        local c = clampNum(v, minV, maxV)
-        valFs:SetText(fmtFn(c))
-        local ratio = (c - minV) / math.max(0.0001, maxV - minV)
-        local tw = (track.GetWidth and track:GetWidth()) or 360
-        if tw < 40 then tw = 360 end
-        fill:SetWidth(math.max(4, (tw - 6) * ratio))
-      end
-
-      minusBtn:SetScript("OnClick", function()
-        local nv = clampNum(getFn() - stepV, minV, maxV)
-        setFn(nv)
-        refresh(nv)
-      end)
-      plusBtn:SetScript("OnClick", function()
-        local nv = clampNum(getFn() + stepV, minV, maxV)
-        setFn(nv)
-        refresh(nv)
-      end)
-      track:SetScript("OnClick", function(self)
-        pcall(function()
-          if not GetCursorPosition or not self.GetLeft or not self.GetWidth then return end
-          local cx = GetCursorPosition()
-          local sc = (self.GetEffectiveScale and self:GetEffectiveScale()) or 1
-          local left = self:GetLeft()
-          local width = self:GetWidth()
-          if left and width and width > 1 then
-            local ratio = clampNum(((cx / sc) - left) / width, 0, 1)
-            local raw = minV + ratio * (maxV - minV)
-            local snapped = minV + math.floor((raw - minV) / stepV + 0.5) * stepV
-            local nv = clampNum(snapped, minV, maxV)
-            setFn(nv)
-            refresh(nv)
-          end
-        end)
-      end)
-
-      refresh(getFn())
-      return { refresh = refresh }
     end
 
-    gfxWidgets.renderScale = makeGfxStepper(
-      "AnillaGfxScale",
-      -76,
-      "3D 渲染分辨率（UI 始终原生高清）",
-      0.50, 1.00, 0.05,
-      function(v) return string.format("%d%%", math.floor(v * 100 + 0.5)) end,
+    gfxWidgets.renderScale = makeTouchSlider(
+      tab2Pane, "AnillaGfxScale", 2, -42, 288, "3D 渲染分辨率",
+      0.50, 1.00, 0.05, fmtPct,
       function() return ANILLA_GFX_RENDER_SCALE end,
-      function(v) ANILLA_GFX_RENDER_SCALE = math.floor(v * 20 + 0.5) / 20 end
+      function(v) ANILLA_GFX_RENDER_SCALE = snap05(v) end,
+      onPerfSliderMoved
     )
-    gfxWidgets.farclip = makeGfxStepper(
-      "AnillaGfxFarclip",
-      -128,
-      "视野距离（码，越高越吃 GPU 与内存）",
-      200, 800, 50,
+    gfxWidgets.farclip = makeTouchSlider(
+      tab2Pane, "AnillaGfxFarclip", 314, -42, 288, "视野距离",
+      200, 800, 25,
       function(v) return string.format("%d 码", math.floor(v + 0.5)) end,
       function() return ANILLA_GFX_FARCLIP end,
-      function(v) ANILLA_GFX_FARCLIP = math.floor(v / 50 + 0.5) * 50 end
+      function(v) ANILLA_GFX_FARCLIP = math.floor(v / 25 + 0.5) * 25 end,
+      onPerfSliderMoved
     )
-    gfxWidgets.particle = makeGfxStepper(
-      "AnillaGfxParticle",
-      -180,
-      "粒子特效密度（法术 / 火焰 / 烟雾）",
-      0.2, 1.0, 0.1,
-      function(v) return string.format("%d%%", math.floor(v * 100 + 0.5)) end,
+    gfxWidgets.particle = makeTouchSlider(
+      tab2Pane, "AnillaGfxParticle", 2, -106, 288, "粒子特效密度",
+      0.2, 1.0, 0.1, fmtPct,
       function() return ANILLA_GFX_PARTICLE end,
-      function(v) ANILLA_GFX_PARTICLE = math.floor(v * 10 + 0.5) / 10 end
+      function(v) ANILLA_GFX_PARTICLE = math.floor(v * 10 + 0.5) / 10 end,
+      onPerfSliderMoved
+    )
+    gfxWidgets.fpsSlider = makeTouchSlider(
+      tab2Pane, "AnillaGfxFps", 314, -106, 288, "帧率上限",
+      0, 3, 1,
+      function(v)
+        local cap = idxToFpsCap(v)
+        return cap == 0 and "不限" or (cap .. " FPS")
+      end,
+      function() return fpsCapToIdx(ANILLA_GFX_FPS_CAP) end,
+      function(v) ANILLA_GFX_FPS_CAP = idxToFpsCap(v) end,
+      onPerfSliderMoved
     )
 
-    -- 2x3 触屏档位循环按钮区（手指好点，无需小下拉框）
-    local function makeCycleBtn(name, col, row, onClick)
-      local btn = CreateFrame("Button", name, dlg, "UIPanelButtonTemplate")
-      btn:SetWidth(150)
-      btn:SetHeight(28)
-      local x = (col - 2) * 158
-      local y = -238 - (row - 1) * 38
-      btn:SetPoint("TOP", dlg, "TOP", x, y)
+    -- 2×4 双行触屏开关格（每格上行柔和标题、下行亮金当前值）
+    local function makeTileToggle(name, col, row, titleText, onClick)
+      local btn = CreateFrame("Button", name, tab2Pane)
+      btn:SetWidth(143)
+      btn:SetHeight(46)
+      local x = 2 + (col - 1) * 152
+      local y = -180 - (row - 1) * 56
+      btn:SetPoint("TOPLEFT", tab2Pane, "TOPLEFT", x, y)
+      if btn.EnableMouse then btn:EnableMouse(true) end
+      if btn.SetBackdrop then
+        pcall(function()
+          btn:SetBackdrop({
+            bgFile = "Interface\\Tooltips\\UI-Tooltip-Background",
+            edgeFile = "Interface\\Tooltips\\UI-Tooltip-Border",
+            tile = true, tileSize = 16, edgeSize = 10,
+            insets = { left = 3, right = 3, top = 3, bottom = 3 },
+          })
+          btn:SetBackdropColor(0.08, 0.09, 0.13, 0.92)
+          btn:SetBackdropBorderColor(0.45, 0.38, 0.25, 0.85)
+        end)
+      end
+      local topFs = btn:CreateFontString(nil, "OVERLAY")
+      pcall(function() topFs:SetFont(fontPath, 11, fontFlags) end)
+      topFs:SetTextColor(0.76, 0.76, 0.78, 0.92)
+      topFs:SetPoint("TOP", btn, "TOP", 0, -7)
+      topFs:SetText(titleText)
+
+      local valFs = btn:CreateFontString(nil, "OVERLAY")
+      pcall(function() valFs:SetFont(fontPath, 12, fontFlags) end)
+      valFs:SetPoint("BOTTOM", btn, "BOTTOM", 0, 7)
+
       btn:SetScript("OnClick", function()
         onClick()
         refreshGraphicsDialog()
       end)
-      return btn
+      table.insert(gfxWidgets.chromeParts, btn)
+      return {
+        btn = btn,
+        setVal = function(text, hi)
+          valFs:SetText(text)
+          if hi then
+            valFs:SetTextColor(1.0, 0.86, 0.34, 1.0)
+            if btn.SetBackdropBorderColor then btn:SetBackdropBorderColor(0.78, 0.64, 0.34, 0.95) end
+          else
+            valFs:SetTextColor(0.88, 0.86, 0.80, 0.95)
+            if btn.SetBackdropBorderColor then btn:SetBackdropBorderColor(0.42, 0.36, 0.24, 0.82) end
+          end
+        end,
+      }
     end
 
-    gfxWidgets.fpsBtn = makeCycleBtn("AnillaGfxFpsBtn", 1, 1, function()
-      local cur = tonumber(ANILLA_GFX_FPS_CAP) or 60
-      if cur == 30 then ANILLA_GFX_FPS_CAP = 45
-      elseif cur == 45 then ANILLA_GFX_FPS_CAP = 60
-      elseif cur == 60 then ANILLA_GFX_FPS_CAP = 0
-      else ANILLA_GFX_FPS_CAP = 30 end
-    end)
-    gfxWidgets.clutterBtn = makeCycleBtn("AnillaGfxClutterBtn", 2, 1, function()
+    gfxWidgets.clutterBtn = makeTileToggle("AnillaGfxClutterBtn", 1, 1, "地表植被", function()
       ANILLA_GFX_CLUTTER = ((tonumber(ANILLA_GFX_CLUTTER) or 0) + 1) % 3
     end)
-    gfxWidgets.shadowBtn = makeCycleBtn("AnillaGfxShadowBtn", 3, 1, function()
+    gfxWidgets.shadowBtn = makeTileToggle("AnillaGfxShadowBtn", 2, 1, "动态阴影", function()
       ANILLA_GFX_SHADOW = ((tonumber(ANILLA_GFX_SHADOW) or 0) + 1) % 3
     end)
-    gfxWidgets.mipBtn = makeCycleBtn("AnillaGfxMipBtn", 1, 2, function()
+    gfxWidgets.mipBtn = makeTileToggle("AnillaGfxMipBtn", 3, 1, "贴图采样", function()
       ANILLA_GFX_BASE_MIP = ((tonumber(ANILLA_GFX_BASE_MIP) or 0) + 1) % 2
     end)
-    gfxWidgets.filterBtn = makeCycleBtn("AnillaGfxFilterBtn", 2, 2, function()
+    gfxWidgets.filterBtn = makeTileToggle("AnillaGfxFilterBtn", 4, 1, "贴图过滤", function()
       ANILLA_GFX_TEX_FILTER = ((tonumber(ANILLA_GFX_TEX_FILTER) or 0) + 1) % 4
     end)
-    gfxWidgets.texMaxBtn = makeCycleBtn("AnillaGfxTexMaxBtn", 3, 2, function()
+    gfxWidgets.texMaxBtn = makeTileToggle("AnillaGfxTexMaxBtn", 1, 2, "贴图上限*", function()
       local cur = tonumber(ANILLA_GFX_TEX_MAX_DIM) or 0
       if cur == 0 then ANILLA_GFX_TEX_MAX_DIM = 1024
       elseif cur == 1024 then ANILLA_GFX_TEX_MAX_DIM = 512
       elseif cur == 512 then ANILLA_GFX_TEX_MAX_DIM = 256
       else ANILLA_GFX_TEX_MAX_DIM = 0 end
     end)
-    gfxWidgets.glowBtn = makeCycleBtn("AnillaGfxGlowBtn", 1, 3, function()
+    gfxWidgets.glowBtn = makeTileToggle("AnillaGfxGlowBtn", 2, 2, "全屏辉光", function()
       ANILLA_GFX_GLOW = not ANILLA_GFX_GLOW
     end)
-    gfxWidgets.vsyncBtn = makeCycleBtn("AnillaGfxVsyncBtn", 2, 3, function()
+    gfxWidgets.vsyncBtn = makeTileToggle("AnillaGfxVsyncBtn", 3, 2, "垂直同步", function()
       ANILLA_GFX_VSYNC_MODE = ((tonumber(ANILLA_GFX_VSYNC_MODE) or 0) + 1) % 3
     end)
-    gfxWidgets.drsBtn = makeCycleBtn("AnillaGfxDrsBtn", 3, 3, function()
+    gfxWidgets.drsBtn = makeTileToggle("AnillaGfxDrsBtn", 4, 2, "动态稳帧", function()
       ANILLA_GFX_DRS = not ANILLA_GFX_DRS
     end)
 
+    -- 底部操作栏（左侧说明 + 右侧「只重置当前页」与「完成」）
     local hintFs = dlg:CreateFontString(nil, "OVERLAY")
     pcall(function() hintFs:SetFont(fontPath, 11, fontFlags) end)
-    hintFs:SetPoint("BOTTOM", dlg, "BOTTOM", 0, 56)
+    hintFs:SetPoint("BOTTOMLEFT", dlg, "BOTTOMLEFT", 22, 20)
     gfxWidgets.hintFs = hintFs
-
-    local resetBtn = CreateFrame("Button", "AnillaGfxResetBtn", dlg, "UIPanelButtonTemplate")
-    resetBtn:SetWidth(124)
-    resetBtn:SetHeight(26)
-    resetBtn:SetPoint("BOTTOMRIGHT", dlg, "BOTTOM", -12, 18)
-    resetBtn:SetText("恢复均衡默认")
-    resetBtn:SetScript("OnClick", function()
-      applyPreset(0.75, 350, 60, 0.7, 0, 0, 0, 0, 512, false, 0, false)
-    end)
+    table.insert(gfxWidgets.chromeParts, hintFs)
 
     local doneBtn = CreateFrame("Button", "AnillaGfxDoneBtn", dlg, "UIPanelButtonTemplate")
-    doneBtn:SetWidth(124)
+    doneBtn:SetWidth(94)
     doneBtn:SetHeight(26)
-    doneBtn:SetPoint("BOTTOMLEFT", dlg, "BOTTOM", 12, 18)
+    doneBtn:SetPoint("BOTTOMRIGHT", dlg, "BOTTOMRIGHT", -18, 14)
     doneBtn:SetText("完成")
     doneBtn:SetScript("OnClick", function()
+      ANILLA_GFX_PEEK_LOCKED = false
       dlg:Hide()
+    end)
+
+    local resetBtn = CreateFrame("Button", "AnillaGfxResetBtn", dlg, "UIPanelButtonTemplate")
+    resetBtn:SetWidth(112)
+    resetBtn:SetHeight(26)
+    resetBtn:SetPoint("RIGHT", doneBtn, "LEFT", -10, 0)
+    resetBtn:SetText("重置画面增强")
+    resetBtn:SetScript("OnClick", function()
+      if tonumber(ANILLA_GFX_ACTIVE_TAB) == 2 then
+        applyPerfPreset(0.75, 350, 60, 0.7, 0, 0, 0, 0, 512, false, 0, false)
+      else
+        applyEnhPreset(0)
+      end
+    end)
+    gfxWidgets.resetBtn = resetBtn
+
+    dlg:SetScript("OnHide", function()
+      ANILLA_GFX_PEEK_LOCKED = false
+      updateGfxPeekVisual(nil)
     end)
 
     refreshGraphicsDialog()
@@ -1547,7 +2215,7 @@ if not ANILLA_MOBILE_BOOTED then
     return dlg
   end
 
-  function ANILLA_SYNC_SETTINGS(sx, sy, slop, inv, perf, rs, fc, fps, pt, cl, sh, mip, fl, td, gl, vm, drs, bm, lx, ly, nlos)
+  function ANILLA_SYNC_SETTINGS(sx, sy, slop, inv, perf, rs, fc, fps, pt, cl, sh, mip, fl, td, gl, vm, drs, bm, lx, ly, nlos, ep, ew, ef, es, ewet, en, el, etm, evib)
     ANILLA_CAM_SENS_X = tonumber(sx) or 1.0
     ANILLA_CAM_SENS_Y = tonumber(sy) or 1.0
     ANILLA_CAM_SLOP = tonumber(slop) or 16
@@ -1574,6 +2242,15 @@ if not ANILLA_MOBILE_BOOTED then
     if lx ~= nil then ANILLA_LOOT_X = tonumber(lx) or 58 end
     if ly ~= nil then ANILLA_LOOT_Y = tonumber(ly) or -110 end
     if nlos ~= nil then ANILLA_NAMEPLATE_LOS = (nlos == 1 or nlos == true) end
+    if ep ~= nil then ANILLA_GFX_ENH_PRESET = tonumber(ep) or 0 end
+    if ew ~= nil then ANILLA_GFX_ENH_WATER = tonumber(ew) or 0.0 end
+    if ef ~= nil then ANILLA_GFX_ENH_FOG = tonumber(ef) or 0.0 end
+    if es ~= nil then ANILLA_GFX_ENH_SCATTER = tonumber(es) or 0.0 end
+    if ewet ~= nil then ANILLA_GFX_ENH_WET = tonumber(ewet) or 0.0 end
+    if en ~= nil then ANILLA_GFX_ENH_NIGHT = tonumber(en) or 0.0 end
+    if el ~= nil then ANILLA_GFX_ENH_LIGHTS = tonumber(el) or 0.0 end
+    if etm ~= nil then ANILLA_GFX_ENH_TONEMAP = tonumber(etm) or 0.0 end
+    if evib ~= nil then ANILLA_GFX_ENH_VIBRANCE = tonumber(evib) or 0.0 end
     refreshPerfUi()
     refreshCameraDialog()
     refreshGraphicsDialog()
@@ -3107,7 +3784,7 @@ if not ANILLA_MOBILE_BOOTED then
     end
 
     out[idx] = string.format(
-      "S|%.2f|%.2f|%d|%d|%d|%.2f|%.0f|%d|%.1f|%d|%d|%d|%d|%d|%d|%d|%d|%d|%.0f|%.0f|%d",
+      "S|%.2f|%.2f|%d|%d|%d|%.2f|%.0f|%d|%.1f|%d|%d|%d|%d|%d|%d|%d|%d|%d|%.0f|%.0f|%d|%d|%.2f|%.2f|%.2f|%.2f|%.2f|%.2f|%.2f|%.2f",
       tonumber(ANILLA_CAM_SENS_X) or 1.0,
       tonumber(ANILLA_CAM_SENS_Y) or 1.0,
       tonumber(ANILLA_CAM_SLOP) or 16,
@@ -3128,7 +3805,16 @@ if not ANILLA_MOBILE_BOOTED then
       (ANILLA_BAG_MERGE ~= false) and 1 or 0,
       tonumber(ANILLA_LOOT_X) or 58,
       tonumber(ANILLA_LOOT_Y) or -110,
-      (ANILLA_NAMEPLATE_LOS ~= false) and 1 or 0
+      (ANILLA_NAMEPLATE_LOS ~= false) and 1 or 0,
+      tonumber(ANILLA_GFX_ENH_PRESET) or 0,
+      tonumber(ANILLA_GFX_ENH_WATER) or 0.0,
+      tonumber(ANILLA_GFX_ENH_FOG) or 0.0,
+      tonumber(ANILLA_GFX_ENH_SCATTER) or 0.0,
+      tonumber(ANILLA_GFX_ENH_WET) or 0.0,
+      tonumber(ANILLA_GFX_ENH_NIGHT) or 0.0,
+      tonumber(ANILLA_GFX_ENH_LIGHTS) or 0.0,
+      tonumber(ANILLA_GFX_ENH_TONEMAP) or 0.0,
+      tonumber(ANILLA_GFX_ENH_VIBRANCE) or 0.0
     )
     idx = idx + 1
 
@@ -3770,7 +4456,7 @@ pub(crate) fn drive_mobile_hud_in_dispatch(world: &mut World) {
             .map(|s| s.settings)
         {
             let sync_lua = format!(
-                "if ANILLA_SYNC_SETTINGS then ANILLA_SYNC_SETTINGS({:.2},{:.2},{:.0},{},{},{:.2},{:.0},{},{:.1},{},{},{},{},{},{},{},{},{},{:.0},{:.0},{}) end",
+                "if ANILLA_SYNC_SETTINGS then ANILLA_SYNC_SETTINGS({:.2},{:.2},{:.0},{},{},{:.2},{:.0},{},{:.1},{},{},{},{},{},{},{},{},{},{:.0},{:.0},{},{},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2}) end",
                 settings.cam_sens_x,
                 settings.cam_sens_y,
                 settings.cam_slop_px,
@@ -3792,6 +4478,15 @@ pub(crate) fn drive_mobile_hud_in_dispatch(world: &mut World) {
                 settings.loot_x,
                 settings.loot_y,
                 u8::from(settings.nameplate_los),
+                settings.gfx_enh_preset,
+                settings.gfx_enh_water,
+                settings.gfx_enh_fog,
+                settings.gfx_enh_scatter,
+                settings.gfx_enh_wet,
+                settings.gfx_enh_night,
+                settings.gfx_enh_lights,
+                settings.gfx_enh_tonemap,
+                settings.gfx_enh_vibrance,
             );
             let _ = crate::ui_script::safe_world::lend(world, |s| s.run(&sync_lua));
         }
@@ -4282,8 +4977,14 @@ fn apply_mobile_graphics_settings(world: &mut World, s: MobileSettings) {
             clutter.density = target_clutter_density;
         }
     }
+    let next_enh = s.visual_enhancement();
+    if let Some(mut enh) = world.get_resource_mut::<benilla_world::lighting::VisualEnhancement>() {
+        if *enh != next_enh {
+            *enh = next_enh;
+        }
+    }
     info!(
-        "mobile_hud: applied graphics settings scale={:.2} farclip={:.0} maxFPS={} particle={:.1} clutter={} shadow={} baseMip={} filter={} texMaxDim={} glow={} vsyncMode={} drs={}",
+        "mobile_hud: applied graphics settings scale={:.2} farclip={:.0} maxFPS={} particle={:.1} clutter={} shadow={} baseMip={} filter={} texMaxDim={} glow={} vsyncMode={} drs={} enhPreset={} water={:.2} fog={:.2} scatter={:.2} wet={:.2} night={:.2} lights={:.2} tonemap={:.2} vibrance={:.2}",
         s.gfx_render_scale,
         s.gfx_farclip,
         s.gfx_fps_cap,
@@ -4296,6 +4997,15 @@ fn apply_mobile_graphics_settings(world: &mut World, s: MobileSettings) {
         s.gfx_glow,
         s.gfx_vsync_mode,
         s.gfx_drs,
+        s.gfx_enh_preset,
+        s.gfx_enh_water,
+        s.gfx_enh_fog,
+        s.gfx_enh_scatter,
+        s.gfx_enh_wet,
+        s.gfx_enh_night,
+        s.gfx_enh_lights,
+        s.gfx_enh_tonemap,
+        s.gfx_enh_vibrance,
     );
 }
 
@@ -4500,6 +5210,16 @@ fn parse_poll_payload(
                         loot_x: num().unwrap_or(cur.loot_x),
                         loot_y: num().unwrap_or(cur.loot_y),
                         nameplate_los: num().map_or(cur.nameplate_los, |v| v >= 0.5),
+                        gfx_enh_preset: num()
+                            .map_or(cur.gfx_enh_preset, |v| v.round().max(0.0) as u8),
+                        gfx_enh_water: num().unwrap_or(cur.gfx_enh_water),
+                        gfx_enh_fog: num().unwrap_or(cur.gfx_enh_fog),
+                        gfx_enh_scatter: num().unwrap_or(cur.gfx_enh_scatter),
+                        gfx_enh_wet: num().unwrap_or(cur.gfx_enh_wet),
+                        gfx_enh_night: num().unwrap_or(cur.gfx_enh_night),
+                        gfx_enh_lights: num().unwrap_or(cur.gfx_enh_lights),
+                        gfx_enh_tonemap: num().unwrap_or(cur.gfx_enh_tonemap),
+                        gfx_enh_vibrance: num().unwrap_or(cur.gfx_enh_vibrance),
                     }
                     .clamped();
                     if snap.settings_loaded && next != snap.settings {

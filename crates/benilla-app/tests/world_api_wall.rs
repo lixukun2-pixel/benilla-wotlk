@@ -123,6 +123,7 @@ const PUBLISHED: &[(&str, &str)] = &[
     ("lighting::CharacterAmbient", "record"),
     ("lighting::LightBlob", "record"),
     ("lighting::LightOverrides", "record"),
+    ("lighting::VisualEnhancement", "record"),
     ("lighting::WorldTime", "record"),
     ("lighting::WowLighting", "record"),
     ("mac_quit::MacQuitPlugin", "record"),

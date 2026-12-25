@@ -29,6 +29,12 @@ struct WowLight {
     wmo_fog_color: vec4<f32>,
     wmo_fog_params: vec4<f32>,
     point_count: vec4<f32>,
+    enh_flags: vec4<f32>,
+    enh_fog: vec4<f32>,
+    enh_celestial: vec4<f32>,
+    enh_sky_horizon: vec4<f32>,
+    enh_sky_zenith: vec4<f32>,
+    enh_celestial_tint: vec4<f32>,
     points: array<vec4<f32>, 512>,
     // lighting::prop_probes: 8192 slots of 7 rows; the buffer's later regions are not mirrored.
     prop_probes: array<vec4<f32>, 57344>,
@@ -174,8 +180,9 @@ fn vertex(v: GxVertex) -> GxVsOut {
     out.color = v.color;
     // Up to 3 nearest point lights, chosen from the placement origin. WMO surfaces take none,
     // as in the reference; interior props neither: the probe holds their group's MOLR lights.
+    // 阶段一开启逐像素多点光时，顶点阶段跳过点光，改由片元阶段统一处理（含室外 WMO 墙面）。
     var point_lit = vec3<f32>(0.0);
-    if ((v.word & (WORD_WMO | WORD_INTERIOR)) == 0u) {
+    if (wow_light.enh_flags.z <= 0.001 && (v.word & (WORD_WMO | WORD_INTERIOR)) == 0u) {
         point_lit = point_light_sum(world, v.normal, v.anchor);
     }
     out.lit_primary = gx_lit_primary(v.word, recs[v.word & 0xffffu], v.normal, point_lit, v.color);
@@ -320,6 +327,97 @@ fn fog_curve(span: vec2<f32>, rate: f32, eye_z: f32) -> f32 {
     return select(pow(linear, r), linear, r == 1.0);
 }
 
+// 阶段一逐像素多点光源（最多 8 盏近景有效灯，室外 WMO 墙面与静物共同受光）。
+fn point_light_pixel_sum(P: vec3<f32>, N: vec3<f32>) -> vec3<f32> {
+    let near_n = min(u32(wow_light.enh_celestial.w), 32u);
+    var sum = vec3<f32>(0.0);
+    var hit = 0u;
+    for (var i = 0u; i < near_n; i = i + 1u) {
+        let pos_range = wow_light.points[2u * i];
+        let to_light = pos_range.xyz - P;
+        let d2 = dot(to_light, to_light);
+        let r = max(pos_range.w, 12.0);
+        if (d2 >= r * r) {
+            continue;
+        }
+        let d = sqrt(max(d2, 1e-4));
+        let win = max(1.0 - d2 / (r * r), 0.0);
+        let atten = (win * win) / (0.65 * d + 0.035 * d2 + 0.15);
+        let nl = max(dot(N, to_light / d), 0.0);
+        if (nl > 0.0) {
+            sum += wow_light.points[2u * i + 1u].rgb * (atten * nl);
+            hit = hit + 1u;
+            if (hit >= 8u) {
+                break;
+            }
+        }
+    }
+    return sum;
+}
+
+// 阶段一雨天湿润表面（仅室外建筑/屋顶/石阶/地物；室内与底面保持干燥）。
+fn apply_wet_static(rgb: vec3<f32>, P: vec3<f32>, N: vec3<f32>, eye_z: f32) -> vec3<f32> {
+    let wet = wow_light.enh_flags.w;
+    if (wet <= 0.01 || eye_z >= 95.0) {
+        return rgb;
+    }
+    let dist_fade = 1.0 - smoothstep(60.0, 95.0, eye_z);
+    let up = select(
+        0.12 * smoothstep(-0.05, 0.35, N.y),
+        mix(0.12, 1.0, smoothstep(0.35, 0.85, N.y)),
+        N.y > 0.35,
+    );
+    let w_eff = wet * dist_fade * up;
+    if (w_eff <= 0.005) {
+        return rgb;
+    }
+    var out_rgb = rgb * mix(1.0, 0.76, w_eff);
+    let V = normalize(view.world_position.xyz - P);
+    let ndotv = clamp(dot(N, V), 0.0, 1.0);
+    let fresnel = pow(1.0 - ndotv, 4.0);
+    out_rgb += wow_light.enh_sky_zenith.rgb * (fresnel * 0.22 * w_eff);
+    if (wow_light.enh_celestial.y > 0.03) {
+        let L = normalize(wow_light.enh_celestial.xyz);
+        let H = normalize(L + V);
+        let spec = pow(max(dot(N, H), 0.0), 44.0);
+        out_rgb += wow_light.enh_celestial_tint.rgb * (spec * 0.26 * w_eff);
+    }
+    return clamp(out_rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+// 阶段一解析高度雾与天体前向散射（仅室外场景雾调用，高度雾与散射各自独立可调）。
+fn apply_atmo_fog_gx(rgb: vec3<f32>, P: vec3<f32>, base_fog: vec3<f32>, base_factor: f32) -> vec3<f32> {
+    if (wow_light.enh_flags.y <= 0.001) {
+        return mix(base_fog, rgb, base_factor);
+    }
+    let to_pos = P - view.world_position.xyz;
+    let dist = length(to_pos);
+    var factor = base_factor;
+    if (wow_light.enh_fog.x > 0.00001) {
+        let h_falloff = wow_light.enh_fog.y;
+        let h0 = clamp(view.world_position.y - wow_light.enh_fog.z, -40.0, 120.0);
+        let kd = h_falloff * to_pos.y;
+        let base_exp = exp(-h_falloff * h0);
+        let safe_kd = select(kd, 1.0, abs(kd) < 1e-3);
+        let height_int = select(
+            base_exp * (1.0 - exp(-clamp(kd, -20.0, 20.0))) / safe_kd,
+            base_exp,
+            abs(kd) < 1e-3,
+        );
+        let near_gate = smoothstep(18.0, 65.0, dist);
+        let h_fog = clamp(1.0 - exp(-wow_light.enh_fog.x * dist * height_int), 0.0, 0.68) * near_gate;
+        factor = factor * (1.0 - h_fog);
+    }
+    var fog_rgb = base_fog;
+    if (wow_light.enh_fog.w > 0.001) {
+        let v_dir = to_pos / max(dist, 1e-4);
+        let cos_t = max(dot(v_dir, wow_light.enh_celestial.xyz), 0.0);
+        let mie = pow(cos_t, 6.0) * wow_light.enh_fog.w;
+        fog_rgb = mix(fog_rgb, wow_light.enh_celestial_tint.rgb, clamp(mie, 0.0, 0.55));
+    }
+    return mix(fog_rgb, rgb, factor);
+}
+
 @fragment
 fn fragment(in: GxVsOut) -> @location(0) vec4<f32> {
     let eye_z = in.world_position.w;
@@ -448,29 +546,66 @@ fn fragment(in: GxVsOut) -> @location(0) vec4<f32> {
             shade_k = wow_shadow::shadow_scale(wow_shadow::grazing_fade(shadow, n_lit));
             rgb = rgb * shade_k;
         }
+        // 阶段一增强：室外静物与室外 WMO 墙面逐像素多点光 + 雨天湿润表面。
+        if ((in.word & WORD_INTERIOR) == 0u) {
+            if (wow_light.enh_flags.z > 0.001 && eye_z < 75.0) {
+                let px_pts = point_light_pixel_sum(in.world_position.xyz, n_lit);
+                let add_lit = base.rgb * px_pts;
+                rgb = clamp(rgb + add_lit, vec3<f32>(0.0), vec3<f32>(1.0));
+                if (two_pass) {
+                    pass_lit = clamp(pass_lit + add_lit, vec3<f32>(0.0), vec3<f32>(1.0));
+                }
+            }
+            if (wow_light.enh_flags.w > 0.01) {
+                rgb = apply_wet_static(rgb, in.world_position.xyz, n_lit, eye_z);
+                if (two_pass) {
+                    pass_lit = apply_wet_static(pass_lit, in.world_position.xyz, n_lit, eye_z);
+                }
+            }
+        }
     }
     // Planar eye-Z fog; other fog modes belong to blends never admitted here. The interior triple
     // keys on the per-frame record bit, not `WORD_INTERIOR`: the client sets it per group under
     //.
+    let is_room_fog = (rec.w & 16384u) != 0u;
     var fog_color = wow_light.fog_color;
     var fog_span = wow_light.fog_params.xy;
     var fog_rate = wow_light.point_count.z;
-    if ((rec.w & 16384u) != 0u) {
+    if (is_room_fog) {
         fog_color = wow_light.wmo_fog_color;
         fog_span = wow_light.wmo_fog_params.xy;
         fog_rate = wow_light.point_count.w;
     }
     if (fog_color.w > 0.5 && (in.word & WORD_FOG_OFF) == 0u) {
         let factor = fog_curve(fog_span, fog_rate, eye_z);
-        rgb = mix(fog_color.xyz, rgb, factor);
+        if (is_room_fog) {
+            rgb = mix(fog_color.xyz, rgb, factor);
+        } else {
+            rgb = apply_atmo_fog_gx(rgb, in.world_position.xyz, fog_color.xyz, factor);
+        }
         if (two_pass) {
             // The lit pass always takes the scene fog (mode 2), the ambient pass the item's.
             let lit_factor = fog_curve(wow_light.fog_params.xy, wow_light.point_count.z, eye_z);
-            rgb = mix(
-                mix(fog_color.xyz, pass_amb * shade_k, factor),
-                mix(wow_light.fog_color.xyz, pass_lit * shade_k, lit_factor),
-                trans_w,
-            );
+            if (wow_light.enh_flags.y > 0.001) {
+                let fogged_amb = select(
+                    apply_atmo_fog_gx(pass_amb * shade_k, in.world_position.xyz, fog_color.xyz, factor),
+                    mix(fog_color.xyz, pass_amb * shade_k, factor),
+                    is_room_fog,
+                );
+                let fogged_lit = apply_atmo_fog_gx(
+                    pass_lit * shade_k,
+                    in.world_position.xyz,
+                    wow_light.fog_color.xyz,
+                    lit_factor,
+                );
+                rgb = mix(fogged_amb, fogged_lit, trans_w);
+            } else {
+                rgb = mix(
+                    mix(fog_color.xyz, pass_amb * shade_k, factor),
+                    mix(wow_light.fog_color.xyz, pass_lit * shade_k, lit_factor),
+                    trans_w,
+                );
+            }
         }
     }
     // Gamma-space output; alpha pinned 1.0, every draw here is opaque.

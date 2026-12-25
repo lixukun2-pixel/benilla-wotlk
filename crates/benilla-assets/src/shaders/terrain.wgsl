@@ -61,8 +61,14 @@ struct WowLight {
     // Terrain Texture Low, the half-size alpha and shadow maps (`global_light::build_light_data`).
     terrain_opts: vec4<f32>,
     // The dynamic point-light table (`global_light::build_light_data`): row 20 `.x` = live count,
-    // then two rows per light, `[pos.xyz, range]` and `[rgb, 0]`.
+    // rows 21-26 阶段一画质增强参数（原版模式全 0），then two rows per light.
     point_count: vec4<f32>,
+    enh_flags: vec4<f32>,
+    enh_fog: vec4<f32>,
+    enh_celestial: vec4<f32>,
+    enh_sky_horizon: vec4<f32>,
+    enh_sky_zenith: vec4<f32>,
+    enh_celestial_tint: vec4<f32>,
     points: array<vec4<f32>, 512>,
 };
 @group(#{MATERIAL_BIND_GROUP}) @binding(90) var<storage, read> wow_light: WowLight;
@@ -81,6 +87,8 @@ struct TerrainVsOut {
     @location(6) primary: vec3<f32>,
     // A reflection base layer's cube lookup, generated per vertex as the reference's texgen is.
     @location(7) env_dir: vec3<f32>,
+    // 世界空间法线（供阶段一逐像素点光源与雨天湿润表面使用）。
+    @location(8) world_normal: vec3<f32>,
 }
 
 // Terrain's point-light candidacy half-width (yd): `w + 10`, `w` being the chunk's bounding-sphere
@@ -216,6 +224,7 @@ fn vertex(in: TerrainVertex) -> TerrainVsOut {
     // Sun specular per vertex: white material, row-9 colour, shininess `light_spec.w` (20), local
     // viewer; clamped here, then Gouraud-interpolated.
     let n = normalize(world_normal);
+    out.world_normal = n;
     out.env_dir = env_cube_dir(out.world_position.xyz, n, in.uv);
     let l = -normalize(wow_light.light_sun.xyz); // to-light (the sun travels along +light_sun)
     let v = normalize(view.world_position.xyz - out.world_position.xyz); // to-eye (local viewer)
@@ -225,8 +234,12 @@ fn vertex(in: TerrainVertex) -> TerrainVsOut {
 
     // The whole diffuse sum on the MCNR normal, clamped per vertex: ambient, sun N·L, and the
     // chunk's three nearest point lights with their over-gamut colours raw.
+    // 阶段一开启逐像素多点光时，顶点阶段跳过点光以避免重复叠加。
     let ndotl = max(dot(n, l), 0.0);
-    let points = point_light_sum(out.world_position.xyz, n, mcnk_cell_anchor(out.world_position.xyz));
+    var points = vec3<f32>(0.0);
+    if (wow_light.enh_flags.z <= 0.001) {
+        points = point_light_sum(out.world_position.xyz, n, mcnk_cell_anchor(out.world_position.xyz));
+    }
     out.primary = clamp(
         wow_light.light_ambient.rgb + wow_light.light_diffuse.rgb * ndotl + points,
         vec3<f32>(0.0),
@@ -247,6 +260,85 @@ fn fog_curve(span: vec2<f32>, rate: f32, eye_z: f32) -> f32 {
     let linear = clamp((span.y - eye_z) / max(span.y - span.x, 0.001), 0.0, 1.0);
     let r = select(1.0, rate, rate > 0.0);
     return select(pow(linear, r), linear, r == 1.0);
+}
+
+// 阶段一逐像素多点光源（最多 8 盏近景有效灯，平滑边界软截止衰减）。
+fn point_light_pixel_sum(P: vec3<f32>, N: vec3<f32>) -> vec3<f32> {
+    let near_n = min(u32(wow_light.enh_celestial.w), 32u);
+    var sum = vec3<f32>(0.0);
+    var hit = 0u;
+    for (var i = 0u; i < near_n; i = i + 1u) {
+        let pos_range = wow_light.points[2u * i];
+        let to_light = pos_range.xyz - P;
+        let d2 = dot(to_light, to_light);
+        let r = max(pos_range.w, 12.0);
+        if (d2 >= r * r) {
+            continue;
+        }
+        let d = sqrt(max(d2, 1e-4));
+        let win = max(1.0 - d2 / (r * r), 0.0);
+        let atten = (win * win) / (0.65 * d + 0.035 * d2 + 0.15);
+        let nl = max(dot(N, to_light / d), 0.0);
+        if (nl > 0.0) {
+            sum += wow_light.points[2u * i + 1u].rgb * (atten * nl);
+            hit = hit + 1u;
+            if (hit >= 8u) {
+                break;
+            }
+        }
+    }
+    return sum;
+}
+
+// 阶段一雨天湿润表面：朝上与程序化水洼吸湿变暗 + 天空菲涅尔微反射 + 日月与近光湿润高光。
+fn apply_wet_terrain(rgb: vec3<f32>, P: vec3<f32>, N: vec3<f32>, eye_z: f32) -> vec3<f32> {
+    let wet = wow_light.enh_flags.w;
+    if (wet <= 0.01 || eye_z >= 95.0) {
+        return rgb;
+    }
+    let dist_fade = 1.0 - smoothstep(60.0, 95.0, eye_z);
+    let up = smoothstep(0.35, 0.85, N.y);
+    let w_eff = wet * dist_fade * mix(0.12, 1.0, up);
+    if (w_eff <= 0.005) {
+        return rgb;
+    }
+    // 两层低频世界坐标正弦模拟自然不均匀水洼斑块，避免整体像涂油。
+    let puddle_raw = 0.5
+        + 0.30 * sin(P.x * 0.23 + sin(P.z * 0.19))
+        + 0.20 * cos(P.z * 0.31 - P.x * 0.17);
+    let puddle = smoothstep(0.25, 0.85, puddle_raw) * up;
+    var out_rgb = rgb * mix(1.0, 0.72, w_eff * mix(0.55, 1.0, puddle));
+
+    let V = normalize(view.world_position.xyz - P);
+    let ndotv = clamp(dot(N, V), 0.0, 1.0);
+    let fresnel = pow(1.0 - ndotv, 4.0);
+    // 湿润天空微反射（水洼处更明显）。
+    out_rgb += wow_light.enh_sky_zenith.rgb * (fresnel * 0.26 * w_eff * mix(0.35, 1.0, puddle));
+    // 天体湿润高光。
+    if (wow_light.enh_celestial.y > 0.03) {
+        let L = normalize(wow_light.enh_celestial.xyz);
+        let H = normalize(L + V);
+        let spec = pow(max(dot(N, H), 0.0), 48.0);
+        out_rgb += wow_light.enh_celestial_tint.rgb * (spec * 0.32 * w_eff * mix(0.35, 1.0, puddle));
+    }
+    // 近距火把/路灯在湿石板路上的暖色水光倒影（仅 45 码内取前 4 盏近灯，零压力）。
+    if (eye_z < 45.0) {
+        let near_n = min(u32(wow_light.enh_celestial.w), 4u);
+        for (var i = 0u; i < near_n; i = i + 1u) {
+            let pos_range = wow_light.points[2u * i];
+            let to_l = pos_range.xyz - P;
+            let d2 = dot(to_l, to_l);
+            if (d2 >= 26.0 * 26.0) {
+                continue;
+            }
+            let d = sqrt(max(d2, 1e-4));
+            let H = normalize(to_l / d + V);
+            let spec = pow(max(dot(N, H), 0.0), 40.0);
+            let win = max(1.0 - d2 / (26.0 * 26.0), 0.0);
+            out_rgb += wow_light.points[2u * i + 1u].rgb * (spec * win * win * 0.42 * w_eff * mix(0.4, 1.0, puddle));
+        }
+    }
+    return clamp(out_rgb, vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
 @fragment
@@ -351,16 +443,48 @@ fn fragment(in: TerrainVsOut) -> @location(0) vec4<f32> {
     // The `terrainp_s.bls` combine, then an LDR clamp:
     //   diffuse  = tex · primary · (0.3·shadow + 0.7)   (a flat −30% in shadow, no tint)
     //   specular = sheen · mask · shadow                 (none in shadow)
-    let diffuse_term = color * primary * (0.3 * shadow_lit + 0.7);
+    var diffuse_term = color * primary * (0.3 * shadow_lit + 0.7);
+    let n_px = normalize(in.world_normal);
+    if (wow_light.enh_flags.z > 0.001 && eye_z < 75.0) {
+        let px_pts = point_light_pixel_sum(in.world_position.xyz, n_px);
+        diffuse_term += color * px_pts;
+    }
     // Terrain Highlights off draws no sheen (the map's specular flag, `0x7bd8a0`).
     let spec_term = in.specular * specmask * shadow_lit * wow_light.terrain_opts.z;
     var tuned = clamp(diffuse_term + spec_term, vec3<f32>(0.0), vec3<f32>(1.0));
+    tuned = apply_wet_terrain(tuned, in.world_position.xyz, n_px, eye_z);
 
     // Gamma-space fog on planar eye-Z, as the reference computes `fogcoord`, not radial distance,
     // through its curve ([`fog_curve`]).
     if (wow_light.fog_color.w > 0.5) {
-        let factor = fog_curve(wow_light.fog_params.xy, wow_light.point_count.z, eye_z);
-        tuned = mix(wow_light.fog_color.xyz, tuned, factor);
+        var factor = fog_curve(wow_light.fog_params.xy, wow_light.point_count.z, eye_z);
+        var fog_rgb = wow_light.fog_color.xyz;
+        if (wow_light.enh_flags.y > 0.001) {
+            let to_pos = in.world_position.xyz - view.world_position.xyz;
+            let dist = length(to_pos);
+            if (wow_light.enh_fog.x > 0.00001) {
+                let h_falloff = wow_light.enh_fog.y;
+                let h0 = clamp(view.world_position.y - wow_light.enh_fog.z, -40.0, 120.0);
+                let kd = h_falloff * to_pos.y;
+                let base_exp = exp(-h_falloff * h0);
+                let safe_kd = select(kd, 1.0, abs(kd) < 1e-3);
+                let height_int = select(
+                    base_exp * (1.0 - exp(-clamp(kd, -20.0, 20.0))) / safe_kd,
+                    base_exp,
+                    abs(kd) < 1e-3,
+                );
+                let near_gate = smoothstep(18.0, 65.0, dist);
+                let h_fog = clamp(1.0 - exp(-wow_light.enh_fog.x * dist * height_int), 0.0, 0.68) * near_gate;
+                factor = factor * (1.0 - h_fog);
+            }
+            if (wow_light.enh_fog.w > 0.001) {
+                let v_dir = to_pos / max(dist, 1e-4);
+                let cos_t = max(dot(v_dir, wow_light.enh_celestial.xyz), 0.0);
+                let mie = pow(cos_t, 6.0) * wow_light.enh_fog.w;
+                fog_rgb = mix(fog_rgb, wow_light.enh_celestial_tint.rgb, clamp(mie, 0.0, 0.55));
+            }
+        }
+        tuned = mix(fog_rgb, tuned, factor);
     }
 
     // Raw gamma out: the framebuffer holds gamma bytes and blends in gamma like the reference's;

@@ -952,6 +952,30 @@ fn blur_read(uniform: &[f32; 8]) -> bool {
     uniform[0] != 0.0 || uniform[2] != 0.0
 }
 
+/// 将阶段一电影级色调映射与独立鲜活度写入 `FfxCombine` 的空闲槽位（`wave.z` = tonemap，
+/// `wave.w` = vibrance）。仅作用于 `FfxState::Player` 与 `FfxState::Glue` 3D 世界底图；
+/// `FfxState::None`（头像烘培、试衣间与 UI 模型控件）强制清零，且所有 2D FrameXML/HUD 在底图之上绘制。
+fn apply_tonemap_uniform(uniform: &mut [f32; 8], state: FfxState, tonemap: f32, vibrance: f32) {
+    if matches!(state, FfxState::None) {
+        return;
+    }
+    let tm = if tonemap.is_finite() {
+        tonemap.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let vib = if vibrance.is_finite() {
+        vibrance.clamp(0.0, 1.0) * 0.35
+    } else {
+        0.0
+    };
+    if tm > 0.001 || vib > 0.001 {
+        uniform[3] = 1.0; // 自动开启 8-bit 屏幕防色带抖动
+        uniform[6] = tm;
+        uniform[7] = vib;
+    }
+}
+
 /// One view's combine uniform and whether its underwater entry is armed, for both combine nodes.
 fn live_combine(world: &World, glow: &FfxGlow) -> ([f32; 8], bool) {
     let switches = *world.resource::<FfxSwitches>();
@@ -961,13 +985,16 @@ fn live_combine(world: &World, glow: &FfxGlow) -> ([f32; 8], bool) {
         world.resource::<FfxHazeMix>().0,
     )
     .switched(switches);
-    let uniform = combine_uniform(
+    let mut uniform = combine_uniform(
         world.resource::<FfxGlowGain>().0,
         player,
         FfxPassState::glue(world.resource::<GlueFfx>().death()).switched(switches),
         glow,
         wave,
     );
+    if let Some(enh) = world.get_resource::<crate::lighting::VisualEnhancement>() {
+        apply_tonemap_uniform(&mut uniform, glow.state, enh.tonemap, enh.vibrance);
+    }
     (uniform, wave_armed(glow.state, wave, player))
 }
 
@@ -1715,6 +1742,31 @@ mod tests {
         assert_eq!(
             inline_preprocess_plan(false, true),
             InlinePreprocessPlan::Missing
+        );
+    }
+
+    #[test]
+    fn tonemap_uniform_targets_world_only_and_never_ui_panes() {
+        let mut world_u = [0.0; 8];
+        apply_tonemap_uniform(&mut world_u, FfxState::Player, 0.8, 0.5);
+        assert_eq!(world_u[3], 1.0, "dither arms with tonemap");
+        assert!((world_u[6] - 0.8).abs() < 1e-6);
+        assert!((world_u[7] - 0.175).abs() < 1e-6);
+        assert!(
+            !blur_read(&world_u),
+            "tonemap never forces the 3 glow blur passes"
+        );
+
+        let mut vib_only = [0.0; 8];
+        apply_tonemap_uniform(&mut vib_only, FfxState::Player, 0.0, 0.6);
+        assert_eq!(vib_only[6], 0.0);
+        assert!((vib_only[7] - 0.21).abs() < 1e-6);
+
+        let mut pane_u = [0.0; 8];
+        apply_tonemap_uniform(&mut pane_u, FfxState::None, 1.0, 1.0);
+        assert_eq!(
+            pane_u, [0.0; 8],
+            "portrait and UI model panes stay untouched"
         );
     }
 }
