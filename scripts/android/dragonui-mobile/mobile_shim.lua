@@ -111,6 +111,10 @@ local function applyMobileDefaults(profile)
     if type(profile.map) == "table" then
         profile.map.override = false
     end
+    -- 统一由 DRWOW 移动端唯一龙头插件抽屉接管小地图按钮，关闭 DragonUI 自带收集器防重复龙头与后台轮询
+    if type(profile.minimap) == "table" then
+        profile.minimap.collector_enabled = false
+    end
 end
 
 if addon.defaults and addon.defaults.profile then

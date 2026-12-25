@@ -21,6 +21,7 @@ Core.MOD_ALT = 16
 --------------------------------------------------------------------------------
 Core.Prefs = {
   drawerView = "grid", -- "grid" | "list"
+  drawerAngle = 205, -- 龙头收纳钮吸附在小地图边框上的角度（0..360，205° 位于 8 点钟左下圆环）
   autoCloseDrawer = true,
   combatExitLayout = true,
   longPressBubble = true,
@@ -42,6 +43,7 @@ function _G.ANILLA_EXPORT_ADDON_PREFS()
   local p = Core.Prefs
   local lines = {
     "drawer_view=" .. (p.drawerView == "list" and "list" or "grid"),
+    string.format("drawer_angle=%.1f", tonumber(p.drawerAngle) or 205),
     "auto_close_drawer=" .. (p.autoCloseDrawer and "1" or "0"),
     "combat_exit_layout=" .. (p.combatExitLayout and "1" or "0"),
     "long_press_bubble=" .. (p.longPressBubble and "1" or "0"),
@@ -81,6 +83,13 @@ function _G.ANILLA_SYNC_ADDON_PREFS(raw)
       v = trimStr(v)
       if k == "drawer_view" then
         p.drawerView = (v == "list") and "list" or "grid"
+      elseif k == "drawer_angle" then
+        local ang = tonumber(v)
+        if ang then
+          ang = ang % 360
+          if ang < 0 then ang = ang + 360 end
+          p.drawerAngle = ang
+        end
       elseif k == "auto_close_drawer" then
         p.autoCloseDrawer = (v ~= "0")
       elseif k == "combat_exit_layout" then
@@ -310,6 +319,27 @@ local BUILTIN_PROFILES = {
       { label = "打开副本掉落表", primary = true, button = "LeftButton", mod = 0 },
       { label = "打开掉落插件设置", button = "RightButton", mod = 0 },
       { label = "打开我的愿望单", button = "LeftButton", mod = 1 },
+    },
+  },
+  atlas = {
+    displayName = "Atlas",
+    subtitle = "副本地图浏览",
+    frames = { "AtlasFrame" },
+    openSettings = function() return Core.RunSlashCommand("/atlas options") end,
+    actions = {
+      { label = "打开副本地图", primary = true, button = "LeftButton", mod = 0 },
+      { label = "打开地图设置", button = "RightButton", mod = 0 },
+    },
+  },
+  questie = {
+    displayName = "Questie",
+    subtitle = "任务点位指引",
+    frames = {},
+    openSettings = function() return Core.RunSlashCommand("/questie") end,
+    actions = {
+      { label = "打开任务指引设置", primary = true, button = "LeftButton", mod = 0 },
+      { label = "开关地图任务标记", button = "RightButton", mod = 0 },
+      { label = "显示 / 隐藏任务追踪", button = "LeftButton", mod = 1 },
     },
   },
   omen = {
@@ -567,7 +597,9 @@ local function ensureContextBubble()
   f:SetBackdropBorderColor(0.78, 0.72, 0.62, 1)
 
   local title = f:CreateFontString(nil, "OVERLAY")
-  UI.SetFont(title, 15, "OUTLINE")
+  UI.SetFont(title, 16, "")
+  if title.SetShadowOffset then title:SetShadowOffset(1, -1) end
+  if title.SetShadowColor then title:SetShadowColor(0, 0, 0, 0.95) end
   title:SetTextColor(1.0, 0.84, 0.0)
   title:SetPoint("TOPLEFT", f, "TOPLEFT", 14, -12)
   title:SetPoint("TOPRIGHT", f, "TOPRIGHT", -42, -12)
@@ -881,7 +913,9 @@ local function ensureLayoutOverlay()
   bar:SetBackdropBorderColor(0.84, 0.75, 0.54, 1)
 
   local selText = bar:CreateFontString(nil, "OVERLAY")
-  UI.SetFont(selText, 14, "OUTLINE")
+  UI.SetFont(selText, 15, "")
+  if selText.SetShadowOffset then selText:SetShadowOffset(1, -1) end
+  if selText.SetShadowColor then selText:SetShadowColor(0, 0, 0, 0.95) end
   selText:SetTextColor(1.0, 0.85, 0.15)
   selText:SetPoint("LEFT", bar, "LEFT", 14, 0)
   selText:SetWidth(220)
@@ -896,7 +930,7 @@ local function ensureLayoutOverlay()
   snapBtn:SetPoint("LEFT", selText, "RIGHT", 8, 0)
   bar.snapBtn = snapBtn
 
-  local minusBtn = UI.CreateButton(bar, "−", 40, 34, function()
+  local minusBtn = UI.CreateButton(bar, "-", 40, 34, function()
     local cur = layoutTargets[layoutSelectedIdx]
     if not cur then return end
     cur.scale = math.max(0.60, math.floor((cur.scale - 0.05) * 20 + 0.5) / 20)
@@ -947,10 +981,12 @@ local function ensureLayoutOverlay()
   saveBtn:SetPoint("RIGHT", bar, "RIGHT", -12, 0)
 
   local hint = ov:CreateFontString(nil, "OVERLAY")
-  UI.SetFont(hint, 13, "OUTLINE")
+  UI.SetFont(hint, 14, "")
+  if hint.SetShadowOffset then hint:SetShadowOffset(1, -1) end
+  if hint.SetShadowColor then hint:SetShadowColor(0, 0, 0, 0.95) end
   hint:SetPoint("TOP", bar, "BOTTOM", 0, -6)
   hint:SetTextColor(0.92, 0.88, 0.78)
-  hint:SetText("单指直接拖动金色框体即可移动插件位置 · 点选后可用 − / + 调节大小")
+  hint:SetText("单指直接拖动金色框体即可移动插件位置 · 点选后可用 - / + 调节大小")
 
   layoutToolbar = bar
   ov:Hide()
@@ -981,7 +1017,9 @@ local function ensureLayoutHandle(idx)
   h:SetBackdrop(UI.BACKDROP_INSET)
 
   local lbl = h:CreateFontString(nil, "OVERLAY")
-  UI.SetFont(lbl, 13, "OUTLINE")
+  UI.SetFont(lbl, 15, "")
+  if lbl.SetShadowOffset then lbl:SetShadowOffset(1, -1) end
+  if lbl.SetShadowColor then lbl:SetShadowColor(0, 0, 0, 0.95) end
   lbl:SetPoint("CENTER", h, "CENTER", 0, 0)
   lbl:SetTextColor(1.0, 0.94, 0.75)
   h.label = lbl

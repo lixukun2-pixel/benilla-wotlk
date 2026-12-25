@@ -170,12 +170,14 @@ local function refreshSettingsTab()
       row = CreateFrame("Button", nil, sc)
       row:SetBackdrop(UI.BACKDROP_INSET)
       local nm = row:CreateFontString(nil, "OVERLAY")
-      UI.SetFont(nm, 14, "OUTLINE")
+      UI.SetFont(nm, 16, "")
+      if nm.SetShadowOffset then nm:SetShadowOffset(1, -1) end
+      if nm.SetShadowColor then nm:SetShadowColor(0, 0, 0, 0.92) end
       nm:SetPoint("LEFT", row, "LEFT", 10, 0)
       nm:SetJustifyH("LEFT")
       row.nameText = nm
       local tag = row:CreateFontString(nil, "OVERLAY")
-      UI.SetFont(tag, 11, "")
+      UI.SetFont(tag, 12, "")
       tag:SetPoint("RIGHT", row, "RIGHT", -8, 0)
       tag:SetTextColor(0.76, 0.70, 0.58)
       row.tagText = tag
@@ -210,8 +212,8 @@ local function refreshSettingsTab()
     hub.cfgDetailTitle:SetText(selItem.title)
     hub.cfgDetailTag:SetText("配置来源：" .. selItem.sourceTag)
     hub.cfgDetailDesc:SetText(
-      (selItem.desc ~= "" and selItem.desc or "该插件已接入 Android 手机端通用配置适配（自动居中防裁切、单指滑屏、步进滑条与软键盘避让）。")
-      .. "\n\n点击下方「打开插件设置」即可进入配置；如需调整该插件屏幕框体的位置与大小，点击「调整框体位置」直接单指拖放。"
+      (selItem.desc ~= "" and selItem.desc or "已接入 Android 手机端通用配置适配（自动居中、单指滑屏、滑条步进与软键盘避让）。")
+      .. "\n\n• 点击「打开插件设置」直接进入配置面板\n• 点击「调整框体位置」单指拖放该插件屏幕位置与大小"
     )
     hub.cfgOpenBtn:Enable()
     hub.cfgOpenBtn:SetScript("OnClick", function()
@@ -277,12 +279,14 @@ local function refreshManagerTab()
       row = CreateFrame("Frame", nil, sc)
       row:SetBackdrop(UI.BACKDROP_INSET)
       local nm = row:CreateFontString(nil, "OVERLAY")
-      UI.SetFont(nm, 14, "OUTLINE")
+      UI.SetFont(nm, 16, "")
+      if nm.SetShadowOffset then nm:SetShadowOffset(1, -1) end
+      if nm.SetShadowColor then nm:SetShadowColor(0, 0, 0, 0.92) end
       nm:SetPoint("TOPLEFT", row, "TOPLEFT", 10, -8)
       nm:SetJustifyH("LEFT")
       row.nameText = nm
       local sub = row:CreateFontString(nil, "OVERLAY")
-      UI.SetFont(sub, 11, "")
+      UI.SetFont(sub, 12, "")
       sub:SetPoint("BOTTOMLEFT", row, "BOTTOMLEFT", 10, 8)
       sub:SetJustifyH("LEFT")
       sub:SetTextColor(0.70, 0.66, 0.58)
@@ -387,7 +391,9 @@ local function refreshPrefsTab()
       row:SetBackdropColor(0.11, 0.10, 0.09, 0.94)
       row:SetBackdropBorderColor(0.42, 0.38, 0.33, 1)
       local nm = row:CreateFontString(nil, "OVERLAY")
-      UI.SetFont(nm, 13, "OUTLINE")
+      UI.SetFont(nm, 15, "")
+      if nm.SetShadowOffset then nm:SetShadowOffset(1, -1) end
+      if nm.SetShadowColor then nm:SetShadowColor(0, 0, 0, 0.92) end
       nm:SetPoint("LEFT", row, "LEFT", 10, 0)
       nm:SetJustifyH("LEFT")
       nm:SetTextColor(0.95, 0.90, 0.80)
@@ -494,9 +500,20 @@ local function ensureAddonHub()
   cfgSearch:SetBackdropColor(0.04, 0.038, 0.035, 0.98)
   cfgSearch:SetBackdropBorderColor(0.58, 0.52, 0.44, 1)
   if cfgSearch.SetTextInsets then pcall(cfgSearch.SetTextInsets, cfgSearch, 10, 10, 0, 0) end
-  UI.SetFont(cfgSearch, 14, "")
+  UI.SetFont(cfgSearch, 15, "")
   cfgSearch:SetTextColor(1, 1, 1)
-  cfgSearch:SetScript("OnTextChanged", function() refreshSettingsTab() end)
+  local cfgPh = cfgSearch:CreateFontString(nil, "OVERLAY")
+  UI.SetFont(cfgPh, 14, "")
+  cfgPh:SetPoint("LEFT", cfgSearch, "LEFT", 10, 0)
+  cfgPh:SetTextColor(0.56, 0.52, 0.46)
+  cfgPh:SetText("搜索插件名称...")
+  local function updateCfgPh()
+    local txt = cfgSearch:GetText() or ""
+    if txt == "" and not (cfgSearch.HasFocus and cfgSearch:HasFocus()) then cfgPh:Show() else cfgPh:Hide() end
+  end
+  cfgSearch:SetScript("OnEditFocusGained", function() cfgPh:Hide() end)
+  cfgSearch:SetScript("OnEditFocusLost", updateCfgPh)
+  cfgSearch:SetScript("OnTextChanged", function() updateCfgPh(); refreshSettingsTab() end)
   cfgSearch:SetScript("OnEscapePressed", function(self) self:ClearFocus() end)
   f.cfgSearch = cfgSearch
 
@@ -510,13 +527,15 @@ local function ensureAddonHub()
   rightBox:SetPoint("BOTTOMRIGHT", pSet, "BOTTOMRIGHT", 0, 0)
 
   local dTitle = rightBox:CreateFontString(nil, "OVERLAY")
-  UI.SetFont(dTitle, 20, "OUTLINE")
+  UI.SetFont(dTitle, 20, "")
+  if dTitle.SetShadowOffset then dTitle:SetShadowOffset(1, -1) end
+  if dTitle.SetShadowColor then dTitle:SetShadowColor(0, 0, 0, 0.95) end
   dTitle:SetTextColor(1.0, 0.85, 0.10)
   dTitle:SetPoint("TOPLEFT", rightBox, "TOPLEFT", 20, -20)
   f.cfgDetailTitle = dTitle
 
   local dTag = rightBox:CreateFontString(nil, "OVERLAY")
-  UI.SetFont(dTag, 13, "")
+  UI.SetFont(dTag, 14, "")
   dTag:SetTextColor(0.75, 0.70, 0.60)
   dTag:SetPoint("TOPLEFT", dTitle, "BOTTOMLEFT", 0, -6)
   f.cfgDetailTag = dTag
@@ -525,9 +544,11 @@ local function ensureAddonHub()
   UI.SetFont(dDesc, 15, "")
   dDesc:SetTextColor(0.92, 0.88, 0.80)
   dDesc:SetPoint("TOPLEFT", dTag, "BOTTOMLEFT", 0, -18)
-  dDesc:SetPoint("TOPRIGHT", rightBox, "TOPRIGHT", -20, -76)
+  dDesc:SetPoint("BOTTOMRIGHT", rightBox, "BOTTOMRIGHT", -20, 84)
   dDesc:SetJustifyH("LEFT")
+  if dDesc.SetJustifyV then dDesc:SetJustifyV("TOP") end
   dDesc:SetWordWrap(true)
+  if dDesc.SetNonSpaceWrap then dDesc:SetNonSpaceWrap(true) end
   f.cfgDetailDesc = dDesc
 
   local openBtn = UI.CreateButton(rightBox, "打开插件设置", 176, 46, nil, { fontSize = 15 })
@@ -576,9 +597,20 @@ local function ensureAddonHub()
   mgrSearch:SetBackdropColor(0.04, 0.038, 0.035, 0.98)
   mgrSearch:SetBackdropBorderColor(0.58, 0.52, 0.44, 1)
   if mgrSearch.SetTextInsets then pcall(mgrSearch.SetTextInsets, mgrSearch, 10, 10, 0, 0) end
-  UI.SetFont(mgrSearch, 14, "")
+  UI.SetFont(mgrSearch, 15, "")
   mgrSearch:SetTextColor(1, 1, 1)
-  mgrSearch:SetScript("OnTextChanged", function() refreshManagerTab() end)
+  local mgrPh = mgrSearch:CreateFontString(nil, "OVERLAY")
+  UI.SetFont(mgrPh, 14, "")
+  mgrPh:SetPoint("LEFT", mgrSearch, "LEFT", 10, 0)
+  mgrPh:SetTextColor(0.56, 0.52, 0.46)
+  mgrPh:SetText("搜索已装插件...")
+  local function updateMgrPh()
+    local txt = mgrSearch:GetText() or ""
+    if txt == "" and not (mgrSearch.HasFocus and mgrSearch:HasFocus()) then mgrPh:Show() else mgrPh:Hide() end
+  end
+  mgrSearch:SetScript("OnEditFocusGained", function() mgrPh:Hide() end)
+  mgrSearch:SetScript("OnEditFocusLost", updateMgrPh)
+  mgrSearch:SetScript("OnTextChanged", function() updateMgrPh(); refreshManagerTab() end)
   mgrSearch:SetScript("OnEscapePressed", function(self) self:ClearFocus() end)
   f.mgrSearch = mgrSearch
 
@@ -607,7 +639,9 @@ local function ensureAddonHub()
   prfLeft:SetPoint("BOTTOMRIGHT", pPrf, "BOTTOM", -5, 0)
 
   local plTitle = prfLeft:CreateFontString(nil, "OVERLAY")
-  UI.SetFont(plTitle, 15, "OUTLINE")
+  UI.SetFont(plTitle, 16, "")
+  if plTitle.SetShadowOffset then plTitle:SetShadowOffset(1, -1) end
+  if plTitle.SetShadowColor then plTitle:SetShadowColor(0, 0, 0, 0.95) end
   plTitle:SetTextColor(1.0, 0.85, 0.15)
   plTitle:SetPoint("TOPLEFT", prfLeft, "TOPLEFT", 12, -12)
   plTitle:SetText("小地图插件按钮收纳分配（实时生效）")
@@ -622,7 +656,9 @@ local function ensureAddonHub()
   prfRight:SetPoint("BOTTOMRIGHT", pPrf, "BOTTOMRIGHT", 0, 0)
 
   local prTitle = prfRight:CreateFontString(nil, "OVERLAY")
-  UI.SetFont(prTitle, 15, "OUTLINE")
+  UI.SetFont(prTitle, 16, "")
+  if prTitle.SetShadowOffset then prTitle:SetShadowOffset(1, -1) end
+  if prTitle.SetShadowColor then prTitle:SetShadowColor(0, 0, 0, 0.95) end
   prTitle:SetTextColor(1.0, 0.85, 0.15)
   prTitle:SetPoint("TOPLEFT", prfRight, "TOPLEFT", 14, -12)
   prTitle:SetText("纯手游交互偏好")
@@ -636,12 +672,14 @@ local function ensureAddonHub()
     row:SetBackdropColor(0.11, 0.10, 0.09, 0.94)
     row:SetBackdropBorderColor(0.42, 0.38, 0.33, 1)
     local t1 = row:CreateFontString(nil, "OVERLAY")
-    UI.SetFont(t1, 14, "OUTLINE")
+    UI.SetFont(t1, 15, "")
+    if t1.SetShadowOffset then t1:SetShadowOffset(1, -1) end
+    if t1.SetShadowColor then t1:SetShadowColor(0, 0, 0, 0.92) end
     t1:SetTextColor(0.96, 0.92, 0.82)
     t1:SetPoint("TOPLEFT", row, "TOPLEFT", 12, -8)
     t1:SetText(label)
     local t2 = row:CreateFontString(nil, "OVERLAY")
-    UI.SetFont(t2, 11, "")
+    UI.SetFont(t2, 12, "")
     t2:SetTextColor(0.68, 0.64, 0.56)
     t2:SetPoint("BOTTOMLEFT", row, "BOTTOMLEFT", 12, 8)
     t2:SetText(subText)
@@ -736,13 +774,20 @@ local function clampAceWindow(frame)
   if not frame or not frame.GetWidth then return end
   pcall(function()
     frame:SetClampedToScreen(true)
-    local maxW, maxH = UI.SafeSize(1200, 676)
+    local safeW, safeH = UI.SafeSize(1240, 688)
     local curW = frame:GetWidth() or 700
     local curH = frame:GetHeight() or 500
-    if curW > maxW then frame:SetWidth(maxW) end
-    if curH > maxH then frame:SetHeight(maxH) end
+    if curW < 200 then curW = 700 end
+    if curH < 200 then curH = 500 end
+    -- 等比将整个 AceGUI 配置窗放大以填满手机横屏安全区（上限 1.36x）：
+    -- 既同步放大左树/页签/勾选框/下拉框/滑条与文字热区，又 100% 保持原插件精巧布局零溢出、零重叠！
+    local fitScale = math.min(safeW / curW, safeH / curH)
+    local targetScale = math.max(0.85, math.min(1.36, fitScale))
+    if frame.SetScale then
+      frame:SetScale(targetScale)
+    end
     frame:ClearAllPoints()
-    frame:SetPoint("CENTER", UIParent, "CENTER", 0, 4)
+    frame:SetPoint("CENTER", UIParent, "CENTER", 0, 2)
   end)
 end
 
@@ -757,16 +802,18 @@ local function shiftParentForIme(widgetFrame, up)
   end
   if not root or not root.SetPoint then return end
   pcall(function()
+    local sc = (root.GetScale and root:GetScale()) or 1.0
+    if sc < 0.1 then sc = 1.0 end
     if up then
       if not root.__anillaImeShifted then
         root.__anillaImeShifted = true
         root:ClearAllPoints()
-        root:SetPoint("CENTER", UIParent, "CENTER", 0, 128)
+        root:SetPoint("CENTER", UIParent, "CENTER", 0, 112 / sc)
       end
     elseif root.__anillaImeShifted then
       root.__anillaImeShifted = nil
       root:ClearAllPoints()
-      root:SetPoint("CENTER", UIParent, "CENTER", 0, 4)
+      root:SetPoint("CENTER", UIParent, "CENTER", 0, 2)
     end
   end)
 end
@@ -776,45 +823,53 @@ local function enhanceAceWidget(widgetType, widget)
   widget.__anillaEnhanced = true
   local wf = widget.frame
 
-  if widgetType == "Frame" and wf then
+  if (widgetType == "Frame" or widgetType == "Window") and wf then
     activeAceFrames[wf] = true
     clampAceWindow(wf)
     if wf.HookScript then
       wf:HookScript("OnShow", function(self) clampAceWindow(self) end)
+      wf:HookScript("OnSizeChanged", function(self)
+        if not self.__anillaSizing then
+          self.__anillaSizing = true
+          clampAceWindow(self)
+          self.__anillaSizing = nil
+        end
+      end)
     end
     if widget.closebutton and widget.closebutton.SetHeight then
-      widget.closebutton:SetHeight(34)
+      widget.closebutton:SetHeight(28)
     end
   elseif (widgetType == "ScrollFrame" or widgetType == "TreeGroup") and wf then
+    -- 仅开启单指滚轮滑屏，严禁破坏性篡改 TreeGroup 单行高度（否则会导致左树底部 8 行溢穿出窗口）
     if widget.scrollframe and widget.scrollframe.EnableMouseWheel then
       widget.scrollframe:EnableMouseWheel(true)
     end
     if widget.treeframe and widget.treeframe.EnableMouseWheel then
       widget.treeframe:EnableMouseWheel(true)
     end
-    if widgetType == "TreeGroup" and type(widget.RefreshTree) == "function" then
-      local origRefresh = widget.RefreshTree
-      widget.RefreshTree = function(self, ...)
-        origRefresh(self, ...)
-        if type(self.buttons) == "table" then
-          for _, b in ipairs(self.buttons) do
-            if b and b.SetHeight and (b:GetHeight() or 0) < 28 then
-              b:SetHeight(28)
-            end
-          end
-        end
+    -- 手机无鼠标悬停：关闭 TreeGroup 冗余悬停提示框，避免点击后小黑条滞留盖住右侧页签（兼容对象池 OnAcquire 复用）
+    if widgetType == "TreeGroup" and type(widget.EnableButtonTooltips) == "function" then
+      pcall(widget.EnableButtonTooltips, widget, false)
+      local origEnableTT = widget.EnableButtonTooltips
+      widget.EnableButtonTooltips = function(self)
+        return origEnableTT(self, false)
       end
     end
-  elseif widgetType == "CheckBox" and wf then
-    if wf.SetHeight and (wf:GetHeight() or 0) < 32 then
-      wf:SetHeight(32)
-    end
-  elseif widgetType == "Slider" and widget.slider then
+  elseif widgetType == "Slider" and widget.slider and wf then
     local sl = widget.slider
-    if sl.SetHeight and (sl:GetHeight() or 0) < 22 then sl:SetHeight(22) end
-    -- 为 AceGUI 滑条两侧追加 − / + 触控微调键，彻底告别手指细拖难
+    -- 将滑条左右两端各内缩 24px，把 − / + 步进按钮精准放在滑条轨道正左/正右两侧，
+    -- 彻底避免盖住下方 lowtext / hightext 数值与 editbox！
+    local function layoutSliderTrack()
+      if widget.label then
+        sl:ClearAllPoints()
+        sl:SetPoint("TOP", widget.label, "BOTTOM", 0, -1)
+        sl:SetPoint("LEFT", wf, "LEFT", 24, 0)
+        sl:SetPoint("RIGHT", wf, "RIGHT", -24, 0)
+      end
+    end
+    layoutSliderTrack()
     local function stepSlider(dir)
-      if not sl.GetMinMaxValues or not sl.GetValue then return end
+      if widget.disabled or not sl.GetMinMaxValues or not sl.GetValue then return end
       local lo, hi = sl:GetMinMaxValues()
       local cur = sl:GetValue() or lo or 0
       local step = (sl.GetValueStep and sl:GetValueStep()) or 0
@@ -831,16 +886,17 @@ local function enhanceAceWidget(widgetType, widget)
         pcall(widget.Fire, widget, "OnMouseUp", nv)
       end
     end
-    if wf and not widget.__anillaSteppers then
+    if not widget.__anillaSteppers then
       widget.__anillaSteppers = true
-      local bM = UI.CreateButton(wf, "−", 28, 24, function() stepSlider(-1) end, { fontSize = 14 })
-      bM:SetPoint("BOTTOMLEFT", wf, "BOTTOMLEFT", 0, 0)
-      local bP = UI.CreateButton(wf, "+", 28, 24, function() stepSlider(1) end, { fontSize = 14 })
-      bP:SetPoint("BOTTOMRIGHT", wf, "BOTTOMRIGHT", 0, 0)
+      local bM = UI.CreateButton(wf, "-", 20, 18, function() stepSlider(-1) end, { fontSize = 13 })
+      bM:SetPoint("RIGHT", sl, "LEFT", -2, 0)
+      if bM.SetHitRectInsets then bM:SetHitRectInsets(-4, -2, -6, -6) end
+      local bP = UI.CreateButton(wf, "+", 20, 18, function() stepSlider(1) end, { fontSize = 13 })
+      bP:SetPoint("LEFT", sl, "RIGHT", 2, 0)
+      if bP.SetHitRectInsets then bP:SetHitRectInsets(-2, -4, -6, -6) end
     end
   elseif widgetType == "EditBox" and widget.editbox then
     local eb = widget.editbox
-    if eb.SetHeight and (eb:GetHeight() or 0) < 30 then eb:SetHeight(30) end
     if eb.HookScript then
       eb:HookScript("OnEditFocusGained", function(self) shiftParentForIme(self, true) end)
       eb:HookScript("OnEditFocusLost", function(self) shiftParentForIme(self, false) end)
@@ -849,10 +905,6 @@ local function enhanceAceWidget(widgetType, widget)
     wf:SetClampedToScreen(true)
     if widget.scrollFrame and widget.scrollFrame.EnableMouseWheel then
       widget.scrollFrame:EnableMouseWheel(true)
-    end
-  elseif widgetType == "Dropdown-Item-Toggle" or widgetType == "Dropdown-Item-Execute" then
-    if wf and wf.SetHeight and (wf:GetHeight() or 0) < 32 then
-      wf:SetHeight(32)
     end
   end
 end
