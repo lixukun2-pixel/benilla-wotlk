@@ -26,6 +26,15 @@ Core.Prefs = {
   combatExitLayout = true,
   longPressBubble = true,
   layoutSnap = true,
+  -- CleanBot 专精手游指挥条偏好（默认值按用户定案：聊天框右上 / 常驻5核含召唤 / 单人半透明状态球）
+  cbEnabled = true,
+  cbUseMobile = true,
+  cbDock = "chat", -- "chat" | "right" | "left" | "top" | "custom"
+  cbScale = 1.0,
+  cbCollapsed = false,
+  cbCustomX = 0,
+  cbCustomY = 0,
+  cbSlots = "attack,pull,summon,movement,passive",
   placement = {}, -- [key] = "drawer" | "minimap" | "hidden"
   frames = {}, -- [frameName] = { x = number, y = number, scale = number }
 }
@@ -48,6 +57,13 @@ function _G.ANILLA_EXPORT_ADDON_PREFS()
     "combat_exit_layout=" .. (p.combatExitLayout and "1" or "0"),
     "long_press_bubble=" .. (p.longPressBubble and "1" or "0"),
     "layout_snap=" .. (p.layoutSnap and "1" or "0"),
+    "cb_enabled=" .. (p.cbEnabled ~= false and "1" or "0"),
+    "cb_use_mobile=" .. (p.cbUseMobile ~= false and "1" or "0"),
+    "cb_dock=" .. tostring(p.cbDock or "chat"),
+    string.format("cb_scale=%.2f", tonumber(p.cbScale) or 1.0),
+    "cb_collapsed=" .. (p.cbCollapsed and "1" or "0"),
+    string.format("cb_custom=%.1f,%.1f", tonumber(p.cbCustomX) or 0, tonumber(p.cbCustomY) or 0),
+    "cb_slots=" .. tostring(p.cbSlots or "attack,pull,summon,movement,passive"),
   }
   local pkeys = {}
   for k in pairs(p.placement) do pkeys[#pkeys + 1] = k end
@@ -98,6 +114,28 @@ function _G.ANILLA_SYNC_ADDON_PREFS(raw)
         p.longPressBubble = (v ~= "0")
       elseif k == "layout_snap" then
         p.layoutSnap = (v ~= "0")
+      elseif k == "cb_enabled" then
+        p.cbEnabled = (v ~= "0")
+      elseif k == "cb_use_mobile" then
+        p.cbUseMobile = (v ~= "0")
+      elseif k == "cb_dock" then
+        if v == "chat" or v == "right" or v == "left" or v == "top" or v == "custom" then
+          p.cbDock = v
+        end
+      elseif k == "cb_scale" then
+        local sc = tonumber(v)
+        if sc then
+          if sc < 0.80 then sc = 0.80 elseif sc > 1.30 then sc = 1.30 end
+          p.cbScale = sc
+        end
+      elseif k == "cb_collapsed" then
+        p.cbCollapsed = (v == "1")
+      elseif k == "cb_custom" then
+        local xs, ys = string.match(v, "^([%-%.%d]+),([%-%.%d]+)$")
+        local x, y = tonumber(xs), tonumber(ys)
+        if x and y then p.cbCustomX, p.cbCustomY = x, y end
+      elseif k == "cb_slots" then
+        if v ~= "" then p.cbSlots = v end
       elseif string.sub(k, 1, 4) == "btn:" then
         local bkey = string.sub(k, 5)
         if bkey ~= "" and (v == "drawer" or v == "minimap" or v == "hidden") then
@@ -117,6 +155,9 @@ function _G.ANILLA_SYNC_ADDON_PREFS(raw)
   Core.ApplySavedFrameLayouts()
   if Core.RefreshDrawer then pcall(Core.RefreshDrawer) end
   if Core.RefreshHubPrefs then pcall(Core.RefreshHubPrefs) end
+  if _G.AnillaCleanBot and _G.AnillaCleanBot.SyncFromPrefs then
+    pcall(_G.AnillaCleanBot.SyncFromPrefs)
+  end
 end
 
 --------------------------------------------------------------------------------
@@ -340,6 +381,47 @@ local BUILTIN_PROFILES = {
       { label = "打开任务指引设置", primary = true, button = "LeftButton", mod = 0 },
       { label = "开关地图任务标记", button = "RightButton", mod = 0 },
       { label = "显示 / 隐藏任务追踪", button = "LeftButton", mod = 1 },
+    },
+  },
+  cleanbot = {
+    displayName = "CleanBot",
+    subtitle = "机器人指挥助手",
+    frames = { "CleanBotFrame" },
+    openSettings = function()
+      if _G.CleanBotNS and type(_G.CleanBotNS.CleanBot_Toggle) == "function" then
+        pcall(_G.CleanBotNS.CleanBot_Toggle)
+        return true
+      end
+      return Core.RunSlashCommand("/cleanbot")
+    end,
+    actions = {
+      { label = "打开 CleanBot 主面板", primary = true, custom = function()
+        if _G.CleanBotNS and type(_G.CleanBotNS.CleanBot_Toggle) == "function" then
+          pcall(_G.CleanBotNS.CleanBot_Toggle)
+        else
+          Core.RunSlashCommand("/cleanbot")
+        end
+      end },
+      { label = "打开战备与一键成团", custom = function()
+        if _G.AnillaCleanBot and _G.AnillaCleanBot.OpenReadiness then
+          _G.AnillaCleanBot.OpenReadiness()
+        end
+      end },
+      { label = "展开 / 折叠手游指挥条", custom = function()
+        if _G.AnillaCleanBot and _G.AnillaCleanBot.ToggleCollapsed then
+          _G.AnillaCleanBot.ToggleCollapsed()
+        end
+      end },
+      { label = "切换指挥条停靠位置", custom = function()
+        if _G.AnillaCleanBot and _G.AnillaCleanBot.CycleDock then
+          _G.AnillaCleanBot.CycleDock()
+        end
+      end },
+      { label = "显示 / 隐藏手游指挥条", custom = function()
+        if _G.AnillaCleanBot and _G.AnillaCleanBot.ToggleEnabled then
+          _G.AnillaCleanBot.ToggleEnabled()
+        end
+      end },
     },
   },
   omen = {

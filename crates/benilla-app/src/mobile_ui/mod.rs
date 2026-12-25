@@ -30,6 +30,8 @@ pub(crate) const MOBILE_UI_MODULES: &[(&str, &str)] = &[
     ("17_addons_core", include_str!("17_addons_core.lua")),
     ("18_addons_drawer", include_str!("18_addons_drawer.lua")),
     ("19_addons_settings", include_str!("19_addons_settings.lua")),
+    // 第三方插件专项手游化：CleanBot 机器人战术指挥条（聊天框右上 / 常驻5核含召唤 / 单人半透明状态球）
+    ("20_addon_cleanbot", include_str!("20_addon_cleanbot.lua")),
 ];
 
 /// 内嵌新版羊皮纸背景贴图在 `WorldAssets::generated_sprite` 中的永久缓存键。
