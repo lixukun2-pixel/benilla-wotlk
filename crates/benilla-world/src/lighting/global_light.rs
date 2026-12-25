@@ -35,11 +35,11 @@ use crate::world_map::CurrentMap;
 ///      interior-tagged content in place of 4-5 ·
 ///   20 point_count (x = live entries, y = the horizon's far plane, read by `wdl`, z = the scene
 ///      fog's rate, w = the interior fog's) ·
-///   21-26 阶段一画质增强参数（默认全 0 走原版路径）：
-///      21 enh_flags (`x`=活水, `y`=大气强度, `z`=逐像素多点光, `w`=平滑雨天湿润度) ·
+///   21-26 移动端画质增强参数（默认全 0 走原版路径）：
+///      21 enh_flags (`x`=清澈活水, `y`=大气强度, `z`=逐像素多点光, `w`=平滑雨天湿润度) ·
 ///      22 enh_fog (`x`=高度雾密度, `y`=高度衰减 k, `z`=平滑低谷基准高度, `w`=天体散射强度) ·
 ///      23 enh_celestial (`xyz`=当前主天体方向, `w`=85 yd 内近景光源数) ·
-///      24 enh_sky_horizon (`rgb`=地平线天色, `w`=深邃夜晚强度) ·
+///      24 enh_sky_horizon (`rgb`=地平线天色, `w`=水面写实倒影/折射强度) ·
 ///      25 enh_sky_zenith (`rgb`=高空天色, `w`=实时降雨涟漪强度) ·
 ///      26 enh_celestial_tint (`rgb`=天体散射与波光色, `w`=截断动画时钟秒) ·
 ///   27+ the point-light table, two rows per light,
@@ -482,7 +482,7 @@ fn build_light_data(
             0.5 * (l.sky[1][1] + l.sky[2][1]) * sky_dim,
             0.5 * (l.sky[1][2] + l.sky[2][2]) * sky_dim,
         ];
-        let anim_clock = if enh.water > 0.001 || pixel_lights_on {
+        let anim_clock = if enh.water > 0.001 || enh.water_reflection > 0.001 || pixel_lights_on {
             time_sec
         } else {
             0.0
@@ -496,7 +496,7 @@ fn build_light_data(
         ];
         fresh.rows[22] = [h_density, h_falloff, h_base_y, scatter_strength];
         fresh.rows[23] = [cel_dir.x, cel_dir.y, cel_dir.z, near_point_count as f32];
-        fresh.rows[24] = [sky_hor[0], sky_hor[1], sky_hor[2], enh.night_darken];
+        fresh.rows[24] = [sky_hor[0], sky_hor[1], sky_hor[2], enh.water_reflection];
         fresh.rows[25] = [sky_zen[0], sky_zen[1], sky_zen[2], rain_dens];
         fresh.rows[26] = [cel_tint[0], cel_tint[1], cel_tint[2], anim_clock];
     } else {

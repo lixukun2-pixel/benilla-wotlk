@@ -33,6 +33,7 @@ mod drift;
 mod query;
 #[cfg(test)]
 mod real_data;
+mod snapshot;
 mod spatial;
 mod surface;
 
@@ -42,6 +43,7 @@ pub use query::{
     EyeLiquid, FoamPatch, LiquidClaim, LiquidHit, LiquidSource, RoomPlacements, SubmergedEye,
     Underwater, WaterChunkInfo, WmoPool,
 };
+pub(crate) use snapshot::water_split_index;
 pub(crate) use spatial::{maintain_water_index, WaterIndex};
 pub(crate) use surface::{
     spawn_liquids, spawn_wmo_liquids, LiquidAssets, LiquidSoundSource, LiquidSurface,
@@ -120,5 +122,6 @@ impl Plugin for LiquidPlugin {
             );
         }
         drift::register(app);
+        snapshot::register(app);
     }
 }

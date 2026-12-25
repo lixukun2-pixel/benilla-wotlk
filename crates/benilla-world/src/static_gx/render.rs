@@ -1023,22 +1023,28 @@ impl ViewNode for MergedMainOpaque3dNode {
         let alpha_mask_phase = world
             .get_resource::<ViewBinnedRenderPhases<AlphaMask3d>>()
             .and_then(|p| p.get(&extracted_view.retained_view_entity));
-        let transparent_phase = (!keep_depth)
-            .then(|| {
-                world
-                    .get_resource::<ViewSortedRenderPhases<Transparent3d>>()
-                    .and_then(|p| p.get(&extracted_view.retained_view_entity))
-            })
-            .flatten();
+        let transparent_phase = world
+            .get_resource::<ViewSortedRenderPhases<Transparent3d>>()
+            .and_then(|p| p.get(&extracted_view.retained_view_entity));
+        // 仅主世界视角、开启水面写实倒影且当前视锥内存在水面时，在 `WATER_BIAS` 前拆分透明 Pass，
+        // 让天空/云层/远侧瀑布灯笼先随不透明场景一起落盘供水体快照采样；其余帧仍单 Pass 零开销。
+        let water_split = (!keep_depth
+            && static_gx_view.is_some()
+            && world
+                .get_resource::<crate::lighting::VisualEnhancement>()
+                .is_some_and(|e| e.water_reflection > 0.001))
+        .then(|| transparent_phase.and_then(|p| crate::liquid::water_split_index(&p.items)))
+        .flatten();
+        let split_pass = keep_depth || water_split.is_some();
 
         let mut color_attachment = target.get_color_attachment();
         // When Transparent3d runs in this same pass, no later pass reads the MSAA colour or depth
         // textures: discard both so tile GPUs resolve straight from on-chip memory without DRAM
         // writeback.
-        if !keep_depth && color_attachment.resolve_target.is_some() {
+        if !split_pass && color_attachment.resolve_target.is_some() {
             color_attachment.ops.store = StoreOp::Discard;
         }
-        let depth_attachment = depth.get_attachment(if keep_depth {
+        let depth_attachment = depth.get_attachment(if split_pass {
             StoreOp::Store
         } else {
             StoreOp::Discard
@@ -1076,9 +1082,12 @@ impl ViewNode for MergedMainOpaque3dNode {
             }
         }
         if let Some(phase) = transparent_phase {
-            if !phase.items.is_empty() {
-                if let Err(err) = phase.render(&mut pass, world, view_entity) {
-                    error!("Error encountered while rendering the transparent phase {err:?}");
+            if !keep_depth && !phase.items.is_empty() {
+                let end = water_split.unwrap_or(phase.items.len());
+                if end > 0 {
+                    if let Err(err) = phase.render_range(&mut pass, world, view_entity, 0..end) {
+                        error!("Error encountered while rendering the transparent phase {err:?}");
+                    }
                 }
             }
         }
@@ -1088,7 +1097,7 @@ impl ViewNode for MergedMainOpaque3dNode {
 }
 
 /// Replaces `Node3d::MainTransparentPass`: a no-op when `MergedMainOpaque3dNode` already drew
-/// `Transparent3d`; runs it normally when `WOW_DEPTH` keeps the passes split.
+/// `Transparent3d`; runs the remaining slice when `WOW_DEPTH` or water scene snapshot splits it.
 #[derive(Default)]
 struct MergedMainTransparent3dNode;
 
@@ -1098,33 +1107,55 @@ impl ViewNode for MergedMainTransparent3dNode {
         &'static ExtractedView,
         &'static ViewTarget,
         &'static ViewDepthTexture,
+        Option<&'static StaticGxView>,
     );
 
     fn run<'w>(
         &self,
         graph: &mut RenderGraphContext,
         render_context: &mut RenderContext<'w>,
-        (camera, extracted_view, target, depth): QueryItem<'w, '_, Self::ViewQuery>,
+        (camera, extracted_view, target, depth, static_gx_view): QueryItem<'w, '_, Self::ViewQuery>,
         world: &'w World,
     ) -> Result<(), NodeRunError> {
-        if !keep_depth_pass_split() {
-            return Ok(());
-        }
+        let keep_depth = keep_depth_pass_split();
         let Some(transparent_phase) = world
             .get_resource::<ViewSortedRenderPhases<Transparent3d>>()
             .and_then(|p| p.get(&extracted_view.retained_view_entity))
         else {
             return Ok(());
         };
-        if transparent_phase.items.is_empty() {
+        let start = if keep_depth {
+            0
+        } else if static_gx_view.is_some()
+            && world
+                .get_resource::<crate::lighting::VisualEnhancement>()
+                .is_some_and(|e| e.water_reflection > 0.001)
+        {
+            match crate::liquid::water_split_index(&transparent_phase.items) {
+                Some(idx) => idx,
+                None => return Ok(()),
+            }
+        } else {
+            return Ok(());
+        };
+        if start >= transparent_phase.items.len() {
             return Ok(());
         }
         let view_entity = graph.view_entity();
+        let mut color_attachment = target.get_color_attachment();
+        if !keep_depth && color_attachment.resolve_target.is_some() {
+            color_attachment.ops.store = StoreOp::Discard;
+        }
+        let depth_store = if keep_depth {
+            StoreOp::Store
+        } else {
+            StoreOp::Discard
+        };
         let diagnostics = render_context.diagnostic_recorder();
         let mut pass = render_context.begin_tracked_render_pass(RenderPassDescriptor {
             label: Some("main_transparent_pass_3d"),
-            color_attachments: &[Some(target.get_color_attachment())],
-            depth_stencil_attachment: Some(depth.get_attachment(StoreOp::Store)),
+            color_attachments: &[Some(color_attachment)],
+            depth_stencil_attachment: Some(depth.get_attachment(depth_store)),
             timestamp_writes: None,
             occlusion_query_set: None,
         });
@@ -1132,7 +1163,12 @@ impl ViewNode for MergedMainTransparent3dNode {
         if let Some(viewport) = camera.viewport.as_ref() {
             pass.set_camera_viewport(viewport);
         }
-        if let Err(err) = transparent_phase.render(&mut pass, world, view_entity) {
+        if let Err(err) = transparent_phase.render_range(
+            &mut pass,
+            world,
+            view_entity,
+            start..transparent_phase.items.len(),
+        ) {
             error!("Error encountered while rendering the transparent phase {err:?}");
         }
         span.end(&mut pass);

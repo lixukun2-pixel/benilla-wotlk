@@ -481,12 +481,16 @@ pub(super) fn setup_liquid(
     config: Option<Res<RenderConfig>>,
     world_assets: Option<ResMut<WorldAssets>>,
     tables: Option<Res<LiquidTables>>,
+    snapshot: Option<Res<super::snapshot::WaterSnapshotImage>>,
     mut images: ResMut<Assets<Image>>,
     mut materials: ResMut<Assets<LiquidMaterial>>,
 ) {
     let (Some(_config), Some(mut world_assets)) = (config, world_assets) else {
         return; // no client data → no terrain, so no water either
     };
+    let scene_snapshot = snapshot
+        .map(|s| s.handle.clone())
+        .unwrap_or_else(|| images.add(super::snapshot::make_snapshot_image(1, 1)));
     // Light, fog and the water swatches come off the shared global-light buffer, as for terrain.
     let mut assets = LiquidAssets::default();
     if let Some(tables) = &tables {
@@ -496,6 +500,7 @@ pub(super) fn setup_liquid(
         world_assets: &mut world_assets,
         images: &mut images,
         materials: &mut materials,
+        scene_snapshot,
         built: HashMap::new(),
         frames: HashMap::new(),
     };
@@ -538,6 +543,7 @@ struct SheetBuilder<'a> {
     world_assets: &'a mut WorldAssets,
     images: &'a mut Assets<Image>,
     materials: &'a mut Assets<LiquidMaterial>,
+    scene_snapshot: Handle<Image>,
     /// By lowercased template and kind; `None` where the frames failed to load.
     built: HashMap<(String, LiquidKind), Option<usize>>,
     /// The frame arrays by lowercased template and DC flattening, shared across kinds.
@@ -653,6 +659,7 @@ impl SheetBuilder<'_> {
                         },
                     ),
                     light_buf: self.world_assets.shared_light.clone(),
+                    scene_snapshot: self.scene_snapshot.clone(),
                 },
             });
             assets.materials.insert(

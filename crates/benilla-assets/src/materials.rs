@@ -655,6 +655,10 @@ pub struct LiquidExt {
     /// The shared global light, read in both stages (the vertex stage evaluates the sun sheen).
     #[storage(90, read_only, buffer, visibility(vertex, fragment))]
     pub light_buf: Buffer,
+    /// 半分辨率水体前场景快照（`.rgb` = 已解析 gamma 场景色，`.a` = 线性视线深度码；未启用时为 1×1 全 0）。
+    #[texture(103, visibility(fragment))]
+    #[sampler(104, visibility(fragment))]
+    pub scene_snapshot: Handle<Image>,
 }
 
 impl MaterialExtension for LiquidExt {
