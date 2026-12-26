@@ -319,7 +319,10 @@ mod ordering_tests {
                 "sun/follow.rs",
                 "the celestial follows: PostUpdate, BillboardPlace",
             ),
-            ("weather/precip/mod.rs", "push_precip: PostUpdate"),
+            (
+                "weather/precip/mod.rs",
+                "push_precip: PostUpdate; simulate_precip: Update .after(WeatherTick), already after LightingResolveSet",
+            ),
             (
                 "ext_shadow.rs",
                 "aim_shadow_light, place_cascades: PostUpdate",

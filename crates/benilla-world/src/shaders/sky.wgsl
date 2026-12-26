@@ -141,10 +141,10 @@ fn eval_lightning_bolt(dir: vec3<f32>, flash_dir: vec3<f32>, bolt_alpha: f32, se
     let b_off = zig + branch_sign * b_t * 0.065
         + (vnoise2(vec2<f32>(t * 23.0 + seed * 2.3, 5.1)) - 0.5) * 0.02;
     let dist_branch = abs(dx - b_off);
-    let b_mask = smoothstep(0.68, 0.60, t) * smoothstep(0.24, 0.34, t);
+    let b_mask = (1.0 - smoothstep(0.60, 0.68, t)) * smoothstep(0.24, 0.34, t);
     let branch = (exp(-dist_branch * 680.0) * 0.70 + exp(-dist_branch * 130.0) * 0.22) * b_mask;
 
-    let v_env = smoothstep(0.005, 0.04, dir.y) * smoothstep(y_top + 0.03, y_top - 0.06, dir.y);
+    let v_env = smoothstep(0.005, 0.04, dir.y) * (1.0 - smoothstep(y_top - 0.06, y_top + 0.03, dir.y));
     return (core + halo + branch) * v_env * bolt_alpha;
 }
 

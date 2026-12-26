@@ -184,7 +184,7 @@ fn eval_foliage_sway(world: vec3<f32>, anchor: vec3<f32>) -> vec3<f32> {
 
     // 矮灌木/蕨类擦身轻拨（仅距根部 < 2.6 yd 生效）。
     if (h_rel < 2.6) {
-        let bush_w = smoothstep(2.6, 1.2, h_rel) * h_weight;
+        let bush_w = (1.0 - smoothstep(1.2, 2.6, h_rel)) * h_weight;
         let s0 = wow_light.enh_trample0;
         if (s0.w > 0.005 && abs(world.y - s0.y) < 2.2) {
             let d = world.xz - s0.xz;
