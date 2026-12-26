@@ -22,7 +22,7 @@ mod pool;
 mod render;
 mod wind;
 use census::{census, profile};
-use mist::{push_mist, run_mist, Mist};
+use mist::{push_mist, run_mist, Mist, MistEnhParams};
 use motes::{build_mote_texture, push_motes, run_motes, AmbientMotes, MoteFrameEnv};
 use pool::{run_kind, HeightCache, Pool};
 use render::{push_flakes, push_patters, push_streaks, FlakeView};
@@ -244,10 +244,32 @@ struct PrecipEnhEnv<'w> {
 }
 
 impl PrecipEnhEnv<'_> {
-    fn early_mist(&self) -> bool {
-        self.enhance
+    fn mist_params(&self) -> MistEnhParams {
+        let Some(e) = self.enhance.as_deref().map(|e| e.sanitized()) else {
+            return MistEnhParams::default();
+        };
+        MistEnhParams {
+            active: !e.is_vanilla(),
+            early_fog: e.height_fog > 0.001,
+            rain_fog_density: e.rain_fog_density,
+            rain_fog_height: e.rain_fog_height,
+        }
+    }
+
+    fn night_fog_color(&self, base_fog: [f32; 3], sidn_night: f32) -> [f32; 3] {
+        let nd = self
+            .enhance
             .as_deref()
-            .is_some_and(|e| e.sanitized().height_fog > 0.001)
+            .map_or(0.0, |e| (e.sanitized().night_darken * sidn_night).clamp(0.0, 1.0));
+        if nd <= 0.001 {
+            return base_fog;
+        }
+        let nd_deep = nd * (0.65 + 0.35 * nd);
+        [
+            (base_fog[0] * (1.0 - 0.74 * nd_deep)).max(0.012),
+            (base_fog[1] * (1.0 - 0.72 * nd_deep)).max(0.015),
+            (base_fog[2] * (1.0 - 0.64 * nd_deep)).max(0.022),
+        ]
     }
 
     fn mote_env(&self, weather_density: f32) -> MoteFrameEnv {
@@ -326,11 +348,17 @@ fn simulate_precip(
     } = precip;
 
     // A wire type change (fine included) stops emission and cuts the pipeline.
+    let mist_enh = enh_env.mist_params();
     if weather.cut_seq != *last_cut {
         *last_cut = weather.cut_seq;
         rain.cut(now);
         snow.cut(now);
-        mist.cut();
+        if (mist_enh.active || weather.forced_override) && weather.effect_kind != WeatherKind::Rain
+        {
+            mist.clear();
+        } else {
+            mist.cut();
+        }
     }
 
     run_kind(
@@ -399,7 +427,6 @@ fn simulate_precip(
 
     // ===== the mist companion & ambient motes =====
     {
-        let early_mist = enh_env.early_mist();
         let mote_env = enh_env.mote_env(weather.effect_density);
         let Precip {
             mist, motes, rng, ..
@@ -414,7 +441,7 @@ fn simulate_precip(
             rng,
             dt,
             cam_pos,
-            early_mist,
+            mist_enh,
         );
         run_motes(
             motes,
@@ -516,6 +543,20 @@ fn push_precip(
             },
         );
     }
+    let mist_enh = enh_env.mist_params();
+    let mist_fog_color = enh_env.night_fog_color(lighting.fog_color, lighting.sidn_night);
+    let (mist_alpha_scale, mist_near_far) = if mist_enh.active {
+        if weather.effect_kind == WeatherKind::Rain && mist_enh.rain_fog_density > 0.001 {
+            (
+                (0.24 + 0.42 * mist_enh.rain_fog_density).clamp(0.0, 0.68),
+                (3.5, 13.5),
+            )
+        } else {
+            (0.0, (mist::MIST_ALPHA_NEAR, mist::MIST_ALPHA_FAR))
+        }
+    } else {
+        (1.0, (mist::MIST_ALPHA_NEAR, mist::MIST_ALPHA_FAR))
+    };
     let start = quads.begin();
     push_mist(
         &mut quads.verts,
@@ -523,7 +564,9 @@ fn push_precip(
         cam_right,
         cam_up,
         cam_pos,
-        lighting.fog_color,
+        mist_fog_color,
+        mist_alpha_scale,
+        mist_near_far,
     );
     quads.commit_quads(
         start,

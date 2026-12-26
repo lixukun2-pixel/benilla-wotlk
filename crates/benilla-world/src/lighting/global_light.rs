@@ -49,8 +49,10 @@ use crate::world_map::CurrentMap;
 ///      31-34 enh_trample0..3 (`xyz`=玩家/坐骑实时落脚点与 3 级历史足迹世界坐标, `w`=压弯与缓弹权重) ·
 ///      35 enh_atmo2 (`x`=雨天低洼动态积雾, `y`=夜窗透光与立体光影强度, `z`=水下焦散沉浸强度, `w`=当前水面世界 Y) ·
 ///      36 enh_underwater (`rgb`=水下深水吸收雾色, `w`=相机入水深度) ·
-///   37+ the point-light table, two rows per light,
-///      `[pos.xyz, range]` and `[rgb, 0]`, here because Bevy's clusterable buffer is
+///      37 enh_rain_fog (`x`=雨天地面流雾有效浓淡, `y`=平滑地面基准高度 Y, `z`=雨天地面雾层高度 yd, `w`=深邃夜晚压暗强度 nd_deep) ·
+///   38+ the point-light table, two rows per light,
+///      `[pos.xyz, range]` and `[rgb, kind_flag]` (`kind_flag = 1.0` 为柔和窗光外溢，`0.0` 为火把/普通点光),
+///      here because Bevy's clusterable buffer is
 ///      fragment-only in the view layout and the point term is per vertex.
 ///
 /// The GPU buffer is larger: the interior-prop probes and the skin-palette regions follow this
@@ -63,8 +65,8 @@ struct LightStd430 {
     points: [[f32; 4]; 2 * MAX_POINT_LIGHTS],
 }
 
-/// Header row count of the layout above (rows 0..=36), which every light blob sizes against.
-pub const LIGHT_HEADER_ROWS: usize = 37;
+/// Header row count of the layout above (rows 0..=37), which every light blob sizes against.
+pub const LIGHT_HEADER_ROWS: usize = 38;
 
 /// Packs the model-lighting core from `(ambient, diffuse, sun_dir)` and leaves every other lane
 /// alone: rows 0-2, the SH block (6-11 and 12 `.xyz`, ambient in the DC `.w` lanes) and the sun's
@@ -227,6 +229,8 @@ pub(super) fn per_frame_blob_bytes() -> u64 {
 struct EnhFrameState {
     /// 平滑跟踪后的相机海拔高度，用于计算各海拔地图自适应的高度雾基准面。
     smooth_cam_y: Option<f32>,
+    /// 平滑跟踪后的角色脚底地面海拔高度，用于雨天贴地流雾基准面（跳跃不剧烈抖动）。
+    smooth_ground_y: Option<f32>,
     /// 雨天平滑湿润度（0..1，淋雨约 15 秒湿透，停雨约 28 秒风干）。
     wetness: f32,
     /// 雨天低洼动态积雾（0..1，淋雨约 20 秒渐积，停雨约 45 秒形成“雨后山岚”缓散）。
@@ -259,6 +263,7 @@ impl Default for EnhFrameState {
     fn default() -> Self {
         Self {
             smooth_cam_y: None,
+            smooth_ground_y: None,
             wetness: 0.0,
             rain_mist_accum: 0.0,
             last_map: None,
@@ -460,24 +465,25 @@ fn build_light_data(
         }
     }
 
-    // 深邃夜晚压暗：仅当开启 `night_darken` 且处于夜间（`sidn_night > 0`）时压低环境光与雾色，
-    // 略偏冷蓝月光色温并保留最低可见下限，确保手机户外不黑屏且火把/窗户反差立体。
+    // 深邃夜晚压暗：仅当开启 `night_darken` 且处于夜间（`sidn_night > 0`）时压低环境光、月光与雾色；
+    // 采用渐进深邃曲线（中档保持清晰通透，满档 100% 呈现真正深沉的暗夜质感，同时保留最低轮廓可见度与火把高反差）。
     let nd = (enh.night_darken * l.sidn_night).clamp(0.0, 1.0);
+    let nd_deep = nd * (0.65 + 0.35 * nd);
     let (mut eff_ambient, mut eff_diffuse, mut eff_fog_color) = if nd > 0.001 {
         let amb = [
-            (l.ambient[0] * (1.0 - 0.50 * nd)).max(0.045),
-            (l.ambient[1] * (1.0 - 0.46 * nd)).max(0.048),
-            (l.ambient[2] * (1.0 - 0.36 * nd)).max(0.058),
+            (l.ambient[0] * (1.0 - 0.78 * nd_deep)).max(0.016),
+            (l.ambient[1] * (1.0 - 0.75 * nd_deep)).max(0.018),
+            (l.ambient[2] * (1.0 - 0.66 * nd_deep)).max(0.026),
         ];
         let diff = [
-            l.diffuse[0] * (1.0 - 0.18 * nd),
-            l.diffuse[1] * (1.0 - 0.18 * nd),
-            l.diffuse[2] * (1.0 - 0.14 * nd),
+            l.diffuse[0] * (1.0 - 0.56 * nd_deep),
+            l.diffuse[1] * (1.0 - 0.54 * nd_deep),
+            l.diffuse[2] * (1.0 - 0.44 * nd_deep),
         ];
         let fog = [
-            l.fog_color[0] * (1.0 - 0.42 * nd),
-            l.fog_color[1] * (1.0 - 0.40 * nd),
-            l.fog_color[2] * (1.0 - 0.34 * nd),
+            (l.fog_color[0] * (1.0 - 0.74 * nd_deep)).max(0.012),
+            (l.fog_color[1] * (1.0 - 0.72 * nd_deep)).max(0.015),
+            (l.fog_color[2] * (1.0 - 0.64 * nd_deep)).max(0.022),
         ];
         (amb, diff, fog)
     } else {
@@ -516,7 +522,23 @@ fn build_light_data(
         eff_fog_color[2],
         fog_enable,
     ];
-    rows[5] = [l.fog_start, l.fog_end, 0.0, farclip]; // 5 fog_params (z below; w=farclip)
+    // 下雪与沙尘暴在开启画质增强或通过画质面板切换时不叠加近距灰白暴风雾幕，保持雪景与沙暴画面通透。
+    let weather_kind = enh_in
+        .weather
+        .as_deref()
+        .map_or(WeatherKind::Fine, |w| w.current_kind());
+    let weather_forced = enh_in
+        .weather
+        .as_deref()
+        .is_some_and(|w| w.forced_override);
+    let is_snow_or_sand = matches!(weather_kind, WeatherKind::Snow | WeatherKind::Sand);
+    let suppress_snow_sand_fog = is_snow_or_sand && (!enh.is_vanilla() || weather_forced);
+    let (eff_fog_start, eff_fog_end) = if suppress_snow_sand_fog {
+        (l.fog_start.max(farclip * 0.48), l.fog_end.max(farclip * 1.02))
+    } else {
+        (l.fog_start, l.fog_end)
+    };
+    rows[5] = [eff_fog_start, eff_fog_end, 0.0, farclip]; // 5 fog_params (z below; w=farclip)
     rows[13] = [rs[0], rs[1], rs[2], rsa]; // 13 water river shallow (w=alpha)
     rows[14] = [rd[0], rd[1], rd[2], rda]; // 14 water river deep
     rows[15] = [os[0], os[1], os[2], osa]; // 15 water ocean shallow
@@ -558,7 +580,7 @@ fn build_light_data(
         } else {
             0.0
         };
-    let mut pts: Vec<(f32, Vec3, f32, [f32; 3])> = lights_q
+    let mut pts: Vec<(f32, Vec3, f32, [f32; 3], bool)> = lights_q
         .iter()
         .filter(|(_, _, rooms, window_spill)| {
             if window_spill.is_some() && window_spill_gain <= 0.001 {
@@ -574,21 +596,18 @@ fn build_light_data(
         .filter_map(|(pl, gt, _, window_spill)| {
             let p = gt.translation();
             let d2 = p.distance_squared(cam_pos);
-            let max_r = if window_spill.is_some() {
+            let is_window = window_spill.is_some();
+            let max_r = if is_window {
                 90.0
             } else {
                 POINT_PACK_RADIUS
             };
             (d2 < max_r * max_r).then(|| {
                 let c = pl.color;
-                let spill_mul = if window_spill.is_some() {
-                    window_spill_gain
-                } else {
-                    1.0
-                };
+                let spill_mul = if is_window { window_spill_gain } else { 1.0 };
                 let s = (pl.intensity / (4.0 * std::f32::consts::PI)) * spill_mul;
                 let rgb = commit_raw([c[0] * s, c[1] * s, c[2] * s]);
-                (d2, p, pl.range, rgb)
+                (d2, p, pl.range, rgb, is_window)
             })
         })
         .collect();
@@ -602,31 +621,46 @@ fn build_light_data(
     let time_sec = (time.elapsed_secs_f64() % 3600.0) as f32;
     let pixel_lights_on = enh.point_light_scale > 0.001;
     let point_night_boost = if pixel_lights_on {
-        (1.0 + 0.38 * nd) * enh.point_light_scale
+        (1.0 + 0.52 * nd_deep) * enh.point_light_scale
+    } else {
+        1.0
+    };
+    let window_night_boost = if pixel_lights_on {
+        (0.76 + 0.24 * enh.point_light_scale) * (1.0 + 0.14 * nd_deep)
     } else {
         1.0
     };
     let mut near_point_count = 0u32;
-    for (i, (d2, p, range, rgb)) in pts.iter().enumerate() {
+    for (i, (d2, p, range, rgb, is_window)) in pts.iter().enumerate() {
         if *d2 <= NEAR_POINT_RADIUS_SQ && near_point_count < 48 {
             near_point_count += 1;
         }
         let mut out_rgb = *rgb;
         if pixel_lights_on {
-            // 暖色火焰类光源（火把/壁炉/灯笼）增加克制的低频呼吸摇曳与夜间对比提亮。
-            let warm_fire = out_rgb[0] > out_rgb[2] * 1.25 && out_rgb[0] > 0.25;
-            let flicker = if warm_fire {
-                let phase = p.x * 1.7 + p.z * 2.3;
-                1.0 + 0.055 * (time_sec * 5.1 + phase).sin()
-                    + 0.025 * (time_sec * 11.3 + phase * 1.7).sin()
+            // 窗外溢光采用更柔和的室内炉火微呼吸与克制倍率；火把/篝火保留鲜明火焰摇曳与暗夜反差。
+            let phase = p.x * 1.7 + p.z * 2.3;
+            let scale = if *is_window {
+                let soft_flicker = 1.0 + 0.032 * (time_sec * 3.1 + phase).sin();
+                window_night_boost * soft_flicker
             } else {
-                1.0
+                let warm_fire = out_rgb[0] > out_rgb[2] * 1.25 && out_rgb[0] > 0.25;
+                let flicker = if warm_fire {
+                    1.0 + 0.055 * (time_sec * 5.1 + phase).sin()
+                        + 0.025 * (time_sec * 11.3 + phase * 1.7).sin()
+                } else {
+                    1.0
+                };
+                point_night_boost * flicker
             };
-            let scale = point_night_boost * flicker;
             out_rgb = [out_rgb[0] * scale, out_rgb[1] * scale, out_rgb[2] * scale];
         }
         fresh.points[2 * i] = [p.x, p.y, p.z, *range];
-        fresh.points[2 * i + 1] = [out_rgb[0], out_rgb[1], out_rgb[2], 0.0];
+        fresh.points[2 * i + 1] = [
+            out_rgb[0],
+            out_rgb[1],
+            out_rgb[2],
+            if *is_window { 1.0 } else { 0.0 },
+        ];
     }
 
     // 仅在启用任意画质增强时写入 rows[21..30]，原版复古模式下全 0 且不引入动态时钟，
@@ -640,6 +674,11 @@ fn build_light_data(
                 .is_some_and(|prev| prev.distance_squared(cam_pos) > 60.0 * 60.0);
         if teleported || enh_state.smooth_cam_y.is_none() {
             enh_state.smooth_cam_y = Some(cam_pos.y);
+            enh_state.smooth_ground_y = Some(
+                viewer_copy
+                    .and_then(|v| v.at)
+                    .map_or(cam_pos.y - 2.2, |p| p.y),
+            );
             if enh_state.last_map != cur_map {
                 enh_state.wetness = 0.0;
                 enh_state.rain_mist_accum = 0.0;
@@ -651,14 +690,16 @@ fn build_light_data(
         } else if let Some(prev_y) = enh_state.smooth_cam_y {
             let alpha = 1.0 - (-dt * 1.5).exp();
             enh_state.smooth_cam_y = Some(prev_y + (cam_pos.y - prev_y) * alpha);
+            let raw_g = viewer_copy
+                .and_then(|v| v.at)
+                .map_or(cam_pos.y - 2.2, |p| p.y);
+            let g_alpha = 1.0 - (-dt * 2.5).exp();
+            let prev_g = enh_state.smooth_ground_y.unwrap_or(raw_g);
+            enh_state.smooth_ground_y = Some(prev_g + (raw_g - prev_g) * g_alpha);
         }
         enh_state.last_map = cur_map;
         enh_state.last_cam = Some(cam_pos);
 
-        let weather_kind = enh_in
-            .weather
-            .as_deref()
-            .map_or(WeatherKind::Fine, |w| w.current_kind());
         let weather_dens = enh_in
             .weather
             .as_deref()
@@ -675,24 +716,41 @@ fn build_light_data(
             enh_state.wetness = 0.0;
         }
 
-        // 雨天动态低洼积雾状态机：淋雨 ~20s 渐积，停雨 ~45s 形成“雨后山岚”缓散。
-        if enh.height_fog > 0.001 {
-            let target_mist = if rain_dens > 0.05 || storm_boost {
-                (rain_dens * 1.15 + if storm_boost { 0.25 } else { 0.0 }).clamp(0.0, 1.0)
+        // 雨天动态积雾与贴地流雾状态机：仅雨天/雷暴生效（约 3 秒快速起雾便于实时预览）；
+        // 切至下雪/沙尘或从画质面板切离雨天时立即清零，不残留多余雾气。
+        let rain_active = weather_kind == WeatherKind::Rain && (rain_dens > 0.05 || storm_boost);
+        if (enh.height_fog > 0.001 || enh.rain_fog_density > 0.001) && rain_active {
+            let target_mist = if storm_boost {
+                1.0
             } else {
-                0.0
+                (0.62 + 0.48 * rain_dens).clamp(0.0, 1.0)
             };
             if target_mist > enh_state.rain_mist_accum {
                 enh_state.rain_mist_accum =
-                    (enh_state.rain_mist_accum + dt * 0.05).min(target_mist);
+                    (enh_state.rain_mist_accum + dt * 0.35).min(target_mist);
             } else {
                 enh_state.rain_mist_accum =
-                    (enh_state.rain_mist_accum - dt * 0.022).max(target_mist);
+                    (enh_state.rain_mist_accum - dt * 0.15).max(target_mist);
             }
-        } else {
+        } else if is_snow_or_sand || weather_forced || (enh.height_fog <= 0.001 && enh.rain_fog_density <= 0.001) {
             enh_state.rain_mist_accum = 0.0;
+        } else {
+            enh_state.rain_mist_accum = (enh_state.rain_mist_accum - dt * 0.04).max(0.0);
         }
-        let rain_mist_eff = (enh_state.rain_mist_accum * enh.height_fog).clamp(0.0, 1.0);
+        let rain_mist_eff = if is_snow_or_sand {
+            0.0
+        } else {
+            (enh_state.rain_mist_accum * enh.height_fog).clamp(0.0, 1.0)
+        };
+        let rain_ground_fog_dens = if rain_active && enh.rain_fog_density > 0.001 {
+            (enh_state.rain_mist_accum * enh.rain_fog_density).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let ground_base_y = enh_state
+            .smooth_ground_y
+            .unwrap_or_else(|| enh_state.smooth_cam_y.unwrap_or(cam_pos.y) - 2.2);
+        let rain_ground_fog_h = 1.5 + enh.rain_fog_height * 10.5;
 
         // 确定当前主天体（白天太阳，夜晚白月）及对应散射/波光色温。
         let sun_up = l.celestial_dir.y > 0.02;
@@ -708,13 +766,18 @@ fn build_light_data(
             0.0
         };
         let storm_clear = (1.0 - 0.65 * l.storm_bcc).clamp(0.15, 1.0);
-        let h_density = enh.height_fog
-            * (0.0055 + 0.0065 * weather_dens + 0.0095 * enh_state.rain_mist_accum)
-            * (1.0 + low_sun);
+        // 下雪与沙尘不叠加增强高度雾；晴天/雨天保留山谷高度雾与雨天山岚。
+        let h_density = if is_snow_or_sand {
+            0.0
+        } else {
+            enh.height_fog
+                * (0.0055 + 0.0065 * rain_dens + 0.0095 * enh_state.rain_mist_accum)
+                * (1.0 + low_sun)
+        };
         let h_falloff = 0.042 + 0.024 * enh_state.rain_mist_accum;
         let h_base_y = enh_state.smooth_cam_y.unwrap_or(cam_pos.y) - 14.0;
         let scatter_strength = enh.scatter * if sun_up { 0.42 } else { 0.20 } * storm_clear;
-        let atmo_gate = enh.height_fog.max(enh.scatter);
+        let atmo_gate = enh.height_fog.max(enh.scatter).max(rain_ground_fog_dens);
 
         let cel_tint = if sun_up {
             [
@@ -726,7 +789,7 @@ fn build_light_data(
             [0.62, 0.76, 0.96]
         };
 
-        let sky_dim = 1.0 - 0.42 * nd;
+        let sky_dim = 1.0 - 0.72 * nd_deep;
         let sky_hor = [
             (l.sky[4][0] * sky_dim + 0.32 * flash_intensity).min(1.0),
             (l.sky[4][1] * sky_dim + 0.38 * flash_intensity).min(1.0),
@@ -740,6 +803,7 @@ fn build_light_data(
         let anim_clock = if enh.water > 0.001
             || enh.water_reflection > 0.001
             || enh.height_fog > 0.001
+            || enh.rain_fog_density > 0.001
             || enh.window_light > 0.001
             || pixel_lights_on
             || enh.volumetric_clouds > 0.001
@@ -899,6 +963,12 @@ fn build_light_data(
         fresh.rows[34] = trample_rows[3];
         fresh.rows[35] = [rain_mist_eff, enh.window_light, uw_str, uw_surface_y];
         fresh.rows[36] = [uw_rgb[0], uw_rgb[1], uw_rgb[2], uw_eye_depth];
+        fresh.rows[37] = [
+            rain_ground_fog_dens,
+            ground_base_y,
+            rain_ground_fog_h,
+            nd_deep,
+        ];
     } else {
         enh_in.state.wetness = 0.0;
         enh_in.state.rain_mist_accum = 0.0;
@@ -925,7 +995,7 @@ fn build_light_data(
             let snap = |v: f32| (((half + v) / cell).floor() + 0.5) * cell - half;
             let anchor = Vec3::new(snap(cam_pos.x), cam_pos.y, snap(cam_pos.z));
             let (mut boxed, mut sphere) = (0usize, 0usize);
-            for (_, p, _, _) in &pts {
+            for (_, p, _, _, _) in &pts {
                 let dv = *p - anchor;
                 boxed += usize::from(dv.x.abs().max(dv.z.abs()) <= 33.570_166);
                 sphere += usize::from(dv.length() <= 48.0);
@@ -934,7 +1004,7 @@ fn build_light_data(
                 "[points] {} packed, cam {cam_pos:.1?} — this chunk's candidates: {boxed} (was {sphere} at the 48 yd sphere), 3 slots",
                 pts.len()
             );
-            for (d2, p, _, rgb) in pts.iter().take(8) {
+            for (d2, p, _, rgb, _) in pts.iter().take(8) {
                 eprintln!(
                     "  d {:6.2}  at [{:8.2},{:7.2},{:8.2}]  rgb [{:.3},{:.3},{:.3}]",
                     d2.sqrt(),
@@ -1388,6 +1458,27 @@ mod tests {
         app.update();
         let night = app.world().resource::<WowLightData>().0;
         assert_eq!(night.rows[20][0], 1.0, "window spill light wakes at night");
+        assert_eq!(night.points[1][3], 1.0, "window spill light carries w=1 flag");
         assert_eq!(night.rows[35][2], 0.0, "magma never enables water caustics");
+        assert!(night.rows[37][0] > 0.0, "rain enables ground-hugging rain mist");
+        assert!(night.rows[37][2] > 6.0, "cinematic rain fog height packed");
+
+        // 切至下雪/沙暴：所有雨雾与增强高度雾必须立即停止清零，且近距暴风雾被推远。
+        {
+            let mut ws = app.world_mut().resource_mut::<WeatherState>();
+            ws.kind = WeatherKind::Snow;
+            ws.effect_kind = WeatherKind::Snow;
+            ws.effect_density = 1.0;
+            ws.forced_override = true;
+        }
+        app.world_mut()
+            .resource_mut::<Time>()
+            .advance_by(std::time::Duration::from_millis(50));
+        app.update();
+        let snow = app.world().resource::<WowLightData>().0;
+        assert_eq!(snow.rows[22][0], 0.0, "snow suppresses enhanced height fog");
+        assert_eq!(snow.rows[35][0], 0.0, "snow immediately stops valley rain mist");
+        assert_eq!(snow.rows[37][0], 0.0, "snow immediately stops ground rain mist");
+        assert!(snow.rows[5][0] >= 100.0, "snow pushes back negative storm veil");
     }
 }

@@ -16,6 +16,10 @@ pub struct VisualEnhancement {
     pub water_reflection: f32,
     /// 山谷高度雾浓度（`0.0` = 关，`0.0..=1.0`）。
     pub height_fog: f32,
+    /// 雨天地面流雾浓淡（`0.0` = 关，`0.0..=1.0`，仅雨天/雷暴生效，下雪与沙尘自动静默）。
+    pub rain_fog_density: f32,
+    /// 雨天地面流雾高度（`0.0..=1.0`，映射为约 `1.5..=12.0` 码贴地雾层高度）。
+    pub rain_fog_height: f32,
     /// 天体前向散射 / 日月光晕强度（`0.0` = 关，`0.0..=1.0`，含远山 WDL 对齐）。
     pub scatter: f32,
     /// 雨天湿润表面反光强度（`0.0` = 关，`0.0..=1.0`，联动 `WeatherState` 渐湿缓干）。
@@ -52,6 +56,8 @@ impl VisualEnhancement {
         water: 0.0,
         water_reflection: 0.0,
         height_fog: 0.0,
+        rain_fog_density: 0.0,
+        rain_fog_height: 0.0,
         scatter: 0.0,
         wet_strength: 0.0,
         night_darken: 0.0,
@@ -73,6 +79,8 @@ impl VisualEnhancement {
         water: 0.70,
         water_reflection: 0.0,
         height_fog: 0.60,
+        rain_fog_density: 0.55,
+        rain_fog_height: 0.45,
         scatter: 0.55,
         wet_strength: 0.55,
         night_darken: 0.35,
@@ -94,6 +102,8 @@ impl VisualEnhancement {
         water: 0.85,
         water_reflection: 0.0,
         height_fog: 0.75,
+        rain_fog_density: 0.70,
+        rain_fog_height: 0.50,
         scatter: 0.70,
         wet_strength: 0.80,
         night_darken: 0.45,
@@ -115,6 +125,8 @@ impl VisualEnhancement {
         water: 1.0,
         water_reflection: 1.0,
         height_fog: 1.0,
+        rain_fog_density: 0.85,
+        rain_fog_height: 0.60,
         scatter: 1.0,
         wet_strength: 1.0,
         night_darken: 0.80,
@@ -136,6 +148,8 @@ impl VisualEnhancement {
         self.water <= 0.0
             && self.water_reflection <= 0.0
             && self.height_fog <= 0.0
+            && self.rain_fog_density <= 0.0
+            && self.rain_fog_height <= 0.0
             && self.scatter <= 0.0
             && self.wet_strength <= 0.0
             && self.night_darken <= 0.0
@@ -159,6 +173,8 @@ impl VisualEnhancement {
             water: clamp(self.water, 1.0),
             water_reflection: clamp(self.water_reflection, 1.0),
             height_fog: clamp(self.height_fog, 1.0),
+            rain_fog_density: clamp(self.rain_fog_density, 1.0),
+            rain_fog_height: clamp(self.rain_fog_height, 1.0),
             scatter: clamp(self.scatter, 1.0),
             wet_strength: clamp(self.wet_strength, 1.0),
             night_darken: clamp(self.night_darken, 1.0),
@@ -207,6 +223,12 @@ impl VisualEnhancement {
         }
         if let Some(v) = lookup("WOW_ENH_FOG") {
             cfg.height_fog = parse_f32_or_flag(&v, cfg.height_fog);
+        }
+        if let Some(v) = lookup("WOW_ENH_RAIN_FOG") {
+            cfg.rain_fog_density = parse_f32_or_flag(&v, cfg.rain_fog_density);
+        }
+        if let Some(v) = lookup("WOW_ENH_RAIN_FOG_H") {
+            cfg.rain_fog_height = parse_f32_or_flag(&v, cfg.rain_fog_height);
         }
         if let Some(v) = lookup("WOW_ENH_SCATTER") {
             cfg.scatter = parse_f32_or_flag(&v, cfg.scatter);
@@ -374,12 +396,16 @@ mod tests {
             "WOW_ENH_SHARPEN" => Some("0.60".into()),
             "WOW_ENH_MOTES" => Some("0.70".into()),
             "WOW_ENH_GODRAYS" => Some("0.85".into()),
+            "WOW_ENH_RAIN_FOG" => Some("0.80".into()),
+            "WOW_ENH_RAIN_FOG_H" => Some("0.65".into()),
             _ => None,
         });
         assert_eq!(custom.water, 0.0);
         assert_eq!(custom.water_reflection, 0.75);
         assert_eq!(custom.night_darken, 1.0);
         assert_eq!(custom.height_fog, VisualEnhancement::BALANCED.height_fog);
+        assert_eq!(custom.rain_fog_density, 0.80);
+        assert_eq!(custom.rain_fog_height, 0.65);
         assert_eq!(custom.point_light_scale, 1.35);
         assert_eq!(custom.vibrance, 0.8);
         assert_eq!(custom.sky_atmosphere, 0.9);
@@ -404,6 +430,8 @@ mod tests {
 
         let nan = VisualEnhancement {
             height_fog: f32::NAN,
+            rain_fog_density: 2.2,
+            rain_fog_height: f32::NEG_INFINITY,
             night_darken: -0.5,
             point_light_scale: 3.0,
             tonemap: 2.0,
@@ -419,6 +447,8 @@ mod tests {
         }
         .sanitized();
         assert_eq!(nan.height_fog, 0.0);
+        assert_eq!(nan.rain_fog_density, 1.0);
+        assert_eq!(nan.rain_fog_height, 0.0);
         assert_eq!(nan.night_darken, 0.0);
         assert_eq!(nan.point_light_scale, 1.5);
         assert_eq!(nan.tonemap, 1.0);

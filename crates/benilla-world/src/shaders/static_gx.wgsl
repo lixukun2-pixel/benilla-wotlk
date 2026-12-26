@@ -45,6 +45,7 @@ struct WowLight {
     enh_trample3: vec4<f32>,
     enh_atmo2: vec4<f32>,
     enh_underwater: vec4<f32>,
+    enh_rain_fog: vec4<f32>,
     points: array<vec4<f32>, 512>,
     // lighting::prop_probes: 8192 slots of 7 rows; the buffer's later regions are not mirrored.
     prop_probes: array<vec4<f32>, 57344>,
@@ -405,7 +406,7 @@ fn fog_curve(span: vec2<f32>, rate: f32, eye_z: f32) -> f32 {
     return select(pow(linear, r), linear, r == 1.0);
 }
 
-// 阶段一逐像素多点光源（最多 8 盏近景有效灯，室外 WMO 墙面与静物共同受光）。
+// 阶段一逐像素多点光源（最多 8 盏近景有效灯，窗外溢光采用柔和面光半径与包裹漫射，室外 WMO 墙面与静物共同受光）。
 fn point_light_pixel_sum(P: vec3<f32>, N: vec3<f32>) -> vec3<f32> {
     let near_n = min(u32(wow_light.enh_celestial.w), 32u);
     var sum = vec3<f32>(0.0);
@@ -420,13 +421,27 @@ fn point_light_pixel_sum(P: vec3<f32>, N: vec3<f32>) -> vec3<f32> {
         }
         let d = sqrt(max(d2, 1e-4));
         let win = max(1.0 - d2 / (r * r), 0.0);
-        let atten = (win * win) / (0.65 * d + 0.035 * d2 + 0.15);
-        let nl = max(dot(N, to_light / d), 0.0);
-        if (nl > 0.0) {
-            sum += wow_light.points[2u * i + 1u].rgb * (atten * nl);
-            hit = hit + 1u;
-            if (hit >= 8u) {
-                break;
+        let l_data = wow_light.points[2u * i + 1u];
+        let nl_raw = dot(N, to_light / d);
+        if (l_data.w > 0.5) {
+            let nl_soft = clamp((nl_raw + 0.28) / 1.28, 0.0, 1.0);
+            if (nl_soft > 0.005) {
+                let atten_w = (win * win) / (1.85 + 0.55 * d + 0.042 * d2);
+                sum += l_data.rgb * (atten_w * nl_soft);
+                hit = hit + 1u;
+                if (hit >= 8u) {
+                    break;
+                }
+            }
+        } else {
+            let nl = max(nl_raw, 0.0);
+            if (nl > 0.0) {
+                let atten = (win * win) / (0.65 * d + 0.035 * d2 + 0.15);
+                sum += l_data.rgb * (atten * nl);
+                hit = hit + 1u;
+                if (hit >= 8u) {
+                    break;
+                }
             }
         }
     }
@@ -467,16 +482,16 @@ fn eval_cloud_shadow(world_pos: vec3<f32>) -> f32 {
     return 1.0 - mask * 0.26 * str;
 }
 
-// 阶段一雨天湿润表面（仅室外建筑/屋顶/石阶/地物；室内与底面保持干燥）。
+// 阶段一雨天湿润表面（仅室外建筑/屋顶/石阶/地物；带微粗糙扰动与物理菲涅尔，消除塑料油光）。
 fn apply_wet_static(rgb: vec3<f32>, P: vec3<f32>, N: vec3<f32>, eye_z: f32) -> vec3<f32> {
     let wet = wow_light.enh_flags.w;
-    if (wet <= 0.01 || eye_z >= 95.0) {
+    if (wet <= 0.01 || eye_z >= 90.0) {
         return rgb;
     }
-    let dist_fade = 1.0 - smoothstep(60.0, 95.0, eye_z);
+    let dist_fade = 1.0 - smoothstep(55.0, 90.0, eye_z);
     let up = select(
-        0.12 * smoothstep(-0.05, 0.35, N.y),
-        mix(0.12, 1.0, smoothstep(0.35, 0.85, N.y)),
+        0.10 * smoothstep(-0.05, 0.35, N.y),
+        mix(0.10, 0.92, smoothstep(0.35, 0.88, N.y)),
         N.y > 0.35,
     );
     let w_eff = wet * dist_fade * up;
@@ -484,22 +499,30 @@ fn apply_wet_static(rgb: vec3<f32>, P: vec3<f32>, N: vec3<f32>, eye_z: f32) -> v
         return rgb;
     }
     var out_rgb = rgb * mix(1.0, 0.76, w_eff);
-    let V = normalize(view.world_position.xyz - P);
-    let ndotv = clamp(dot(N, V), 0.0, 1.0);
-    let fresnel = pow(1.0 - ndotv, 4.0);
-    out_rgb += wow_light.enh_sky_zenith.rgb * (fresnel * 0.22 * w_eff);
-    if (wow_light.enh_celestial.y > 0.03) {
-        let L = normalize(wow_light.enh_celestial.xyz);
-        let H = normalize(L + V);
-        let spec = pow(max(dot(N, H), 0.0), 44.0);
-        out_rgb += wow_light.enh_celestial_tint.rgb * (spec * 0.26 * w_eff);
+    let micro_fade = 1.0 - smoothstep(22.0, 48.0, eye_z);
+    let rough_n = vec2<f32>(
+        cloud_shadow_noise(P.xz * 3.1 + vec2<f32>(P.y * 1.7, 2.1)) - 0.5,
+        cloud_shadow_noise(P.xz * 3.1 + vec2<f32>(9.7, P.y * 1.7)) - 0.5,
+    ) * (0.18 * micro_fade);
+    let N_wet = wow_normalize(N + vec3<f32>(rough_n.x, 0.0, rough_n.y));
+    let V = wow_normalize(view.world_position.xyz - P);
+    let ndotv = clamp(dot(N_wet, V), 0.0, 1.0);
+    let fresnel = 0.02 + 0.98 * pow(1.0 - ndotv, 4.6);
+    out_rgb += wow_light.enh_sky_zenith.rgb * (fresnel * 0.18 * w_eff);
+    if (wow_light.enh_celestial.y > 0.04) {
+        let L = wow_normalize(wow_light.enh_celestial.xyz);
+        let ndotl = max(dot(N, L), 0.0);
+        let H = wow_normalize(L + V);
+        let spec = pow(max(dot(N_wet, H), 0.0), 54.0);
+        let f_c = 0.02 + 0.98 * pow(1.0 - clamp(dot(H, V), 0.0, 1.0), 5.0);
+        out_rgb += wow_light.enh_celestial_tint.rgb * (spec * f_c * ndotl * 0.24 * w_eff);
     }
     return clamp(out_rgb, vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
-// 阶段一解析高度雾与天体前向散射（叠加 Phase 3 两层世界空间动态山谷流雾与雨天动态积雾）。
+// 阶段一解析高度雾与天体前向散射（叠加动态山谷流雾 + 雨天可调贴地流雾，下雪/沙尘严格不雾）。
 fn apply_atmo_fog_gx(rgb: vec3<f32>, P: vec3<f32>, base_fog: vec3<f32>, base_factor: f32) -> vec3<f32> {
-    if (wow_light.enh_flags.y <= 0.001 || wow_light.enh_atmo2.z > 0.001) {
+    if ((wow_light.enh_flags.y <= 0.001 && wow_light.enh_rain_fog.x <= 0.001) || wow_light.enh_atmo2.z > 0.001) {
         return mix(base_fog, rgb, base_factor);
     }
     let to_pos = P - view.world_position.xyz;
@@ -540,10 +563,42 @@ fn apply_atmo_fog_gx(rgb: vec3<f32>, P: vec3<f32>, base_fog: vec3<f32>, base_fac
         let mie = pow(cos_t, 6.0) * wow_light.enh_fog.w;
         fog_rgb = mix(fog_rgb, wow_light.enh_celestial_tint.rgb, clamp(mie, 0.0, 0.55));
     }
-    return mix(fog_rgb, rgb, factor);
+    var out_rgb = mix(fog_rgb, rgb, factor);
+    let g_dens = wow_light.enh_rain_fog.x;
+    if (g_dens > 0.001) {
+        let g_base = wow_light.enh_rain_fog.y;
+        let g_h = max(wow_light.enh_rain_fog.z, 1.2);
+        let y_cam = view.world_position.y - g_base;
+        let y_px = P.y - g_base;
+        let k = 1.65 / g_h;
+        let h_cam = max(y_cam, -2.0);
+        let kd_g = k * (y_px - h_cam);
+        let base_e = exp(-k * max(h_cam, 0.0));
+        let safe_kdg = select(kd_g, 1.0, abs(kd_g) < 1e-3);
+        let slab_int = select(
+            base_e * (1.0 - exp(-clamp(kd_g, -18.0, 18.0))) / safe_kdg,
+            base_e,
+            abs(kd_g) < 1e-3,
+        );
+        let top_fade = 1.0 - smoothstep(g_h * 0.45, g_h * 1.55, max(y_px, 0.0));
+        let ft = wow_light.enh_celestial_tint.w;
+        let wdir = select(vec2<f32>(0.85, 0.52), wow_light.enh_wind.xy, length(wow_light.enh_wind.xy) > 0.1);
+        let wperp = vec2<f32>(-wdir.y, wdir.x);
+        let mp1 = P.xz * 0.055 - wdir * (ft * 0.42);
+        let mp2 = P.xz * 0.125 - (wdir * 0.72 + wperp * 0.35) * (ft * 0.68) + vec2<f32>(11.7, 5.3);
+        let wisp = cloud_shadow_noise(mp1) * 0.58 + cloud_shadow_noise(mp2) * 0.42;
+        let wisp_mod = mix(0.42, 1.48, smoothstep(0.18, 0.85, wisp));
+        let near_g = smoothstep(2.2, 16.0, dist);
+        let sigma = (0.018 + 0.068 * g_dens * g_dens) * wisp_mod;
+        let g_fog = clamp(1.0 - exp(-sigma * dist * clamp(slab_int, 0.0, 1.65)), 0.0, 0.76 * g_dens)
+            * near_g * mix(0.30, 1.0, top_fade);
+        let mist_col = mix(fog_rgb, wow_light.enh_sky_horizon.rgb * 0.88 + vec3<f32>(0.022, 0.028, 0.038), 0.22);
+        out_rgb = mix(out_rgb, mist_col, g_fog);
+    }
+    return out_rgb;
 }
 
-// 立体冷暖半球补光：给背阴建筑立面、山岩与木结构补入克制天光冷色与大地暖色弹射。
+// 立体冷暖半球补光：给背阴建筑立面、山岩与木结构补入克制天光冷色与大地暖色弹射；深邃夜晚自动收敛。
 fn eval_hemisphere_fill(albedo: vec3<f32>, N: vec3<f32>, shadow_lit: f32) -> vec3<f32> {
     let str = wow_light.enh_atmo2.y;
     if (str <= 0.001) {
@@ -555,11 +610,11 @@ fn eval_hemisphere_fill(albedo: vec3<f32>, N: vec3<f32>, shadow_lit: f32) -> vec
     let hemi_t = clamp(N.y * 0.5 + 0.5, 0.0, 1.0);
     let sky_fill = wow_light.enh_sky_zenith.rgb * 0.14;
     let gnd_fill = mix(wow_light.enh_sky_horizon.rgb, vec3<f32>(0.36, 0.29, 0.21), 0.55) * 0.095;
-    let night_keep = mix(1.0, 0.35, wow_light.grade.x);
+    let night_keep = mix(1.0, mix(0.32, 0.06, wow_light.enh_rain_fog.w), wow_light.grade.x);
     return albedo * mix(gnd_fill, sky_fill, hemi_t) * (back_w * str * night_keep);
 }
 
-// 夜间 WMO 玻璃窗菲涅尔透光与建筑错相炉火呼吸（区分木窗棂与亮玻璃，侧看呈夜空微反光）。
+// 夜间 WMO 玻璃窗柔和透光与炉火呼吸：采用高光软肩压缩与温润琥珀调和，彻底消除刺眼惨白光板。
 fn apply_window_glass_glow(
     rgb: vec3<f32>,
     base_rgb: vec3<f32>,
@@ -576,21 +631,29 @@ fn apply_window_glass_glow(
         return rgb;
     }
     let tex_luma = dot(base_rgb, vec3<f32>(0.299, 0.587, 0.114));
-    let glass_mask = smoothstep(0.08, 0.44, tex_luma);
+    let glass_mask = smoothstep(0.06, 0.58, tex_luma);
     let V = wow_normalize(view.world_position.xyz - P);
     let ndotv = abs(dot(N, V));
-    let transmit = 0.62 + 0.58 * pow(ndotv, 1.35);
-    let glass_refl = pow(1.0 - ndotv, 3.6) * 0.24;
+    let transmit = 0.42 + 0.48 * pow(ndotv, 1.15);
+    let glass_refl = pow(1.0 - ndotv, 3.8) * 0.15;
     let cell_id = floor(P * 0.25);
     let seed = fract(sin(dot(cell_id, vec3<f32>(12.9898, 78.233, 37.719))) * 43758.5453);
     let t = wow_light.enh_celestial_tint.w;
-    let flicker = 1.0 + 0.065 * sin(t * 3.7 + seed * 6.2831853)
-        + 0.030 * sin(t * 8.9 + seed * 19.3);
+    let flicker = 1.0 + 0.045 * sin(t * 3.3 + seed * 6.2831853)
+        + 0.020 * sin(t * 7.8 + seed * 19.3);
     let max_c = max(sidn_rgb.r, max(sidn_rgb.g, sidn_rgb.b));
-    let warm_col = mix(sidn_rgb / max(max_c, 0.05), vec3<f32>(1.0, 0.76, 0.38), 0.26);
-    let glow = warm_col * (0.42 * win_str * night * glass_mask * transmit * flicker);
+    let base_hue = sidn_rgb / max(max_c, 0.05);
+    let is_warm_or_neutral = sidn_rgb.r >= sidn_rgb.b * 0.85 && sidn_rgb.r >= sidn_rgb.g * 0.72;
+    let warm_mix = select(0.14, 0.42, is_warm_or_neutral);
+    let warm_col = mix(base_hue, vec3<f32>(1.0, 0.73, 0.34), warm_mix);
+    // 先把原版易发白的冷硬窗面柔和暖化，再通过高光余量软肩叠加，保留玻璃层次绝不死白过曝。
+    let soften_tint = select(vec3<f32>(0.94, 0.96, 0.96), vec3<f32>(0.96, 0.82, 0.58), is_warm_or_neutral);
+    let soft_base = mix(rgb, rgb * soften_tint, 0.42 * win_str * night * glass_mask);
+    let headroom = max(vec3<f32>(0.93) - soft_base, vec3<f32>(0.0));
+    let raw_glow = warm_col * (0.24 * win_str * night * glass_mask * transmit * flicker);
+    let glow = headroom * (raw_glow / (raw_glow + vec3<f32>(0.36)));
     let refl = wow_light.enh_sky_horizon.rgb * (glass_refl * win_str * night);
-    return clamp(rgb + glow + refl, vec3<f32>(0.0), vec3<f32>(1.0));
+    return clamp(soft_base + glow + refl, vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
 // 水下沉浸焦散光网（仅潜入清水/海水时投射到海底礁石、沉船与水下建筑）。

@@ -61,7 +61,7 @@ struct WowLight {
     // Terrain Texture Low, the half-size alpha and shadow maps (`global_light::build_light_data`).
     terrain_opts: vec4<f32>,
     // The dynamic point-light table (`global_light::build_light_data`): row 20 `.x` = live count,
-    // rows 21-36 移动端画质增强参数（原版模式全 0），then two rows per light.
+    // rows 21-37 移动端画质增强参数（原版模式全 0），then two rows per light.
     point_count: vec4<f32>,
     enh_flags: vec4<f32>,
     enh_fog: vec4<f32>,
@@ -79,6 +79,7 @@ struct WowLight {
     enh_trample3: vec4<f32>,
     enh_atmo2: vec4<f32>,
     enh_underwater: vec4<f32>,
+    enh_rain_fog: vec4<f32>,
     points: array<vec4<f32>, 512>,
 };
 @group(#{MATERIAL_BIND_GROUP}) @binding(90) var<storage, read> wow_light: WowLight;
@@ -272,7 +273,7 @@ fn fog_curve(span: vec2<f32>, rate: f32, eye_z: f32) -> f32 {
     return select(pow(linear, r), linear, r == 1.0);
 }
 
-// 阶段一逐像素多点光源（最多 8 盏近景有效灯，平滑边界软截止衰减）。
+// 阶段一逐像素多点光源（最多 8 盏近景有效灯；窗外溢光采用柔和面光半径与包裹漫射，火把保持真实点光）。
 fn point_light_pixel_sum(P: vec3<f32>, N: vec3<f32>) -> vec3<f32> {
     let near_n = min(u32(wow_light.enh_celestial.w), 32u);
     var sum = vec3<f32>(0.0);
@@ -287,13 +288,28 @@ fn point_light_pixel_sum(P: vec3<f32>, N: vec3<f32>) -> vec3<f32> {
         }
         let d = sqrt(max(d2, 1e-4));
         let win = max(1.0 - d2 / (r * r), 0.0);
-        let atten = (win * win) / (0.65 * d + 0.035 * d2 + 0.15);
-        let nl = max(dot(N, to_light / d), 0.0);
-        if (nl > 0.0) {
-            sum += wow_light.points[2u * i + 1u].rgb * (atten * nl);
-            hit = hit + 1u;
-            if (hit >= 8u) {
-                break;
+        let l_data = wow_light.points[2u * i + 1u];
+        let nl_raw = dot(N, to_light / d);
+        if (l_data.w > 0.5) {
+            // 窗外溢光：柔和核心半径 + 半包裹漫射，铺洒地面温润匀称不出现刺眼死白光斑。
+            let nl_soft = clamp((nl_raw + 0.28) / 1.28, 0.0, 1.0);
+            if (nl_soft > 0.005) {
+                let atten_w = (win * win) / (1.85 + 0.55 * d + 0.042 * d2);
+                sum += l_data.rgb * (atten_w * nl_soft);
+                hit = hit + 1u;
+                if (hit >= 8u) {
+                    break;
+                }
+            }
+        } else {
+            let nl = max(nl_raw, 0.0);
+            if (nl > 0.0) {
+                let atten = (win * win) / (0.65 * d + 0.035 * d2 + 0.15);
+                sum += l_data.rgb * (atten * nl);
+                hit = hit + 1u;
+                if (hit >= 8u) {
+                    break;
+                }
             }
         }
     }
@@ -334,58 +350,132 @@ fn eval_cloud_shadow(world_pos: vec3<f32>) -> f32 {
     return 1.0 - mask * 0.26 * str;
 }
 
-// 阶段一雨天湿润表面：朝上与程序化水洼吸湿变暗 + 天空菲涅尔微反射 + 日月与近光湿润高光。
+// 雨天水洼微涟漪斜率（近景 32 码内柔和打碎倒影，避免像涂油光滑塑料）。
+fn wet_rain_ripple(xz: vec2<f32>, t: f32) -> vec2<f32> {
+    let cell = xz * 0.95;
+    let id = floor(cell);
+    let f = fract(cell) - vec2<f32>(0.5);
+    let h = cloud_shadow_hash(id);
+    let cyc = fract(t * 1.45 + h);
+    let d = length(f);
+    let ring = d - cyc * 0.44;
+    let pulse = exp(-ring * ring * 95.0) * (1.0 - cyc);
+    let dir = f / max(d, 1e-3);
+    return dir * (ring * 3.8 * pulse);
+}
+
+// 写实雨天湿润路面：
+//   - 平坦路面形成自然多尺度不规则水洼，坡面保持湿润粗石质感；
+//   - 石板/泥土双尺度微法线扰动 + 水洼雨滴涟漪打碎反射，彻底消除虚假宽塑料光斑；
+//   - 真实距离衰减 + 掠角菲涅尔 + 区分火把（碎金微光）与窗户（柔和低眩光漫反光）。
 fn apply_wet_terrain(rgb: vec3<f32>, P: vec3<f32>, N: vec3<f32>, eye_z: f32) -> vec3<f32> {
     let wet = wow_light.enh_flags.w;
-    if (wet <= 0.01 || eye_z >= 95.0) {
+    if (wet <= 0.01 || eye_z >= 90.0) {
         return rgb;
     }
-    let dist_fade = 1.0 - smoothstep(60.0, 95.0, eye_z);
-    let up = smoothstep(0.35, 0.85, N.y);
-    let w_eff = wet * dist_fade * mix(0.12, 1.0, up);
+    let dist_fade = 1.0 - smoothstep(55.0, 90.0, eye_z);
+    let up = smoothstep(0.40, 0.88, N.y);
+    let flat_road = smoothstep(0.66, 0.94, N.y);
+    let w_eff = wet * dist_fade * mix(0.10, 1.0, up);
     if (w_eff <= 0.005) {
         return rgb;
     }
-    // 两层低频世界坐标正弦模拟自然不均匀水洼斑块，避免整体像涂油。
-    let puddle_raw = 0.5
-        + 0.30 * sin(P.x * 0.23 + sin(P.z * 0.19))
-        + 0.20 * cos(P.z * 0.31 - P.x * 0.17);
-    let puddle = smoothstep(0.25, 0.85, puddle_raw) * up;
-    var out_rgb = rgb * mix(1.0, 0.72, w_eff * mix(0.55, 1.0, puddle));
+    // 非周期多尺度水洼分布（仅平坦路面易积水，避免规则正弦条纹与斜坡积水）。
+    let pn0 = cloud_shadow_noise(P.xz * 0.11 + vec2<f32>(3.1, 7.4));
+    let pn1 = cloud_shadow_noise(P.xz * 0.29 - vec2<f32>(5.7, 2.3));
+    let puddle_raw = pn0 * 0.65 + pn1 * 0.35;
+    let puddle = smoothstep(0.40, 0.78, puddle_raw) * flat_road;
+    // 吸湿变暗：水洼和潮湿石板吸水后固有色变深沉，对比更真实。
+    var out_rgb = rgb * mix(1.0, 0.70, w_eff * mix(0.45, 0.92, puddle));
 
-    let V = normalize(view.world_position.xyz - P);
-    let ndotv = clamp(dot(N, V), 0.0, 1.0);
-    let fresnel = pow(1.0 - ndotv, 4.0);
-    // 湿润天空微反射（水洼处更明显）。
-    out_rgb += wow_light.enh_sky_zenith.rgb * (fresnel * 0.26 * w_eff * mix(0.35, 1.0, puddle));
-    // 天体湿润高光。
-    if (wow_light.enh_celestial.y > 0.03) {
-        let L = normalize(wow_light.enh_celestial.xyz);
-        let H = normalize(L + V);
-        let spec = pow(max(dot(N, H), 0.0), 48.0);
-        out_rgb += wow_light.enh_celestial_tint.rgb * (spec * 0.32 * w_eff * mix(0.35, 1.0, puddle));
+    // 程序化石板微凹凸法线 + 水洼细微雨滴涟漪（远距平滑淡出防闪烁）。
+    let micro_fade = 1.0 - smoothstep(24.0, 52.0, eye_z);
+    let g_scale = mix(0.24, 0.045, puddle) * micro_fade;
+    let nx0 = cloud_shadow_noise(P.xz * 2.4 + vec2<f32>(0.15, 0.0)) - cloud_shadow_noise(P.xz * 2.4 - vec2<f32>(0.15, 0.0));
+    let nz0 = cloud_shadow_noise(P.xz * 2.4 + vec2<f32>(0.0, 0.15)) - cloud_shadow_noise(P.xz * 2.4 - vec2<f32>(0.0, 0.15));
+    let nx1 = cloud_shadow_noise(P.xz * 5.8 + vec2<f32>(11.3, 4.7)) - 0.5;
+    let nz1 = cloud_shadow_noise(P.xz * 5.8 + vec2<f32>(2.9, 17.1)) - 0.5;
+    var slope = vec2<f32>(nx0 * 1.45 + nx1 * 0.55, nz0 * 1.45 + nz1 * 0.55) * g_scale;
+    let rain = wow_light.enh_sky_zenith.w;
+    if (rain > 0.02 && puddle > 0.10 && eye_z < 34.0) {
+        let r_fade = (1.0 - smoothstep(18.0, 34.0, eye_z)) * rain * puddle;
+        let t = wow_light.enh_celestial_tint.w;
+        slope += wet_rain_ripple(P.xz, t) * (0.042 * r_fade);
     }
-    // 近距火把/路灯在湿石板路上的暖色水光倒影（仅 45 码内取前 4 盏近灯，零压力）。
-    if (eye_z < 45.0) {
-        let near_n = min(u32(wow_light.enh_celestial.w), 4u);
+    let N_wet = normalize(vec3<f32>(N.x + slope.x, max(N.y, 0.25), N.z + slope.y));
+
+    let to_eye = view.world_position.xyz - P;
+    let V = to_eye / max(length(to_eye), 1e-4);
+    let ndotv = clamp(dot(N_wet, V), 0.0, 1.0);
+    // 物理水膜菲涅尔（F0 ≈ 0.02）：俯视脚下克制显露石材本色，前望掠角显现真实湿润天光反光。
+    let fresnel = 0.02 + 0.98 * pow(1.0 - ndotv, 4.6);
+    out_rgb += wow_light.enh_sky_zenith.rgb * (fresnel * 0.22 * w_eff * mix(0.18, 0.95, puddle));
+
+    // 天体湿润微反射（受粗糙度与微法线自然打碎，不形成生硬塑料光斑）。
+    if (wow_light.enh_celestial.y > 0.04) {
+        let L = normalize(wow_light.enh_celestial.xyz);
+        let ndotl_c = max(dot(N, L), 0.0);
+        let hc_raw = L + V;
+        let H = hc_raw / max(length(hc_raw), 1e-4);
+        let spec_c = pow(max(dot(N_wet, H), 0.0), mix(36.0, 110.0, puddle));
+        let f_c = 0.02 + 0.98 * pow(1.0 - clamp(dot(H, V), 0.0, 1.0), 5.0);
+        out_rgb += wow_light.enh_celestial_tint.rgb * (spec_c * f_c * ndotl_c * 0.28 * w_eff * mix(0.28, 0.95, puddle));
+    }
+
+    // 近距火把/路灯/窗户在湿石板路与水洼上的写实破碎反光（真实距离衰减 + 掠角菲涅尔 + 软压缩防过曝）。
+    if (eye_z < 42.0) {
+        let near_n = min(u32(wow_light.enh_celestial.w), 12u);
+        var spec_accum = vec3<f32>(0.0);
         for (var i = 0u; i < near_n; i = i + 1u) {
             let pos_range = wow_light.points[2u * i];
             let to_l = pos_range.xyz - P;
+            // 仅路面以上、真正照到当前地面的光源才投射倒影，绝不隔坡/地底穿帮。
+            if (to_l.y <= 0.25) {
+                continue;
+            }
+            let max_r = min(max(pos_range.w, 10.0), 22.0);
             let d2 = dot(to_l, to_l);
-            if (d2 >= 26.0 * 26.0) {
+            if (d2 >= max_r * max_r) {
                 continue;
             }
             let d = sqrt(max(d2, 1e-4));
-            let H = normalize(to_l / d + V);
-            let spec = pow(max(dot(N, H), 0.0), 40.0);
-            let win = max(1.0 - d2 / (26.0 * 26.0), 0.0);
-            out_rgb += wow_light.points[2u * i + 1u].rgb * (spec * win * win * 0.42 * w_eff * mix(0.4, 1.0, puddle));
+            let L_dir = to_l / d;
+            let ndotl = dot(N, L_dir);
+            if (ndotl <= 0.04) {
+                continue;
+            }
+            let hl_raw = L_dir + V;
+            let H = hl_raw / max(length(hl_raw), 1e-4);
+            let ndoth = max(dot(N_wet, H), 0.0);
+            let hdotv = clamp(dot(H, V), 0.0, 1.0);
+            // 仅低掠角显现明显水光，垂直俯视路面不会出现失真白团。
+            let F_l = 0.03 + 0.97 * pow(1.0 - hdotv, 4.5);
+            let win = max(1.0 - d2 / (max_r * max_r), 0.0);
+            let atten = (win * win) / (1.0 + 0.28 * d + 0.085 * d2);
+            let l_data = wow_light.points[2u * i + 1u];
+            if (l_data.w > 0.5) {
+                // 窗户为大面积漫射光源：仅在水洼处呈现极柔和低眩光暖晕倒影，绝不拉出刺眼塑料光束。
+                let spec_w = pow(ndoth, mix(16.0, 36.0, puddle)) * 0.14
+                    + pow(ndoth, mix(7.0, 14.0, puddle)) * 0.04;
+                spec_accum += l_data.rgb * (spec_w * F_l * atten * ndotl * w_eff * mix(0.18, 0.82, puddle));
+            } else {
+                // 火把/灯笼点光源：水洼内碎裂波光闪烁 + 湿石板细粒高光，沿视线自然延伸。
+                let spec_t = mix(
+                    pow(ndoth, 52.0) * 0.26,
+                    pow(ndoth, 135.0) * 0.72 + pow(ndoth, 28.0) * 0.10,
+                    puddle,
+                );
+                spec_accum += l_data.rgb * (spec_t * F_l * atten * (0.25 + 0.75 * ndotl) * w_eff * mix(0.30, 1.0, puddle));
+            }
         }
+        // 电影软压缩：多灯叠加时保留温润金琥珀色相，绝不炸成惨白斑块。
+        let wet_spec = spec_accum / (vec3<f32>(1.0) + spec_accum * 1.15);
+        out_rgb += wet_spec;
     }
     return clamp(out_rgb, vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
-// 立体冷暖半球补光：给背阴地形坡面补入克制的冷天光与暖土弹射，原版关闭零开销。
+// 立体冷暖半球补光：给背阴地形坡面补入克制的冷天光与暖土弹射；深邃夜晚自动压暗不冲淡暗部。
 fn eval_hemisphere_fill(albedo: vec3<f32>, N: vec3<f32>, shadow_lit: f32) -> vec3<f32> {
     let str = wow_light.enh_atmo2.y;
     if (str <= 0.001) {
@@ -397,7 +487,7 @@ fn eval_hemisphere_fill(albedo: vec3<f32>, N: vec3<f32>, shadow_lit: f32) -> vec
     let hemi_t = clamp(N.y * 0.5 + 0.5, 0.0, 1.0);
     let sky_fill = wow_light.enh_sky_zenith.rgb * 0.13;
     let gnd_fill = mix(wow_light.enh_sky_horizon.rgb, vec3<f32>(0.36, 0.29, 0.21), 0.55) * 0.085;
-    let night_keep = mix(1.0, 0.35, wow_light.grade.x);
+    let night_keep = mix(1.0, mix(0.32, 0.06, wow_light.enh_rain_fog.w), wow_light.grade.x);
     return albedo * mix(gnd_fill, sky_fill, hemi_t) * (back_w * str * night_keep);
 }
 
@@ -595,7 +685,9 @@ fn fragment(in: TerrainVsOut) -> @location(0) vec4<f32> {
     if (wow_light.fog_color.w > 0.5) {
         var factor = fog_curve(wow_light.fog_params.xy, wow_light.point_count.z, eye_z);
         var fog_rgb = wow_light.fog_color.xyz;
-        if (wow_light.enh_flags.y > 0.001 && wow_light.enh_atmo2.z <= 0.001) {
+        var g_fog = 0.0;
+        var mist_col = fog_rgb;
+        if ((wow_light.enh_flags.y > 0.001 || wow_light.enh_rain_fog.x > 0.001) && wow_light.enh_atmo2.z <= 0.001) {
             let to_pos = in.world_position.xyz - view.world_position.xyz;
             let dist = length(to_pos);
             if (wow_light.enh_fog.x > 0.00001) {
@@ -633,8 +725,42 @@ fn fragment(in: TerrainVsOut) -> @location(0) vec4<f32> {
                 let mie = pow(cos_t, 6.0) * wow_light.enh_fog.w;
                 fog_rgb = mix(fog_rgb, wow_light.enh_celestial_tint.rgb, clamp(mie, 0.0, 0.55));
             }
+            // 雨天贴地流雾：紧贴路面缓慢飘移，浓淡与高度受面板双滑块独立调节，下雪与沙尘严格为 0。
+            let g_dens = wow_light.enh_rain_fog.x;
+            if (g_dens > 0.001) {
+                let g_base = wow_light.enh_rain_fog.y;
+                let g_h = max(wow_light.enh_rain_fog.z, 1.2);
+                let y_cam = view.world_position.y - g_base;
+                let y_px = in.world_position.y - g_base;
+                let k = 1.65 / g_h;
+                let h_cam = max(y_cam, -2.0);
+                let kd_g = k * (y_px - h_cam);
+                let base_e = exp(-k * max(h_cam, 0.0));
+                let safe_kdg = select(kd_g, 1.0, abs(kd_g) < 1e-3);
+                let slab_int = select(
+                    base_e * (1.0 - exp(-clamp(kd_g, -18.0, 18.0))) / safe_kdg,
+                    base_e,
+                    abs(kd_g) < 1e-3,
+                );
+                let top_fade = 1.0 - smoothstep(g_h * 0.45, g_h * 1.55, max(y_px, 0.0));
+                let ft = wow_light.enh_celestial_tint.w;
+                let wdir = select(vec2<f32>(0.85, 0.52), wow_light.enh_wind.xy, length(wow_light.enh_wind.xy) > 0.1);
+                let wperp = vec2<f32>(-wdir.y, wdir.x);
+                let mp1 = in.world_position.xz * 0.055 - wdir * (ft * 0.42);
+                let mp2 = in.world_position.xz * 0.125 - (wdir * 0.72 + wperp * 0.35) * (ft * 0.68) + vec2<f32>(11.7, 5.3);
+                let wisp = cloud_shadow_noise(mp1) * 0.58 + cloud_shadow_noise(mp2) * 0.42;
+                let wisp_mod = mix(0.42, 1.48, smoothstep(0.18, 0.85, wisp));
+                let near_g = smoothstep(2.2, 16.0, dist);
+                let sigma = (0.018 + 0.068 * g_dens * g_dens) * wisp_mod;
+                g_fog = clamp(1.0 - exp(-sigma * dist * clamp(slab_int, 0.0, 1.65)), 0.0, 0.76 * g_dens)
+                    * near_g * mix(0.30, 1.0, top_fade);
+                mist_col = mix(fog_rgb, wow_light.enh_sky_horizon.rgb * 0.88 + vec3<f32>(0.022, 0.028, 0.038), 0.22);
+            }
         }
         tuned = mix(fog_rgb, tuned, factor);
+        if (g_fog > 0.001) {
+            tuned = mix(tuned, mist_col, g_fog);
+        }
     }
 
     // Raw gamma out: the framebuffer holds gamma bytes and blends in gamma like the reference's;

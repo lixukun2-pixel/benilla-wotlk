@@ -36,8 +36,8 @@ const MIST_DIR_Z_SCALE: f32 = 0.033_333_335;
 const MIST_PLACE_SCALE: f32 = 1.5;
 /// Per-corner alpha `linearstep(6, 18, corner→cam)·trapezoid`, uncapped: a mid-life puff past
 /// 18 yd is fully opaque.
-const MIST_ALPHA_NEAR: f32 = 6.0;
-const MIST_ALPHA_FAR: f32 = 18.0;
+pub(super) const MIST_ALPHA_NEAR: f32 = 6.0;
+pub(super) const MIST_ALPHA_FAR: f32 = 18.0;
 /// Node life, draw 8: `round((2.7 ± 0.15)·1024)` ticks of the 1024 Hz weather clock.
 const MIST_LIFE_BASE: f32 = 2.7;
 const MIST_LIFE_SCALE: f32 = 0.3;
@@ -74,6 +74,21 @@ struct MistNode {
     path: Vec<f32>,
     /// Horizontal speed in yd/s; the path index advances `speed·age/CELL`.
     planar_speed: f32,
+    /// 该雾团相对地面的贴地抬升高度（原版固定 6.0 码；雨天增强受地面雾高度滑块调节）。
+    floor_bias: f32,
+}
+
+/// 雨天地面雾增强参数（默认全关，严格遵循 3.3.5a 原版行为）。
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct MistEnhParams {
+    /// 是否启用了任意画质增强（非原版复古）。
+    pub active: bool,
+    /// 山谷高度雾增强是否开启（提前软化降雨雾气门槛）。
+    pub early_fog: bool,
+    /// 雨天地面雾浓淡（0..1）。
+    pub rain_fog_density: f32,
+    /// 雨天地面雾高度（0..1，映射贴地高度范围）。
+    pub rain_fog_height: f32,
 }
 
 /// The mist pool; it spawns only above the 0.5 density knee.
@@ -86,6 +101,12 @@ pub(super) struct Mist {
 impl Mist {
     /// A type change retires the unborn nodes; live ones finish their lives.
     pub(super) fn cut(&mut self) {
+        self.budget = 0.0;
+    }
+
+    /// 立即清空所有活跃雾团与预算（用于从画质面板切换天气、进入下雪/沙尘或关停雨雾时立刻停雾）。
+    pub(super) fn clear(&mut self) {
+        self.nodes.clear();
         self.budget = 0.0;
     }
 }
@@ -140,8 +161,27 @@ pub(super) fn run_mist(
     rng: &mut u32,
     dt: f32,
     cam_pos: Vec3,
-    early_fog: bool,
+    enh: MistEnhParams,
 ) {
+    // 下雪与沙暴天气在开启画质增强或由画质面板切换时不产生雾气，并立即清空旧雾团。
+    if (enh.active || weather.forced_override)
+        && matches!(weather.effect_kind, WeatherKind::Snow | WeatherKind::Sand)
+    {
+        mist.clear();
+        return;
+    }
+    // 面板切换回晴天时立即清空残留雾气，避免切换后继续飘散数秒。
+    if weather.forced_override && weather.effect_kind == WeatherKind::Fine {
+        mist.clear();
+        return;
+    }
+    // 开启画质增强且处于雨天时，雾团浓淡与高度完全受「雨天地面雾」双滑块控制；拉到 0% 立即停雾。
+    let enhanced_rain = enh.active && weather.effect_kind == WeatherKind::Rain;
+    if enhanced_rain && enh.rain_fog_density <= 0.001 {
+        mist.clear();
+        return;
+    }
+
     // One grid per effect: cast from the drops' spawn plane, since from the camera an indoor ray
     // starts under the ceiling and fills the room, and two planes would thrash the height cache.
     let cast_plane = cam_pos.y
@@ -155,13 +195,31 @@ pub(super) fn run_mist(
     };
     // Sand takes the rain law here; the reference's sand mist has no 0.5 knee, no ×2 and a
     // 15/4.5 radius.
-    let rate = mist_spawn_rate(
-        weather.effect_kind,
-        weather.effect_density,
-        weather.density_gain(),
-        q,
-        early_fog,
-    );
+    let rate = if enhanced_rain {
+        let rain_drive = (weather.effect_density - 0.15).max(0.0) * 1.18;
+        rain_drive.clamp(0.0, 1.0)
+            * (0.35 + 0.85 * enh.rain_fog_density)
+            * weather.density_gain()
+            * q
+    } else {
+        mist_spawn_rate(
+            weather.effect_kind,
+            weather.effect_density,
+            weather.density_gain(),
+            q,
+            enh.early_fog,
+        )
+    };
+    let floor_bias = if enhanced_rain {
+        1.1 + enh.rain_fog_height * 4.9
+    } else {
+        MIST_FLOOR
+    };
+    let ext_z = if enhanced_rain {
+        2.0 + enh.rain_fog_height * 10.0
+    } else {
+        MIST_EXT_Z
+    };
     mist.budget = accrue(mist.budget, rate, dt);
     let yaw = wind.mist_yaw();
     while mist.budget >= 1.0 && mist.nodes.len() < MIST_CAP {
@@ -174,13 +232,17 @@ pub(super) fn run_mist(
         let place = yaw
             * Vec3::new(
                 (rand01(rng) - 0.5) * MIST_EXT_XY,
-                (rand01(rng) - 0.5) * MIST_EXT_Z,
+                (rand01(rng) - 0.5) * ext_z,
                 (rand01(rng) - 0.5) * MIST_EXT_XY,
             );
         let mut pos = cam_pos - dir * MIST_PLACE_SCALE + place;
         // Over a building the ground is the roof (the grid is a max from above): rooms never fill.
         let ground = heights.ground_y(pos.x, pos.z, cast_plane, spatial, filter);
-        pos.y = MIST_FLOOR + pos.y.max(ground);
+        pos.y = if enhanced_rain {
+            ground + floor_bias + rand01(rng) * (ext_z * 0.45)
+        } else {
+            floor_bias + pos.y.max(ground)
+        };
         // The lookahead: bake the path's ground, then cut life at the first slope jump (a wall).
         let planar = Vec3::new(dir.x, 0.0, dir.z);
         let planar_speed = planar.length();
@@ -212,18 +274,19 @@ pub(super) fn run_mist(
             life,
             path,
             planar_speed,
+            floor_bias,
         });
     }
     for n in &mut mist.nodes {
         n.age += dt;
-        // `pos += dt·dir + 0.5·dt²·tail`; the follow target lerps the baked path (+6), and below
+        // `pos += dt·dir + 0.5·dt²·tail`; the follow target lerps the baked path (+floor_bias), and below
         // it the tail grows and z steps up, capped per frame.
         n.pos += n.dir * dt + Vec3::splat(0.5 * dt * dt * n.tail);
         let idx = (n.planar_speed * n.age / CELL).max(0.0);
         let (lo, hi) = (idx.floor() as usize, idx.ceil() as usize);
         let last = n.path.len() - 1;
         let (a, b) = (n.path[lo.min(last)], n.path[hi.min(last)]);
-        let target = a + (b - a) * idx.fract() + MIST_FLOOR;
+        let target = a + (b - a) * idx.fract() + n.floor_bias;
         if n.pos.y < target {
             n.tail += MIST_TAIL_RISE;
             n.pos.y = (n.pos.y + MIST_Z_STEP_CAP).min(target);
@@ -241,9 +304,15 @@ pub(super) fn push_mist(
     cam_up: Vec3,
     cam_pos: Vec3,
     fog_color: [f32; 3],
+    alpha_scale: f32,
+    near_far: (f32, f32),
 ) {
+    if alpha_scale <= 0.001 {
+        return;
+    }
     let r = cam_right * MIST_HALF;
     let u = cam_up * MIST_HALF;
+    let span = (near_far.1 - near_far.0).max(0.5);
     for node in mist.nodes.iter().take(MIST_CAP) {
         // A wall-bound puff's life was cut at spawn, so this same ramp fades it before the wall.
         let trapezoid = (node.age / MIST_FADE_S).clamp(0.0, 1.0)
@@ -256,13 +325,16 @@ pub(super) fn push_mist(
             (c + r + u, [1.0, 0.0]),
             (c - r + u, [0.0, 0.0]),
         ] {
-            let dist_a = ((corner.distance(cam_pos) - MIST_ALPHA_NEAR)
-                / (MIST_ALPHA_FAR - MIST_ALPHA_NEAR))
-                .clamp(0.0, 1.0);
+            let dist_a = ((corner.distance(cam_pos) - near_far.0) / span).clamp(0.0, 1.0);
             out.push(crate::particles::buffer::EffectVertex {
                 pos: corner.to_array(),
                 uv,
-                color: [fog_color[0], fog_color[1], fog_color[2], dist_a * trapezoid],
+                color: [
+                    fog_color[0],
+                    fog_color[1],
+                    fog_color[2],
+                    (dist_a * trapezoid * alpha_scale).clamp(0.0, 1.0),
+                ],
             });
         }
     }

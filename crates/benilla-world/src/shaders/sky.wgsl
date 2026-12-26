@@ -199,13 +199,14 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
         col = mix(s1, sky.sky0.rgb, mix(t, t * t * (3.0 - 2.0 * t), atmo_str));
     }
 
-    // 深邃夜晚天穹同步压暗（与地面 `night_darken` 匹配，地平线与天顶过渡更沉稳深邃）。
+    // 深邃夜晚天穹同步压暗（采用渐进深邃曲线，与地面 `night_darken` 匹配，100% 呈现深沉静谧夜空）。
     if (night_dim > 0.001) {
+        let nd_deep = night_dim * (0.65 + 0.35 * night_dim);
         let zenith_w = smoothstep(0.0, 0.45, max(dir.y, 0.0));
         let dim_rgb = vec3<f32>(
-            1.0 - mix(0.42, 0.56, zenith_w) * night_dim,
-            1.0 - mix(0.40, 0.52, zenith_w) * night_dim,
-            1.0 - mix(0.34, 0.40, zenith_w) * night_dim,
+            1.0 - mix(0.72, 0.82, zenith_w) * nd_deep,
+            1.0 - mix(0.68, 0.78, zenith_w) * nd_deep,
+            1.0 - mix(0.58, 0.68, zenith_w) * nd_deep,
         );
         col = col * dim_rgb;
     }

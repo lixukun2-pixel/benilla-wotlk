@@ -71,8 +71,8 @@ struct WowLight {
     // Rows 18-19: the interior fog, the 4 s camera-in-WMO MFOG crossfade (the scene fog outdoors).
     wmo_fog_color: vec4<f32>,    // rgb interior fog (gamma); w = enable (mirrors fog_color.w)
     wmo_fog_params: vec4<f32>,   // x = start yd, y = end yd; zw unused
-    // Row 20 `.x` = the point-light count, rows 21-36 移动端画质增强参数（原版模式全 0），
-    // then per light `[pos.xyz, range]`, `[rgb, 0]`.
+    // Row 20 `.x` = the point-light count, rows 21-37 移动端画质增强参数（原版模式全 0），
+    // then per light `[pos.xyz, range]`, `[rgb, kind_flag]`.
     point_count: vec4<f32>,
     enh_flags: vec4<f32>,
     enh_fog: vec4<f32>,
@@ -90,6 +90,7 @@ struct WowLight {
     enh_trample3: vec4<f32>,
     enh_atmo2: vec4<f32>,
     enh_underwater: vec4<f32>,
+    enh_rain_fog: vec4<f32>,
     points: array<vec4<f32>, 512>,
     // The interior-prop SH probes, 7 rows per slot (`MAX_PROP_PROBES` = 8192 slots). Only this
     // shader declares this tail; the other shaders bind the same buffer by its prefix.

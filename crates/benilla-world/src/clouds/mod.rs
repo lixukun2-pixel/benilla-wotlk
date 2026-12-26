@@ -183,6 +183,7 @@ fn tick_clouds(
                     [0.62, 0.76, 0.96]
                 };
                 let nd = (enh.night_darken * light.sidn_night).clamp(0.0, 1.0);
+                let nd_deep = nd * (0.65 + 0.35 * nd);
                 let eff_cov = light
                     .cloud_density
                     .max(light.storm_bcc * 0.85)
@@ -194,7 +195,7 @@ fn tick_clouds(
                     (time.elapsed_secs_f64() % 3600.0) as f32
                 };
                 let wind_mul = 1.0 + 1.4 * light.storm_bcc + if storm_boost { 0.6 } else { 0.0 };
-                let fog_dim = 1.0 - 0.42 * nd;
+                let fog_dim = 1.0 - 0.72 * nd_deep;
                 (
                     Vec4::new(enh.volumetric_clouds, eff_cov, anim_t, light.storm_bcc),
                     Vec4::new(dir.x, dir.y, dir.z, if sun_up { 1.0 } else { 0.0 }),

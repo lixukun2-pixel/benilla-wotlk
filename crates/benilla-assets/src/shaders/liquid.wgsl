@@ -75,7 +75,8 @@ struct WowLight {
     enh_trample3: vec4<f32>,       // 34 踩草尾迹 3
     enh_atmo2: vec4<f32>,          // 35 x = 雨天积雾, y = 夜窗立体光影, z = 水下焦散, w = 水面 Y
     enh_underwater: vec4<f32>,     // 36 rgb = 水下深水吸收色, w = 相机入水深度
-    points: array<vec4<f32>, 512>, // 37+ 动态点光源表（供夜间水面灯光倒影）
+    enh_rain_fog: vec4<f32>,       // 37 x = 雨天地面雾浓淡, y = 地面基准 Y, z = 雾层高度, w = 深邃夜色
+    points: array<vec4<f32>, 512>, // 38+ 动态点光源表（供夜间水面灯光倒影）
 };
 @group(#{MATERIAL_BIND_GROUP}) @binding(90) var<storage, read> wow_light: WowLight;
 
@@ -125,6 +126,23 @@ fn fog_curve(span: vec2<f32>, rate: f32, eye_z: f32) -> f32 {
     return select(pow(linear, r), linear, r == 1.0);
 }
 
+fn liquid_mist_hash(p: vec2<f32>) -> f32 {
+    var p3 = fract(vec3<f32>(p.x, p.y, p.x) * 0.1031);
+    p3 += dot(p3, p3.yzx + vec3<f32>(33.33));
+    return fract((p3.x + p3.y) * p3.z);
+}
+
+fn liquid_mist_noise(p: vec2<f32>) -> f32 {
+    let i = floor(p);
+    let f = fract(p);
+    let u = f * f * (3.0 - 2.0 * f);
+    return mix(
+        mix(liquid_mist_hash(i), liquid_mist_hash(i + vec2<f32>(1.0, 0.0)), u.x),
+        mix(liquid_mist_hash(i + vec2<f32>(0.0, 1.0)), liquid_mist_hash(i + vec2<f32>(1.0, 1.0)), u.x),
+        u.y,
+    );
+}
+
 // 计算当前片元的大气雾颜色与可见度系数（`vec4(fog_rgb, factor)`；`factor == 1` 表示无雾）。
 fn eval_fog(world_pos: vec3<f32>, room_fog: u32) -> vec4<f32> {
     var fog_color = wow_light.fog_color;
@@ -145,8 +163,8 @@ fn eval_fog(world_pos: vec3<f32>, room_fog: u32) -> vec4<f32> {
     let eye_z = -(view.view_from_world * vec4<f32>(world_pos, 1.0)).z;
     var factor = fog_curve(fog_span, fog_rate, eye_z);
     var out_fog_rgb = fog_color.xyz;
-    // 大气增强：室外水面叠加独立的解析指数高度雾与天体前向散射。
-    if (wow_light.enh_flags.y > 0.001 && !is_interior_fog) {
+    // 大气增强：室外水面叠加独立的解析指数高度雾、天体前向散射与雨天贴地流雾。
+    if ((wow_light.enh_flags.y > 0.001 || wow_light.enh_rain_fog.x > 0.001) && !is_interior_fog) {
         let to_pos = world_pos - view.world_position.xyz;
         let dist = length(to_pos);
         if (wow_light.enh_fog.x > 0.00001) {
@@ -169,6 +187,42 @@ fn eval_fog(world_pos: vec3<f32>, room_fog: u32) -> vec4<f32> {
             let cos_t = max(dot(v_dir, wow_light.enh_celestial.xyz), 0.0);
             let mie = pow(cos_t, 6.0) * wow_light.enh_fog.w;
             out_fog_rgb = mix(out_fog_rgb, wow_light.enh_celestial_tint.rgb, clamp(mie, 0.0, 0.55));
+        }
+        let g_dens = wow_light.enh_rain_fog.x;
+        if (g_dens > 0.001) {
+            let g_base = wow_light.enh_rain_fog.y;
+            let g_h = max(wow_light.enh_rain_fog.z, 1.2);
+            let y_cam = view.world_position.y - g_base;
+            let y_px = world_pos.y - g_base;
+            let k = 1.65 / g_h;
+            let h_cam = max(y_cam, -2.0);
+            let kd_g = k * (y_px - h_cam);
+            let base_e = exp(-k * max(h_cam, 0.0));
+            let safe_kdg = select(kd_g, 1.0, abs(kd_g) < 1e-3);
+            let slab_int = select(
+                base_e * (1.0 - exp(-clamp(kd_g, -18.0, 18.0))) / safe_kdg,
+                base_e,
+                abs(kd_g) < 1e-3,
+            );
+            let top_fade = 1.0 - smoothstep(g_h * 0.45, g_h * 1.55, max(y_px, 0.0));
+            let ft = wow_light.enh_celestial_tint.w;
+            let wdir = select(vec2<f32>(0.85, 0.52), wow_light.enh_wind.xy, length(wow_light.enh_wind.xy) > 0.1);
+            let wperp = vec2<f32>(-wdir.y, wdir.x);
+            let mp1 = world_pos.xz * 0.055 - wdir * (ft * 0.42);
+            let mp2 = world_pos.xz * 0.125 - (wdir * 0.72 + wperp * 0.35) * (ft * 0.68) + vec2<f32>(11.7, 5.3);
+            let wisp = liquid_mist_noise(mp1) * 0.58 + liquid_mist_noise(mp2) * 0.42;
+            let wisp_mod = mix(0.42, 1.48, smoothstep(0.18, 0.85, wisp));
+            let near_g = smoothstep(2.2, 16.0, dist);
+            let sigma = (0.018 + 0.068 * g_dens * g_dens) * wisp_mod;
+            let g_fog = clamp(1.0 - exp(-sigma * dist * clamp(slab_int, 0.0, 1.65)), 0.0, 0.76 * g_dens)
+                * near_g * mix(0.30, 1.0, top_fade);
+            if (g_fog > 0.001) {
+                let mist_col = mix(out_fog_rgb, wow_light.enh_sky_horizon.rgb * 0.88 + vec3<f32>(0.022, 0.028, 0.038), 0.22);
+                let total_vis = factor * (1.0 - g_fog);
+                let total_fog_w = max(1.0 - total_vis, 1e-4);
+                out_fog_rgb = (out_fog_rgb * ((1.0 - factor) * (1.0 - g_fog)) + mist_col * g_fog) / total_fog_w;
+                factor = total_vis;
+            }
         }
     }
     return vec4<f32>(out_fog_rgb, factor);
@@ -580,8 +634,9 @@ fn shade_realistic_water(
             let ndoth_l = clamp(dot(N, h_l), 0.0, 1.0);
             let spec_l = pow(ndoth_l, 72.0) * 0.65 + pow(ndoth_l, 16.0) * 0.16;
             let win = max(1.0 - d2 / (max_r * max_r), 0.0);
-            let l_rgb = wow_light.points[2u * i + 1u].rgb;
-            spec_add += l_rgb * (spec_l * win * win);
+            let l_data = wow_light.points[2u * i + 1u];
+            let kind_mul = select(1.0, 0.36, l_data.w > 0.5);
+            spec_add += l_data.rgb * (spec_l * win * win * kind_mul);
         }
     }
     spec_add *= fog.w;

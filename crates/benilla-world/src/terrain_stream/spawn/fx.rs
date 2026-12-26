@@ -110,10 +110,10 @@ pub(super) fn spawn_wmo_lights_for(
 const MAX_WINDOW_SPILL_PER_WMO: usize = 12;
 /// 室外窗户簇合并半径（码）：相邻紧挨的窗格自动合并为一盏柔和窗外暖光。
 const WINDOW_CLUSTER_RADIUS: f32 = 4.8;
-/// 窗外暖光沿窗面法线向室外推出的距离（码），确保充分照亮窗沿、墙体与前方地面。
-const WINDOW_SPILL_OUTSET: f32 = 1.15;
-/// 窗外暖光有效照明半径（码），紧凑克制不串门、不抢火把主次。
-const WINDOW_SPILL_RANGE: f32 = 15.0;
+/// 窗外暖光沿窗面法线向室外推出的距离（码），略远离窗棂以柔和漫射墙面与门前路面，避免死白光斑。
+const WINDOW_SPILL_OUTSET: f32 = 1.45;
+/// 窗外暖光有效照明半径（码），柔和扩散、自然衰减不抢火把主次。
+const WINDOW_SPILL_RANGE: f32 = 16.5;
 
 #[derive(Clone, Debug)]
 struct WindowCluster {
@@ -248,11 +248,11 @@ fn extract_wmo_window_spill_lights<'a>(
             let pos = center + n * WINDOW_SPILL_OUTSET;
             let raw_col = c.color_sum / c.weight_sum;
             let max_c = raw_col.max_element().max(0.05);
-            // 保留原版建筑色相（暴风城暖黄/幽暗城幽绿/达拉然紫金），轻微偏向温暖通透。
-            let norm_col = (raw_col / max_c).lerp(Vec3::new(1.0, 0.78, 0.44), 0.22);
-            // 大窗户略明亮，小阁楼窗更柔和。
-            let size_gain = (0.68 + 0.32 * (c.weight_sum / 6.0).clamp(0.0, 1.0)).clamp(0.68, 1.05);
-            (pos, norm_col.to_array(), size_gain * 0.88)
+            // 保留原版建筑色相（暴风城暖黄/幽暗城幽绿/达拉然紫金），微偏柔和暖琥珀以消除生硬白光感。
+            let norm_col = (raw_col / max_c).lerp(Vec3::new(1.0, 0.74, 0.38), 0.26);
+            // 大窗户略明亮，小阁楼窗更柔和；整体控制克制，配合片元柔和面光衰减呈现温润烛火晕染。
+            let size_gain = (0.64 + 0.32 * (c.weight_sum / 6.0).clamp(0.0, 1.0)).clamp(0.64, 0.96);
+            (pos, norm_col.to_array(), size_gain * 0.62)
         })
         .collect()
 }

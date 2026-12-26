@@ -131,8 +131,9 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
     let silver = clamp(hg_phase(cos_l, 0.72) * 0.42 + pow(cos_l, 8.0) * 0.35, 0.0, 1.6);
     let storm_clear = clamp(1.0 - 0.65 * storm_bcc, 0.15, 1.0);
 
-    // 色彩尊重地区 Light.dbc 云调色盘，并在深邃夜晚平滑压暗成清冷月云。
-    let night_scale = mix(1.0, 0.48, nd);
+    // 色彩尊重地区 Light.dbc 云调色盘，并在深邃夜晚平滑压暗成深沉月云。
+    let nd_deep = nd * (0.65 + 0.35 * nd);
+    let night_scale = mix(1.0, 0.22, nd_deep);
     let lit_col = mix(c.cloud_sun.rgb, c.cel_tint.rgb, 0.35) * mix(0.68, 1.08, sun_up) * night_scale;
     let dark_base = max(c.cloud_base.rgb * 0.72, c.fog_color.rgb * 0.52) * mix(0.85, 0.55, storm_bcc) * night_scale;
     let light_energy = clamp(beer * (0.55 + 0.55 * powder) + silver * (1.0 - cum_density * 0.55) * storm_clear, 0.08, 1.55);
