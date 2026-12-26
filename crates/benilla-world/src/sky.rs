@@ -22,7 +22,7 @@ use bevy::render::render_resource::{
 use bevy::shader::ShaderRef;
 
 use crate::dev_state::DebugState;
-use crate::lighting::WowLighting;
+use crate::lighting::{StormVisualState, VisualEnhancement, WowLighting};
 use crate::view::WorldCamera;
 use benilla_assets::AssetSet;
 
@@ -55,6 +55,18 @@ pub struct SkyExt {
     /// sun azimuth `atan2(sun.z, sun.x)` in radians, `zw` reserved.
     #[uniform(100)]
     pub(crate) warp: Vec4,
+    /// 物理大气主天体：`xyz` = 主天体单位方向（白天太阳/夜晚白月），`w` = `sky_atmosphere` 强度（0=原版）。
+    #[uniform(100)]
+    pub(crate) enh_celestial: Vec4,
+    /// 天体散射色温与银河可见度：`rgb` = 主天体光色，`w` = 夜空银河权重。
+    #[uniform(100)]
+    pub(crate) enh_tint: Vec4,
+    /// 雷暴闪电天穹散射：`xyz` = 闪电爆发方向，`w` = 瞬时闪电强度（0..1）。
+    #[uniform(100)]
+    pub(crate) enh_storm: Vec4,
+    /// 雷暴电弧与环境调和：`x` = 锯齿电弧核心可见度，`y` = 电弧形态种子，`z` = `storm_bcc`，`w` = 深邃夜色压暗系数。
+    #[uniform(100)]
+    pub(crate) enh_storm2: Vec4,
 }
 
 impl MaterialExtension for SkyExt {
@@ -192,6 +204,10 @@ fn setup_sky(
             sky4: col([0.78, 0.86, 0.95]),
             fog: col([0.55, 0.72, 0.92]),
             warp: Vec4::ZERO, // update_sky_colors fills S + sun azimuth each frame
+            enh_celestial: Vec4::ZERO,
+            enh_tint: Vec4::ZERO,
+            enh_storm: Vec4::ZERO,
+            enh_storm2: Vec4::ZERO,
         },
     });
     commands.spawn((
@@ -254,12 +270,32 @@ fn apply_sky_visibility(
 /// Push the time-of-day sky stops and fog colour (`WowLighting`) into the dome material.
 fn update_sky_colors(
     light: Res<WowLighting>,
+    enhance: Option<Res<VisualEnhancement>>,
+    storm: Option<Res<StormVisualState>>,
     dome: Query<&MeshMaterial3d<SkyMaterial>, With<Sky>>,
     mut materials: ResMut<Assets<SkyMaterial>>,
 ) {
     let Ok(handle) = dome.single() else {
         return;
     };
+    let enh = enhance
+        .as_deref()
+        .map_or(VisualEnhancement::VANILLA, |e| e.sanitized());
+    let storm_s = storm.as_deref();
+    let nd = (enh.night_darken * light.sidn_night).clamp(0.0, 1.0);
+    let flash = if enh.is_vanilla() {
+        0.0
+    } else {
+        storm_s.map_or(0.0, |s| s.flash_intensity)
+    };
+    let bolt = if enh.is_vanilla() {
+        0.0
+    } else {
+        storm_s.map_or(0.0, |s| s.bolt_alpha)
+    };
+    let bolt_seed = storm_s.map_or(0.0, |s| s.bolt_seed);
+    let flash_dir = storm_s.map_or(Vec3::Y, |s| s.lightning_dir);
+
     // Quantized to bytes (Light.dbc stops are byte colours) and write-gated, since a `get_mut`
     // alone re-uploads the material.
     let sky: Vec<Vec4> = light
@@ -280,6 +316,37 @@ fn update_sky_colors(
         0.0,
         0.0,
     );
+
+    let (enh_celestial, enh_tint, enh_storm, enh_storm2) = if enh.is_vanilla() {
+        (Vec4::ZERO, Vec4::ZERO, Vec4::ZERO, Vec4::ZERO)
+    } else {
+        let sun_up = light.celestial_dir.y > 0.02;
+        let cel_dir = if sun_up {
+            light.celestial_dir.normalize_or(Vec3::Y)
+        } else {
+            light.moon_dir_white.normalize_or(Vec3::Y)
+        };
+        let cel_rgb = if sun_up {
+            light.celestial_tint
+        } else {
+            [0.62, 0.76, 0.96]
+        };
+        let galaxy_vis =
+            (light.star_alpha * (1.0 - light.storm_bcc) * enh.sky_atmosphere).clamp(0.0, 1.0);
+        let q = |v: f32| benilla_assets::quantize(v, 1024.0);
+        (
+            Vec4::new(
+                q(cel_dir.x),
+                q(cel_dir.y),
+                q(cel_dir.z),
+                q(enh.sky_atmosphere),
+            ),
+            Vec4::new(q(cel_rgb[0]), q(cel_rgb[1]), q(cel_rgb[2]), q(galaxy_vis)),
+            Vec4::new(q(flash_dir.x), q(flash_dir.y), q(flash_dir.z), q(flash)),
+            Vec4::new(q(bolt), q(bolt_seed), q(light.storm_bcc), q(nd)),
+        )
+    };
+
     benilla_assets::write_gated(
         &mut materials,
         &handle.0,
@@ -291,6 +358,10 @@ fn update_sky_colors(
                 || m.extension.sky4 != sky[4]
                 || m.extension.fog != fog
                 || m.extension.warp != warp
+                || m.extension.enh_celestial != enh_celestial
+                || m.extension.enh_tint != enh_tint
+                || m.extension.enh_storm != enh_storm
+                || m.extension.enh_storm2 != enh_storm2
         },
         |m| {
             m.extension.sky0 = sky[0];
@@ -300,6 +371,10 @@ fn update_sky_colors(
             m.extension.sky4 = sky[4];
             m.extension.fog = fog;
             m.extension.warp = warp;
+            m.extension.enh_celestial = enh_celestial;
+            m.extension.enh_tint = enh_tint;
+            m.extension.enh_storm = enh_storm;
+            m.extension.enh_storm2 = enh_storm2;
         },
     );
 }

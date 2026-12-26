@@ -72,6 +72,53 @@ impl SoundKitCatalog {
             .and_then(|id| self.kits.get(id))
     }
 
+    /// 从当前客户端 MPQ 的 `SoundEntries.dbc` 中发现可用的非循环环境雷鸣音效 kit 列表，
+    /// 供雷暴闪电延迟触发原汁原味的 3.3.5a 雷声（不硬编码外部音频文件）。
+    pub fn thunder_kit_ids(&self) -> Vec<u32> {
+        let mut env_hits: Vec<u32> = Vec::new();
+        let mut fallback_hits: Vec<u32> = Vec::new();
+        for kit in self.kits.values() {
+            if kit.files.is_empty() || (kit.flags & sound_kit_flags::LOOPING) != 0 {
+                continue;
+            }
+            let lower = kit.name.to_ascii_lowercase();
+            if !lower.contains("thunder") {
+                continue;
+            }
+            // 排除明显的法术/怪物施法音效，保留天气/自然雷声。
+            if lower.contains("clap")
+                || lower.contains("fury")
+                || lower.contains("bluff")
+                || lower.contains("lizard")
+                || lower.contains("stomp")
+                || lower.contains("impact")
+                || lower.contains("spell")
+                || lower.contains("cast")
+                || lower.contains("precast")
+            {
+                continue;
+            }
+            if lower.contains("weather")
+                || lower.contains("ambience")
+                || lower.contains("storm")
+                || lower.contains("distant")
+                || kit.sound_type == 50
+            {
+                env_hits.push(kit.id);
+            } else {
+                fallback_hits.push(kit.id);
+            }
+        }
+        let mut out = if !env_hits.is_empty() {
+            env_hits
+        } else {
+            fallback_hits
+        };
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
     pub fn len(&self) -> usize {
         self.kits.len()
     }

@@ -7,7 +7,8 @@
 use bevy::pbr::MaterialPlugin;
 use bevy::prelude::*;
 
-use crate::lighting::WowLighting;
+use crate::lighting::{StormVisualState, VisualEnhancement, WowLighting};
+use crate::weather::WeatherState;
 use benilla_assets::AssetSet;
 
 mod kernel;
@@ -83,9 +84,13 @@ impl Plugin for CloudsPlugin {
 
 /// Advances the coverage field (a full rebuild first, then the 10 Hz band scroll) and re-uploads
 /// its texels when they change, as the reference does per regen.
+#[allow(clippy::too_many_arguments)]
 fn tick_clouds(
     mut cov: ResMut<CloudCoverage>,
     light: Res<WowLighting>,
+    enhance: Option<Res<VisualEnhancement>>,
+    storm: Option<Res<StormVisualState>>,
+    weather: Option<Res<WeatherState>>,
     time: Res<Time>,
     clock: Option<Res<layer::CloudLayer>>,
     mut images: ResMut<Assets<Image>>,
@@ -137,8 +142,21 @@ fn tick_clouds(
     } else {
         cov.kernel.tick(time.delta_secs(), density, &frame)
     };
-    if changed {
-        if let Some(layer) = clock.as_ref() {
+
+    let enh = enhance
+        .as_deref()
+        .map_or(VisualEnhancement::VANILLA, |e| e.sanitized());
+    let storm_flash = if enh.is_vanilla() {
+        0.0
+    } else {
+        storm.as_deref().map_or(0.0, |s| s.flash_intensity)
+    };
+    let flash_dir = storm.as_deref().map_or(Vec3::Y, |s| s.lightning_dir);
+    let storm_boost = weather.as_deref().is_some_and(|w| w.thunderstorm_mode);
+    let enh_active = enh.volumetric_clouds > 0.001 || storm_flash > 0.001;
+
+    if let Some(layer) = clock.as_ref() {
+        if changed {
             if let Some(image) = images.get_mut(&layer.image) {
                 image
                     .data
@@ -150,5 +168,90 @@ fn tick_clouds(
                 materials.get_mut(&layer.material);
             }
         }
+        // 同步 GPU 立体云与雷暴云内爆闪参数；原版且无闪电时零写入。
+        let (enh_params, cel_dir, cel_tint, cloud_sun, cloud_base, fog_color, fdir_v) =
+            if enh_active {
+                let sun_up = light.celestial_dir.y > 0.02;
+                let dir = if sun_up {
+                    light.celestial_dir.normalize_or(Vec3::Y)
+                } else {
+                    light.moon_dir_white.normalize_or(Vec3::Y)
+                };
+                let tint = if sun_up {
+                    light.celestial_tint
+                } else {
+                    [0.62, 0.76, 0.96]
+                };
+                let nd = (enh.night_darken * light.sidn_night).clamp(0.0, 1.0);
+                let eff_cov = light
+                    .cloud_density
+                    .max(light.storm_bcc * 0.85)
+                    .max(if storm_boost { 0.88 } else { 0.0 })
+                    .clamp(0.0, 1.0);
+                let anim_t = if cov.frozen {
+                    0.0
+                } else {
+                    (time.elapsed_secs_f64() % 3600.0) as f32
+                };
+                let wind_mul = 1.0 + 1.4 * light.storm_bcc + if storm_boost { 0.6 } else { 0.0 };
+                let fog_dim = 1.0 - 0.42 * nd;
+                (
+                    Vec4::new(enh.volumetric_clouds, eff_cov, anim_t, light.storm_bcc),
+                    Vec4::new(dir.x, dir.y, dir.z, if sun_up { 1.0 } else { 0.0 }),
+                    Vec4::new(tint[0], tint[1], tint[2], nd),
+                    Vec4::new(
+                        light.cloud_colors[0][0],
+                        light.cloud_colors[0][1],
+                        light.cloud_colors[0][2],
+                        storm_flash,
+                    ),
+                    Vec4::new(
+                        light.cloud_colors[2][0],
+                        light.cloud_colors[2][1],
+                        light.cloud_colors[2][2],
+                        wind_mul,
+                    ),
+                    Vec4::new(
+                        light.fog_color[0] * fog_dim,
+                        light.fog_color[1] * fog_dim,
+                        light.fog_color[2] * fog_dim,
+                        0.0,
+                    ),
+                    Vec4::new(flash_dir.x, flash_dir.y, flash_dir.z, 0.0),
+                )
+            } else {
+                (
+                    Vec4::ZERO,
+                    Vec4::Y,
+                    Vec4::ONE,
+                    Vec4::ONE,
+                    Vec4::ZERO,
+                    Vec4::ZERO,
+                    Vec4::Y,
+                )
+            };
+
+        benilla_assets::write_gated(
+            &mut materials,
+            &layer.material,
+            |m| {
+                m.extension.enh_params != enh_params
+                    || m.extension.cel_dir != cel_dir
+                    || m.extension.cel_tint != cel_tint
+                    || m.extension.cloud_sun != cloud_sun
+                    || m.extension.cloud_base != cloud_base
+                    || m.extension.fog_color != fog_color
+                    || m.extension.flash_dir != fdir_v
+            },
+            |m| {
+                m.extension.enh_params = enh_params;
+                m.extension.cel_dir = cel_dir;
+                m.extension.cel_tint = cel_tint;
+                m.extension.cloud_sun = cloud_sun;
+                m.extension.cloud_base = cloud_base;
+                m.extension.fog_color = fog_color;
+                m.extension.flash_dir = fdir_v;
+            },
+        );
     }
 }

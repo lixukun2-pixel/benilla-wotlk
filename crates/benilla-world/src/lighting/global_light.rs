@@ -11,7 +11,7 @@ use bevy::render::render_resource::{Buffer, BufferDescriptor, BufferUsages};
 use bevy::render::renderer::{RenderDevice, RenderQueue};
 use bevy::render::{Render, RenderApp, RenderSystems};
 
-use super::enhance::VisualEnhancement;
+use super::enhance::{lightning_envelope, StormVisualState, VisualEnhancement};
 use super::prop_probes::MAX_PROP_PROBES;
 use super::{sh, WowLighting};
 use crate::dev_state::DebugState;
@@ -35,14 +35,17 @@ use crate::world_map::CurrentMap;
 ///      interior-tagged content in place of 4-5 ·
 ///   20 point_count (x = live entries, y = the horizon's far plane, read by `wdl`, z = the scene
 ///      fog's rate, w = the interior fog's) ·
-///   21-26 移动端画质增强参数（默认全 0 走原版路径）：
+///   21-29 移动端画质增强参数（默认全 0 走原版路径）：
 ///      21 enh_flags (`x`=清澈活水, `y`=大气强度, `z`=逐像素多点光, `w`=平滑雨天湿润度) ·
 ///      22 enh_fog (`x`=高度雾密度, `y`=高度衰减 k, `z`=平滑低谷基准高度, `w`=天体散射强度) ·
 ///      23 enh_celestial (`xyz`=当前主天体方向, `w`=85 yd 内近景光源数) ·
 ///      24 enh_sky_horizon (`rgb`=地平线天色, `w`=水面写实倒影/折射强度) ·
 ///      25 enh_sky_zenith (`rgb`=高空天色, `w`=实时降雨涟漪强度) ·
 ///      26 enh_celestial_tint (`rgb`=天体散射与波光色, `w`=截断动画时钟秒) ·
-///   27+ the point-light table, two rows per light,
+///      27 enh_sky_storm (`x`=物理大气与星空, `y`=立体体积云与云影, `z`=闪电脉冲亮度, `w`=有效云覆盖度) ·
+///      28 enh_lightning (`xyz`=闪电爆发天穹方向, `w`=锯齿电弧可见度) ·
+///      29 enh_extra (`x`=室外大地云影有效强度, `y`=星空系数, `z`=暴风融合度 `storm_bcc`, `w`=预留) ·
+///   30+ the point-light table, two rows per light,
 ///      `[pos.xyz, range]` and `[rgb, 0]`, here because Bevy's clusterable buffer is
 ///      fragment-only in the view layout and the point term is per vertex.
 ///
@@ -56,8 +59,8 @@ struct LightStd430 {
     points: [[f32; 4]; 2 * MAX_POINT_LIGHTS],
 }
 
-/// Header row count of the layout above (rows 0..=26), which every light blob sizes against.
-pub const LIGHT_HEADER_ROWS: usize = 27;
+/// Header row count of the layout above (rows 0..=29), which every light blob sizes against.
+pub const LIGHT_HEADER_ROWS: usize = 30;
 
 /// Packs the model-lighting core from `(ambient, diffuse, sun_dir)` and leaves every other lane
 /// alone: rows 0-2, the SH block (6-11 and 12 `.xyz`, ambient in the DC `.w` lanes) and the sun's
@@ -210,8 +213,7 @@ pub(super) fn per_frame_blob_bytes() -> u64 {
     std::mem::size_of::<LightStd430>() as u64
 }
 
-/// 阶段一画质增强每帧平滑态（挂载于 `build_light_data` 的 `Local`，零额外 ECS 系统）。
-#[derive(Default)]
+/// 画质增强每帧平滑态与雷暴闪电状态机（挂载于 `build_light_data` 的 `Local`，零额外 ECS 系统）。
 struct EnhFrameState {
     /// 平滑跟踪后的相机海拔高度，用于计算各海拔地图自适应的高度雾基准面。
     smooth_cam_y: Option<f32>,
@@ -221,18 +223,66 @@ struct EnhFrameState {
     last_map: Option<u32>,
     /// 上一帧相机世界坐标，大跨度瞬移时直接重置高度缓存。
     last_cam: Option<Vec3>,
+    /// 雷暴随机源（xorshift32，非零初值）。
+    storm_rng: u32,
+    /// 距离下一次闪电触发的倒计时（秒）。
+    next_flash_in: f32,
+    /// 当前闪电已持续的秒数（`< 0.0` 表示当前无活跃闪电）。
+    flash_age: f32,
+    /// 本次闪电是否为双脉冲（主闪 + 余闪）。
+    flash_double: bool,
+    /// 本次闪电爆发方向（天穹单位向量）。
+    flash_dir: Vec3,
+    /// 本次闪电电弧随机种子。
+    flash_seed: f32,
+    /// 尚未到达的延迟雷声队列：`(剩余延迟秒, 音量强度)`。
+    pending_thunder: Vec<(f32, f32)>,
+}
+
+impl Default for EnhFrameState {
+    fn default() -> Self {
+        Self {
+            smooth_cam_y: None,
+            wetness: 0.0,
+            last_map: None,
+            last_cam: None,
+            storm_rng: 0x6c8e_9cf5,
+            next_flash_in: 3.0,
+            flash_age: -1.0,
+            flash_double: true,
+            flash_dir: Vec3::new(0.4, 0.35, -0.84).normalize(),
+            flash_seed: 0.0,
+            pending_thunder: Vec::new(),
+        }
+    }
+}
+
+impl EnhFrameState {
+    fn next_rand01(&mut self) -> f32 {
+        let mut x = self.storm_rng;
+        if x == 0 {
+            x = 0x6c8e_9cf5;
+        }
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        self.storm_rng = x;
+        (x & 0x00ff_ffff) as f32 / 16_777_216.0
+    }
 }
 
 /// 近景逐像素点光源距离上限（码），供片元阶段快速剪枝循环。
 const NEAR_POINT_RADIUS_SQ: f32 = 85.0 * 85.0;
 
-/// 将阶段一画质增强的只读输入与每帧平滑态聚合为单一 `SystemParam`，
+/// 将画质增强的只读输入、雷暴视觉输出与每帧平滑态聚合为单一 `SystemParam`，
 /// 避免 `build_light_data` 参数总数超过 Bevy 的 16 元组上限。
 #[derive(bevy::ecs::system::SystemParam)]
 struct EnhInputs<'w, 's> {
     enhance: Option<Res<'w, VisualEnhancement>>,
     weather: Option<Res<'w, WeatherState>>,
     map: Option<Res<'w, CurrentMap>>,
+    interior: Option<Res<'w, crate::wmo_portal::CameraInteriorClaim>>,
+    storm: Option<ResMut<'w, StormVisualState>>,
     state: Local<'s, EnhFrameState>,
 }
 
@@ -269,10 +319,126 @@ fn build_light_data(
     let (rs, rd, rsa, rda) = l.water_colors(LiquidKind::Still);
     let (os, od, osa, oda) = l.water_colors(LiquidKind::Ocean);
 
+    let (cam_pos, cam_fwd) = cam
+        .single()
+        .map(|t| (t.translation(), *t.forward()))
+        .unwrap_or((Vec3::ZERO, Vec3::NEG_Z));
+    let dt = time.delta_secs().clamp(0.0, 0.25);
+
+    // 雷暴多脉冲闪电状态机（仅中大雨或雷暴模式、开启雷暴增强且非确定性截帧时激活）。
+    let rain_dens = enh_in
+        .weather
+        .as_deref()
+        .filter(|w| w.kind == WeatherKind::Rain && w.effect_density > 0.05)
+        .map_or(0.0, |w| w.effect_density.clamp(0.0, 1.0));
+    let storm_boost = enh_in
+        .weather
+        .as_deref()
+        .is_some_and(|w| w.thunderstorm_mode);
+    let cam_inside = enh_in.interior.as_deref().is_some_and(|i| i.0.is_some());
+    let storm_active = !enh.is_vanilla()
+        && enh.thunderstorm > 0.001
+        && !crate::dev_state::deterministic_run()
+        && (storm_boost || rain_dens > 0.45);
+
+    let (mut flash_intensity, mut bolt_alpha, lightning_dir, bolt_seed) = {
+        let enh_state = &mut *enh_in.state;
+        // 推进待播雷声倒计时，到点后推入 `StormVisualState::thunder_cues`。
+        let mut ready_cues: Vec<f32> = Vec::new();
+        enh_state.pending_thunder.retain_mut(|(rem, vol)| {
+            *rem -= dt;
+            if *rem <= 0.0 {
+                ready_cues.push(*vol);
+                false
+            } else {
+                true
+            }
+        });
+        if !ready_cues.is_empty() {
+            if let Some(storm_res) = enh_in.storm.as_deref_mut() {
+                storm_res.thunder_cues.extend(ready_cues);
+            }
+        }
+
+        if storm_active {
+            if enh_state.flash_age >= 0.0 {
+                enh_state.flash_age += dt;
+                if enh_state.flash_age > 0.65 {
+                    enh_state.flash_age = -1.0;
+                }
+            } else {
+                enh_state.next_flash_in -= dt;
+                if enh_state.next_flash_in <= 0.0 {
+                    // 按相机前向左右 ±72°、仰角 15°..34° 触发，保证天空电弧与云爆易于入镜。
+                    let yaw_off = (enh_state.next_rand01() - 0.5) * 2.50;
+                    let base_yaw = cam_fwd.z.atan2(cam_fwd.x);
+                    let yaw = base_yaw + yaw_off;
+                    let elev = 0.26 + enh_state.next_rand01() * 0.34;
+                    let (se, ce) = elev.sin_cos();
+                    enh_state.flash_dir = Vec3::new(ce * yaw.cos(), se, ce * yaw.sin()).normalize();
+                    enh_state.flash_double = enh_state.next_rand01() > 0.28;
+                    enh_state.flash_seed = enh_state.next_rand01() * 100.0;
+                    enh_state.flash_age = 0.0;
+
+                    // 物理光声延迟：约 0.45~2.35 秒后传出雷鸣，越近音量越浑厚。
+                    let dist_u = enh_state.next_rand01();
+                    let delay = 0.45 + dist_u * 1.90;
+                    let vol = (1.0 - dist_u * 0.45) * enh.thunderstorm;
+                    if enh_state.pending_thunder.len() < 4 {
+                        enh_state
+                            .pending_thunder
+                            .push((delay, vol.clamp(0.35, 1.0)));
+                    }
+
+                    // 下一次闪电间隔：雷暴模式 6.5..14.5s，普通大雨 12.0..26.0s。
+                    let r = enh_state.next_rand01();
+                    enh_state.next_flash_in = if storm_boost {
+                        6.5 + r * 8.0
+                    } else {
+                        12.0 + r * 14.0
+                    };
+                }
+            }
+            let (raw_f, raw_b) = if enh_state.flash_age >= 0.0 {
+                lightning_envelope(enh_state.flash_age, enh_state.flash_double)
+            } else {
+                (0.0, 0.0)
+            };
+            (
+                raw_f * enh.thunderstorm,
+                raw_b * enh.thunderstorm,
+                enh_state.flash_dir,
+                enh_state.flash_seed,
+            )
+        } else {
+            enh_state.flash_age = -1.0;
+            enh_state.next_flash_in = enh_state.next_flash_in.clamp(1.2, 3.5);
+            enh_state.pending_thunder.clear();
+            (0.0, 0.0, enh_state.flash_dir, enh_state.flash_seed)
+        }
+    };
+    if cam_inside {
+        // 室内削弱闪电照度，避免隔墙刺眼闪白。
+        flash_intensity *= 0.12;
+        bolt_alpha = 0.0;
+    }
+    if let Some(storm_res) = enh_in.storm.as_deref_mut() {
+        if (storm_res.flash_intensity - flash_intensity).abs() > 1e-4
+            || (storm_res.bolt_alpha - bolt_alpha).abs() > 1e-4
+            || storm_res.lightning_dir != lightning_dir
+            || (storm_res.bolt_seed - bolt_seed).abs() > 1e-4
+        {
+            storm_res.flash_intensity = flash_intensity;
+            storm_res.bolt_alpha = bolt_alpha;
+            storm_res.lightning_dir = lightning_dir;
+            storm_res.bolt_seed = bolt_seed;
+        }
+    }
+
     // 深邃夜晚压暗：仅当开启 `night_darken` 且处于夜间（`sidn_night > 0`）时压低环境光与雾色，
     // 略偏冷蓝月光色温并保留最低可见下限，确保手机户外不黑屏且火把/窗户反差立体。
     let nd = (enh.night_darken * l.sidn_night).clamp(0.0, 1.0);
-    let (eff_ambient, eff_diffuse, eff_fog_color) = if nd > 0.001 {
+    let (mut eff_ambient, mut eff_diffuse, mut eff_fog_color) = if nd > 0.001 {
         let amb = [
             (l.ambient[0] * (1.0 - 0.50 * nd)).max(0.045),
             (l.ambient[1] * (1.0 - 0.46 * nd)).max(0.048),
@@ -292,6 +458,25 @@ fn build_light_data(
     } else {
         (l.ambient, l.diffuse, l.fog_color)
     };
+    // 雷暴闪电脉冲：瞬间为室外世界注入克制冷蓝白电光，照亮雨夜建筑、山体与远雾。
+    if flash_intensity > 0.001 && !cam_inside {
+        let f = flash_intensity;
+        eff_ambient = [
+            (eff_ambient[0] + 0.22 * f).min(0.95),
+            (eff_ambient[1] + 0.27 * f).min(0.97),
+            (eff_ambient[2] + 0.36 * f).min(1.0),
+        ];
+        eff_diffuse = [
+            (eff_diffuse[0] + 0.42 * f).min(1.15),
+            (eff_diffuse[1] + 0.50 * f).min(1.18),
+            (eff_diffuse[2] + 0.64 * f).min(1.22),
+        ];
+        eff_fog_color = [
+            (eff_fog_color[0] + 0.24 * f).min(0.96),
+            (eff_fog_color[1] + 0.30 * f).min(0.98),
+            (eff_fog_color[2] + 0.40 * f).min(1.0),
+        ];
+    }
 
     // Built in a scratch copy and written through `ResMut` only when a row moved: the extract
     // clones this 8.6 KB blob every frame it reads as changed.
@@ -299,7 +484,7 @@ fn build_light_data(
     fresh.rows = [[0.0; 4]; LIGHT_HEADER_ROWS];
     let rows = &mut fresh.rows;
     rows[3] = [l.spec[0], l.spec[1], l.spec[2], 20.0]; // 3 light_spec (w=terrain shininess 20)
-    // 4 fog_color (w=enable)
+                                                       // 4 fog_color (w=enable)
     rows[4] = [
         eff_fog_color[0],
         eff_fog_color[1],
@@ -333,7 +518,6 @@ fn build_light_data(
     // The point table: lights within [`POINT_PACK_RADIUS`], nearest first past capacity. Dividing
     // by 4π undoes the spawn's premultiply, so the colour is the authored `colour × intensity`,
     // committed raw. Entries past the count stay stale; the count row guards every reader.
-    let cam_pos = cam.single().map(|t| t.translation()).unwrap_or(Vec3::ZERO);
     let value = shadow_value(quality.map_or(0, |q| q.0));
     fresh.rows[12][3] = f32::from(value == 3);
     if value == 1 {
@@ -398,10 +582,9 @@ fn build_light_data(
         fresh.points[2 * i + 1] = [out_rgb[0], out_rgb[1], out_rgb[2], 0.0];
     }
 
-    // 仅在启用任意画质增强时写入 rows[21..27]，原版复古模式下全 0 且不引入动态时钟，
+    // 仅在启用任意画质增强时写入 rows[21..30]，原版复古模式下全 0 且不引入动态时钟，
     // 保证静止帧的脏检测（`data.0 != fresh`）与原版 100% 一致、零多余上传。
     if !enh.is_vanilla() {
-        let dt = time.delta_secs().clamp(0.0, 0.25);
         let cur_map = enh_in.map.as_deref().map(|m| m.0);
         let enh_state = &mut *enh_in.state;
         let teleported = enh_state.last_map != cur_map
@@ -420,11 +603,6 @@ fn build_light_data(
         enh_state.last_map = cur_map;
         enh_state.last_cam = Some(cam_pos);
 
-        let rain_dens = enh_in
-            .weather
-            .as_deref()
-            .filter(|w| w.kind == WeatherKind::Rain && w.effect_density > 0.05)
-            .map_or(0.0, |w| w.effect_density.clamp(0.0, 1.0));
         let weather_dens = enh_in
             .weather
             .as_deref()
@@ -473,20 +651,37 @@ fn build_light_data(
 
         let sky_dim = 1.0 - 0.42 * nd;
         let sky_hor = [
-            l.sky[4][0] * sky_dim,
-            l.sky[4][1] * sky_dim,
-            l.sky[4][2] * sky_dim,
+            (l.sky[4][0] * sky_dim + 0.32 * flash_intensity).min(1.0),
+            (l.sky[4][1] * sky_dim + 0.38 * flash_intensity).min(1.0),
+            (l.sky[4][2] * sky_dim + 0.48 * flash_intensity).min(1.0),
         ];
         let sky_zen = [
-            0.5 * (l.sky[1][0] + l.sky[2][0]) * sky_dim,
-            0.5 * (l.sky[1][1] + l.sky[2][1]) * sky_dim,
-            0.5 * (l.sky[1][2] + l.sky[2][2]) * sky_dim,
+            (0.5 * (l.sky[1][0] + l.sky[2][0]) * sky_dim + 0.28 * flash_intensity).min(1.0),
+            (0.5 * (l.sky[1][1] + l.sky[2][1]) * sky_dim + 0.34 * flash_intensity).min(1.0),
+            (0.5 * (l.sky[1][2] + l.sky[2][2]) * sky_dim + 0.45 * flash_intensity).min(1.0),
         ];
-        let anim_clock = if enh.water > 0.001 || enh.water_reflection > 0.001 || pixel_lights_on {
+        let anim_clock = if enh.water > 0.001
+            || enh.water_reflection > 0.001
+            || pixel_lights_on
+            || enh.volumetric_clouds > 0.001
+            || enh.sky_atmosphere > 0.001
+            || enh.thunderstorm > 0.001
+        {
             time_sec
         } else {
             0.0
         };
+
+        // 有效云层覆盖度：保留原版地区云量基因，雨天自动抬高至阴云密布。
+        let eff_cloud_cov = l
+            .cloud_density
+            .max(l.storm_bcc * 0.85)
+            .max(if storm_boost { 0.88 } else { 0.0 })
+            .clamp(0.0, 1.0);
+        // 室外大地游移云影强度：仅白昼太阳升起且非全阴暴风雨时最立体，夜晚自动柔和淡出。
+        let sun_elev_gate = ((l.celestial_dir.y - 0.04) / 0.24).clamp(0.0, 1.0);
+        let partial_cloud = (eff_cloud_cov * 1.4).clamp(0.18, 1.0) * (1.0 - 0.55 * l.storm_bcc);
+        let cloud_shadow_str = enh.volumetric_clouds * sun_elev_gate * partial_cloud;
 
         fresh.rows[21] = [
             enh.water,
@@ -499,6 +694,19 @@ fn build_light_data(
         fresh.rows[24] = [sky_hor[0], sky_hor[1], sky_hor[2], enh.water_reflection];
         fresh.rows[25] = [sky_zen[0], sky_zen[1], sky_zen[2], rain_dens];
         fresh.rows[26] = [cel_tint[0], cel_tint[1], cel_tint[2], anim_clock];
+        fresh.rows[27] = [
+            enh.sky_atmosphere,
+            enh.volumetric_clouds,
+            flash_intensity,
+            eff_cloud_cov,
+        ];
+        fresh.rows[28] = [
+            lightning_dir.x,
+            lightning_dir.y,
+            lightning_dir.z,
+            bolt_alpha,
+        ];
+        fresh.rows[29] = [cloud_shadow_str, l.star_alpha, l.storm_bcc, 0.0];
     } else {
         enh_in.state.wetness = 0.0;
     }

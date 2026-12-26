@@ -1,4 +1,4 @@
-//! 阶段一移动端零额外 Pass 画质增强配置（8 项可自由左右滑动的独立连续参数）。
+//! 移动端画质增强配置（阶段一零额外 Pass + 水体写实重构 + 电影氛围天空/云影/雷暴）。
 //!
 //! 所有字段默认保持 `0.0`（原版 3.3.5a 复古视觉），仅在玩家通过移动端画质面板或
 //! `$WOW_GFX_ENHANCE` / `$WOW_ENH_*` 环境变量显式启用时生效，不改变任何原版测试基准。
@@ -6,7 +6,7 @@
 use bevy::prelude::*;
 use bevy::render::extract_resource::ExtractResource;
 
-/// 移动端画质增强运行态配置，由 [`super::global_light`] 打包到既有 27 行共享光照缓冲，
+/// 移动端画质增强运行态配置，由 [`super::global_light`] 打包到既有共享光照缓冲，
 /// 同时提取到 Render World 供 [`crate::ffx_glow`] 与 [`crate::liquid`] 控制色调映射与水面写实倒影快照。
 #[derive(Resource, Clone, Copy, Debug, PartialEq, ExtractResource)]
 pub struct VisualEnhancement {
@@ -28,6 +28,12 @@ pub struct VisualEnhancement {
     pub tonemap: f32,
     /// 色彩鲜活度 Vibrance 强度（`0.0` = 关，`0.0..=1.0`，独立于 ACES 自由搭配）。
     pub vibrance: f32,
+    /// 物理大气天穹与夜空星空银河强度（`0.0` = 原版天空与白点星空，`0.0..=1.0` 平滑大气散射、暮光带、闪烁繁星与淡银河）。
+    pub sky_atmosphere: f32,
+    /// GPU 双层立体体积云、穿云银边、大地游移云影与省电水面流云倒影强度（`0.0` = 原版平面云，`0.0..=1.0`）。
+    pub volumetric_clouds: f32,
+    /// 雷暴多脉冲云间闪电、锯齿电弧与物理延迟雷声强度（`0.0` = 关，`0.0..=1.0`，仅中大雨/雷暴室外生效）。
+    pub thunderstorm: f32,
 }
 
 impl VisualEnhancement {
@@ -42,9 +48,12 @@ impl VisualEnhancement {
         point_light_scale: 0.0,
         tonemap: 0.0,
         vibrance: 0.0,
+        sky_atmosphere: 0.0,
+        volumetric_clouds: 0.0,
+        thunderstorm: 0.0,
     };
 
-    /// 均衡增强预设（日常游玩推荐，高性价比：开清澈活水，关闭实体倒影快照省电，可随时手调）。
+    /// 均衡增强预设（日常游玩推荐，全零额外 Pass：开清澈活水、大气体积云影与雷暴，关实体倒影快照省电）。
     pub const BALANCED: Self = Self {
         water: 0.85,
         water_reflection: 0.0,
@@ -55,9 +64,12 @@ impl VisualEnhancement {
         point_light_scale: 1.0,
         tonemap: 0.70,
         vibrance: 0.50,
+        sky_atmosphere: 0.80,
+        volumetric_clouds: 0.75,
+        thunderstorm: 0.80,
     };
 
-    /// 电影光影预设（夜景与风景截图推荐：默认开启水面写实倒影与折射）。
+    /// 电影光影预设（夜景与风景大片推荐：默认开启水面写实倒影折射、全满立体云影与雷暴）。
     pub const CINEMATIC: Self = Self {
         water: 1.0,
         water_reflection: 1.0,
@@ -68,6 +80,9 @@ impl VisualEnhancement {
         point_light_scale: 1.25,
         tonemap: 0.90,
         vibrance: 0.65,
+        sky_atmosphere: 1.0,
+        volumetric_clouds: 1.0,
+        thunderstorm: 1.0,
     };
 
     /// 是否处于全部关闭的原版复古状态。
@@ -81,6 +96,9 @@ impl VisualEnhancement {
             && self.point_light_scale <= 0.0
             && self.tonemap <= 0.0
             && self.vibrance <= 0.0
+            && self.sky_atmosphere <= 0.0
+            && self.volumetric_clouds <= 0.0
+            && self.thunderstorm <= 0.0
     }
 
     /// 过滤 NaN / Inf 并将所有浮点强度夹紧到合法区间。
@@ -96,6 +114,9 @@ impl VisualEnhancement {
             point_light_scale: clamp(self.point_light_scale, 1.5),
             tonemap: clamp(self.tonemap, 1.0),
             vibrance: clamp(self.vibrance, 1.0),
+            sky_atmosphere: clamp(self.sky_atmosphere, 1.0),
+            volumetric_clouds: clamp(self.volumetric_clouds, 1.0),
+            thunderstorm: clamp(self.thunderstorm, 1.0),
         }
     }
 
@@ -148,6 +169,15 @@ impl VisualEnhancement {
         if let Some(v) = lookup("WOW_ENH_VIBRANCE") {
             cfg.vibrance = parse_f32_or_flag(&v, cfg.vibrance);
         }
+        if let Some(v) = lookup("WOW_ENH_SKY") {
+            cfg.sky_atmosphere = parse_f32_or_flag(&v, cfg.sky_atmosphere);
+        }
+        if let Some(v) = lookup("WOW_ENH_CLOUDS") {
+            cfg.volumetric_clouds = parse_f32_or_flag(&v, cfg.volumetric_clouds);
+        }
+        if let Some(v) = lookup("WOW_ENH_STORM") {
+            cfg.thunderstorm = parse_f32_or_flag(&v, cfg.thunderstorm);
+        }
         cfg.sanitized()
     }
 }
@@ -156,6 +186,81 @@ impl Default for VisualEnhancement {
     fn default() -> Self {
         Self::from_env()
     }
+}
+
+/// 雷暴闪电实时视觉与延迟雷声桥接状态：由 [`super::global_light`] 每帧更新，
+/// 供天空穹顶、立体云层、世界光照以及音频层（`benilla-app/src/sound/weather.rs`）消费。
+#[derive(Resource, Clone, Debug)]
+pub struct StormVisualState {
+    /// 当前帧多脉冲闪电整体光强（`0.0..=1.0`，用于全场景瞬时冷白漫反射与云内散射）。
+    pub flash_intensity: f32,
+    /// 当前帧锯齿电弧核心可见度（`0.0..=1.0`，仅主闪瞬间亮起）。
+    pub bolt_alpha: f32,
+    /// 闪电爆发所在天穹单位方向（Bevy 坐标系，+Y 向上）。
+    pub lightning_dir: Vec3,
+    /// 当次闪电的随机形态种子（驱动分叉锯齿折线）。
+    pub bolt_seed: f32,
+    /// 本帧已到达延迟时间的雷声音量提示（`0.45..=1.0`），由音频模块消费后清空。
+    pub thunder_cues: Vec<f32>,
+}
+
+impl Default for StormVisualState {
+    fn default() -> Self {
+        Self {
+            flash_intensity: 0.0,
+            bolt_alpha: 0.0,
+            lightning_dir: Vec3::new(0.4, 0.35, -0.84).normalize(),
+            bolt_seed: 0.0,
+            thunder_cues: Vec::new(),
+        }
+    }
+}
+
+impl StormVisualState {
+    /// 取出并清空所有待播雷声音量提示。
+    pub fn drain_thunder_cues(&mut self) -> Vec<f32> {
+        std::mem::take(&mut self.thunder_cues)
+    }
+}
+
+/// 多脉冲真实闪电包络函数：`age` 为本次雷击经过的秒数，返回 `(flash_intensity, bolt_alpha)`。
+/// 模拟真实自然界主闪 + 0.14s 后二次余闪 + 柔和衰减，避免生硬整帧白屏闪烁。
+pub(super) fn lightning_envelope(age: f32, double_flash: bool) -> (f32, f32) {
+    if age < 0.0 || age > 0.62 {
+        return (0.0, 0.0);
+    }
+    // 主闪：极快上升（0.025s）+ 指数回落。
+    let p1 = if age < 0.025 {
+        age / 0.025
+    } else {
+        (-(age - 0.025) * 12.5).exp()
+    };
+    // 二次余闪：在 0.14s 附近再次拉亮至约 0.72 峰值。
+    let p2 = if double_flash && age >= 0.12 {
+        let dt = age - 0.12;
+        let pulse = if dt < 0.02 {
+            dt / 0.02
+        } else {
+            (-(dt - 0.02) * 9.5).exp()
+        };
+        pulse * 0.72
+    } else {
+        0.0
+    };
+    let flash = p1.max(p2).clamp(0.0, 1.0);
+    // 锯齿电弧仅在主闪及余闪极短峰值时清晰显现。
+    let bolt1 = if age < 0.14 {
+        (-(age - 0.018).max(0.0) * 18.0).exp() * (age / 0.018).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let bolt2 = if double_flash && (0.12..0.24).contains(&age) {
+        let dt = age - 0.12;
+        (-(dt - 0.015).max(0.0) * 20.0).exp() * (dt / 0.015).clamp(0.0, 1.0) * 0.65
+    } else {
+        0.0
+    };
+    (flash, bolt1.max(bolt2).clamp(0.0, 1.0))
 }
 
 fn parse_f32_or_flag(raw: &str, fallback: f32) -> f32 {
@@ -189,6 +294,9 @@ mod tests {
             "WOW_ENH_WATER_REFL" => Some("0.75".into()),
             "WOW_ENH_LIGHTS" => Some("1.35".into()),
             "WOW_ENH_VIBRANCE" => Some("0.8".into()),
+            "WOW_ENH_SKY" => Some("0.9".into()),
+            "WOW_ENH_CLOUDS" => Some("0.65".into()),
+            "WOW_ENH_STORM" => Some("off".into()),
             _ => None,
         });
         assert_eq!(custom.water, 0.0);
@@ -197,6 +305,9 @@ mod tests {
         assert_eq!(custom.height_fog, VisualEnhancement::BALANCED.height_fog);
         assert_eq!(custom.point_light_scale, 1.35);
         assert_eq!(custom.vibrance, 0.8);
+        assert_eq!(custom.sky_atmosphere, 0.9);
+        assert_eq!(custom.volumetric_clouds, 0.65);
+        assert_eq!(custom.thunderstorm, 0.0);
         assert!(!custom.is_vanilla());
         assert_eq!(VisualEnhancement::BALANCED.water_reflection, 0.0);
         assert_eq!(VisualEnhancement::CINEMATIC.water_reflection, 1.0);
@@ -206,6 +317,9 @@ mod tests {
             night_darken: -0.5,
             point_light_scale: 3.0,
             tonemap: 2.0,
+            sky_atmosphere: 1.8,
+            volumetric_clouds: -0.2,
+            thunderstorm: f32::INFINITY,
             ..VisualEnhancement::VANILLA
         }
         .sanitized();
@@ -213,5 +327,19 @@ mod tests {
         assert_eq!(nan.night_darken, 0.0);
         assert_eq!(nan.point_light_scale, 1.5);
         assert_eq!(nan.tonemap, 1.0);
+        assert_eq!(nan.sky_atmosphere, 1.0);
+        assert_eq!(nan.volumetric_clouds, 0.0);
+        assert_eq!(nan.thunderstorm, 0.0);
+    }
+
+    #[test]
+    fn lightning_envelope_peaks_then_decays_cleanly() {
+        let (f0, b0) = lightning_envelope(0.0, true);
+        assert_eq!((f0, b0), (0.0, 0.0));
+        let (fp, bp) = lightning_envelope(0.025, true);
+        assert!(fp > 0.95 && bp > 0.75);
+        let (f2, _) = lightning_envelope(0.14, true);
+        assert!(f2 > 0.60, "double flash secondary peak: {f2}");
+        assert_eq!(lightning_envelope(0.70, true), (0.0, 0.0));
     }
 }

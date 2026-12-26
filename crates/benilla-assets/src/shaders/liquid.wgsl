@@ -58,14 +58,17 @@ struct WowLight {
     wmo_fog_color: vec4<f32>,      // 18 rgb = interior fog (block 2); w = enable
     wmo_fog_params: vec4<f32>,     // 19 x = start yd; y = end yd
     point_count: vec4<f32>,        // 20 z = the scene fog's rate, w = the interior fog's
-    // 21-26: 移动端画质增强参数（原版模式全 0）。
+    // 21-29: 移动端画质增强参数（原版模式全 0）。
     enh_flags: vec4<f32>,          // 21 x = 清澈活水, y = 大气强度, z = 逐像素点光, w = 湿润度
     enh_fog: vec4<f32>,            // 22 x = 高度雾密度, y = 衰减 k, z = 基准海拔, w = 天体散射
     enh_celestial: vec4<f32>,      // 23 xyz = 主天体方向, w = 85yd 近景光源数
     enh_sky_horizon: vec4<f32>,    // 24 rgb = 地平线天色, w = 水面写实倒影/折射强度
     enh_sky_zenith: vec4<f32>,     // 25 rgb = 高空天色, w = 降雨涟漪强度
     enh_celestial_tint: vec4<f32>, // 26 rgb = 天体波光/散射色, w = 动画时钟秒
-    points: array<vec4<f32>, 512>, // 27+ 动态点光源表（供夜间水面灯光倒影）
+    enh_sky_storm: vec4<f32>,      // 27 x = 大气星空, y = 立体体积云, z = 闪电亮度, w = 云覆盖度
+    enh_lightning: vec4<f32>,      // 28 xyz = 闪电爆发方向, w = 电弧可见度
+    enh_extra: vec4<f32>,          // 29 x = 云影强度, y = 星空系数, z = storm_bcc
+    points: array<vec4<f32>, 512>, // 30+ 动态点光源表（供夜间水面灯光倒影）
 };
 @group(#{MATERIAL_BIND_GROUP}) @binding(90) var<storage, read> wow_light: WowLight;
 
@@ -255,7 +258,24 @@ fn shallow_caustics(xz: vec2<f32>, t: f32) -> f32 {
     return pow(ridge, 3.2);
 }
 
-// 写实四段式天空 + 晚霞方位辉光 + 远岸暗影回退反射（SSR 越界或省电模式使用）。
+fn refl_cloud_hash(p: vec2<f32>) -> f32 {
+    var p3 = fract(vec3<f32>(p.x, p.y, p.x) * 0.1031);
+    p3 += dot(p3, p3.yzx + vec3<f32>(33.33));
+    return fract((p3.x + p3.y) * p3.z);
+}
+
+fn refl_cloud_noise(p: vec2<f32>) -> f32 {
+    let i = floor(p);
+    let f = fract(p);
+    let u = f * f * (3.0 - 2.0 * f);
+    return mix(
+        mix(refl_cloud_hash(i), refl_cloud_hash(i + vec2<f32>(1.0, 0.0)), u.x),
+        mix(refl_cloud_hash(i + vec2<f32>(0.0, 1.0)), refl_cloud_hash(i + vec2<f32>(1.0, 1.0)), u.x),
+        u.y,
+    );
+}
+
+// 写实四段式天空 + 晚霞方位辉光 + 省电程序化流云倒影 + 雷暴闪电倒影（SSR 越界或省电模式使用）。
 fn sample_sky_reflection(R: vec3<f32>) -> vec3<f32> {
     let elev = clamp(R.y, 0.0, 1.0);
     let hor = wow_light.enh_sky_horizon.rgb;
@@ -285,7 +305,29 @@ fn sample_sky_reflection(R: vec3<f32>) -> vec3<f32> {
             * 0.18 * low_sun * (1.0 - smoothstep(0.05, 0.40, elev));
         sky += wow_light.enh_celestial_tint.rgb * (warm_band + broad_glow);
     }
-    return clamp(sky, vec3<f32>(0.0), vec3<f32>(1.15));
+
+    // 省电模式程序化流云倒影（与天空立体云同向同频，零快照也有流动云影）。
+    let vol_c = wow_light.enh_sky_storm.y;
+    if (vol_c > 0.001 && elev > 0.03) {
+        let t = wow_light.enh_celestial_tint.w;
+        let cov = wow_light.enh_sky_storm.w;
+        let p = R.xz / (elev + 0.14) * 0.75 + vec2<f32>(0.011, 0.0068) * t;
+        let cn = refl_cloud_noise(p) * 0.66
+            + refl_cloud_noise(p * 2.15 + vec2<f32>(17.3, 9.2)) * 0.34;
+        let thr = mix(0.68, 0.28, clamp(cov, 0.0, 1.0));
+        let cmask = smoothstep(thr, thr + 0.25, cn) * smoothstep(0.03, 0.20, elev) * vol_c;
+        let cloud_col = mix(hor * 1.05, wow_light.enh_celestial_tint.rgb, 0.28);
+        sky = mix(sky, cloud_col, cmask * 0.62);
+    }
+
+    // 雷暴闪电脉冲的水面倒影闪白。
+    let flash = wow_light.enh_sky_storm.z;
+    if (flash > 0.001) {
+        let f_cos = max(dot(normalize(R), normalize(wow_light.enh_lightning.xyz)), 0.0);
+        sky += vec3<f32>(0.72, 0.85, 1.0) * (flash * (0.24 + 0.76 * pow(f_cos, 3.5)) * 0.65);
+    }
+
+    return clamp(sky, vec3<f32>(0.0), vec3<f32>(1.20));
 }
 
 // 逐像素交错梯度噪声（将 14 步 SSR 步进转化为自然水纹颗粒，消除阶梯断层）。

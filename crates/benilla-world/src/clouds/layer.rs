@@ -26,14 +26,34 @@ use super::kernel::COLS;
 /// The cloud dome material: the kernel's colored texels, blended premultiplied in gamma.
 pub type CloudMaterial = ExtendedMaterial<StandardMaterial, CloudExt>;
 
-/// The colored cloud texture. The color math is CPU-side as in the reference, so the texels are
-/// raw gamma bytes in a non-sRGB texture.
+/// The colored cloud texture plus GPU volumetric cloud enhancement uniforms.
 #[derive(Asset, AsBindGroup, Clone, TypePath)]
 pub struct CloudExt {
     /// The colored tile, alpha the coverage, re-uploaded each regen.
     #[texture(100)]
     #[sampler(101)]
     pub(crate) texels: Handle<Image>,
+    /// `x`=volumetric_clouds(0..1), `y`=eff_cloud_cov, `z`=anim_clock, `w`=storm_bcc.
+    #[uniform(102)]
+    pub(crate) enh_params: Vec4,
+    /// `xyz`=主天体方向，`w`=白昼太阳标志(1=太阳, 0=月亮)。
+    #[uniform(102)]
+    pub(crate) cel_dir: Vec4,
+    /// `rgb`=主天体光色，`w`=深邃夜色压暗系数。
+    #[uniform(102)]
+    pub(crate) cel_tint: Vec4,
+    /// `rgb`=Light.dbc 云阳光色，`w`=雷暴闪电强度(0..1)。
+    #[uniform(102)]
+    pub(crate) cloud_sun: Vec4,
+    /// `rgb`=Light.dbc 云底暗部色，`w`=风速倍率。
+    #[uniform(102)]
+    pub(crate) cloud_base: Vec4,
+    /// `rgb`=有效雾色（地平线云淡入用），`w`=0。
+    #[uniform(102)]
+    pub(crate) fog_color: Vec4,
+    /// `xyz`=闪电爆发方向，`w`=0。
+    #[uniform(102)]
+    pub(crate) flash_dir: Vec4,
 }
 
 impl MaterialExtension for CloudExt {
@@ -161,6 +181,13 @@ pub(super) fn setup_cloud_layer(
         },
         extension: CloudExt {
             texels: image.clone(),
+            enh_params: Vec4::ZERO,
+            cel_dir: Vec4::Y,
+            cel_tint: Vec4::ONE,
+            cloud_sun: Vec4::ONE,
+            cloud_base: Vec4::ZERO,
+            fog_color: Vec4::ZERO,
+            flash_dir: Vec4::Y,
         },
     });
     commands.spawn((

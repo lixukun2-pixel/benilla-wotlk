@@ -35,6 +35,9 @@ struct WowLight {
     enh_sky_horizon: vec4<f32>,
     enh_sky_zenith: vec4<f32>,
     enh_celestial_tint: vec4<f32>,
+    enh_sky_storm: vec4<f32>,
+    enh_lightning: vec4<f32>,
+    enh_extra: vec4<f32>,
     points: array<vec4<f32>, 512>,
     // lighting::prop_probes: 8192 slots of 7 rows; the buffer's later regions are not mirrored.
     prop_probes: array<vec4<f32>, 57344>,
@@ -355,6 +358,40 @@ fn point_light_pixel_sum(P: vec3<f32>, N: vec3<f32>) -> vec3<f32> {
     return sum;
 }
 
+// 室外大地游移云影（与 terrain.wgsl / wow_model.wgsl 同源，保证地面、建筑与树木云影无缝同步）。
+fn cloud_shadow_hash(p: vec2<f32>) -> f32 {
+    var p3 = fract(vec3<f32>(p.x, p.y, p.x) * 0.1031);
+    p3 += dot(p3, p3.yzx + vec3<f32>(33.33));
+    return fract((p3.x + p3.y) * p3.z);
+}
+
+fn cloud_shadow_noise(p: vec2<f32>) -> f32 {
+    let i = floor(p);
+    let f = fract(p);
+    let u = f * f * (3.0 - 2.0 * f);
+    return mix(
+        mix(cloud_shadow_hash(i), cloud_shadow_hash(i + vec2<f32>(1.0, 0.0)), u.x),
+        mix(cloud_shadow_hash(i + vec2<f32>(0.0, 1.0)), cloud_shadow_hash(i + vec2<f32>(1.0, 1.0)), u.x),
+        u.y,
+    );
+}
+
+fn eval_cloud_shadow(world_pos: vec3<f32>) -> f32 {
+    let str = wow_light.enh_extra.x;
+    if (str <= 0.001) {
+        return 1.0;
+    }
+    let t = wow_light.enh_celestial_tint.w;
+    let cov = wow_light.enh_sky_storm.w;
+    let wind = vec2<f32>(0.0085, 0.0052) * t;
+    let p = world_pos.xz * 0.0085 + wind;
+    let n = cloud_shadow_noise(p) * 0.68
+        + cloud_shadow_noise(p * 2.15 + vec2<f32>(11.3, 5.7)) * 0.32;
+    let thr = mix(0.66, 0.34, clamp(cov, 0.0, 1.0));
+    let mask = smoothstep(thr, thr + 0.24, n);
+    return 1.0 - mask * 0.26 * str;
+}
+
 // 阶段一雨天湿润表面（仅室外建筑/屋顶/石阶/地物；室内与底面保持干燥）。
 fn apply_wet_static(rgb: vec3<f32>, P: vec3<f32>, N: vec3<f32>, eye_z: f32) -> vec3<f32> {
     let wet = wow_light.enh_flags.w;
@@ -546,8 +583,15 @@ fn fragment(in: GxVsOut) -> @location(0) vec4<f32> {
             shade_k = wow_shadow::shadow_scale(wow_shadow::grazing_fade(shadow, n_lit));
             rgb = rgb * shade_k;
         }
-        // 阶段一增强：室外静物与室外 WMO 墙面逐像素多点光 + 雨天湿润表面。
+        // 室外静物与室外 WMO 墙面：游移云影 + 逐像素多点光 + 雨天湿润表面。
         if ((in.word & WORD_INTERIOR) == 0u) {
+            let c_shad = eval_cloud_shadow(in.world_position.xyz);
+            if (c_shad < 0.999) {
+                rgb = rgb * c_shad;
+                if (two_pass) {
+                    pass_lit = pass_lit * c_shad;
+                }
+            }
             if (wow_light.enh_flags.z > 0.001 && eye_z < 75.0) {
                 let px_pts = point_light_pixel_sum(in.world_position.xyz, n_lit);
                 let add_lit = base.rgb * px_pts;

@@ -61,7 +61,7 @@ struct WowLight {
     // Terrain Texture Low, the half-size alpha and shadow maps (`global_light::build_light_data`).
     terrain_opts: vec4<f32>,
     // The dynamic point-light table (`global_light::build_light_data`): row 20 `.x` = live count,
-    // rows 21-26 阶段一画质增强参数（原版模式全 0），then two rows per light.
+    // rows 21-29 移动端画质增强参数（原版模式全 0），then two rows per light.
     point_count: vec4<f32>,
     enh_flags: vec4<f32>,
     enh_fog: vec4<f32>,
@@ -69,6 +69,9 @@ struct WowLight {
     enh_sky_horizon: vec4<f32>,
     enh_sky_zenith: vec4<f32>,
     enh_celestial_tint: vec4<f32>,
+    enh_sky_storm: vec4<f32>,
+    enh_lightning: vec4<f32>,
+    enh_extra: vec4<f32>,
     points: array<vec4<f32>, 512>,
 };
 @group(#{MATERIAL_BIND_GROUP}) @binding(90) var<storage, read> wow_light: WowLight;
@@ -290,6 +293,40 @@ fn point_light_pixel_sum(P: vec3<f32>, N: vec3<f32>) -> vec3<f32> {
     return sum;
 }
 
+// 大地游移云影（与天空立体云同源慢速漂移，仅室外白昼生效，不压暗近景火把/点光）。
+fn cloud_shadow_hash(p: vec2<f32>) -> f32 {
+    var p3 = fract(vec3<f32>(p.x, p.y, p.x) * 0.1031);
+    p3 += dot(p3, p3.yzx + vec3<f32>(33.33));
+    return fract((p3.x + p3.y) * p3.z);
+}
+
+fn cloud_shadow_noise(p: vec2<f32>) -> f32 {
+    let i = floor(p);
+    let f = fract(p);
+    let u = f * f * (3.0 - 2.0 * f);
+    return mix(
+        mix(cloud_shadow_hash(i), cloud_shadow_hash(i + vec2<f32>(1.0, 0.0)), u.x),
+        mix(cloud_shadow_hash(i + vec2<f32>(0.0, 1.0)), cloud_shadow_hash(i + vec2<f32>(1.0, 1.0)), u.x),
+        u.y,
+    );
+}
+
+fn eval_cloud_shadow(world_pos: vec3<f32>) -> f32 {
+    let str = wow_light.enh_extra.x;
+    if (str <= 0.001) {
+        return 1.0;
+    }
+    let t = wow_light.enh_celestial_tint.w;
+    let cov = wow_light.enh_sky_storm.w;
+    let wind = vec2<f32>(0.0085, 0.0052) * t;
+    let p = world_pos.xz * 0.0085 + wind;
+    let n = cloud_shadow_noise(p) * 0.68
+        + cloud_shadow_noise(p * 2.15 + vec2<f32>(11.3, 5.7)) * 0.32;
+    let thr = mix(0.66, 0.34, clamp(cov, 0.0, 1.0));
+    let mask = smoothstep(thr, thr + 0.24, n);
+    return 1.0 - mask * 0.26 * str;
+}
+
 // 阶段一雨天湿润表面：朝上与程序化水洼吸湿变暗 + 天空菲涅尔微反射 + 日月与近光湿润高光。
 fn apply_wet_terrain(rgb: vec3<f32>, P: vec3<f32>, N: vec3<f32>, eye_z: f32) -> vec3<f32> {
     let wet = wow_light.enh_flags.w;
@@ -443,14 +480,15 @@ fn fragment(in: TerrainVsOut) -> @location(0) vec4<f32> {
     // The `terrainp_s.bls` combine, then an LDR clamp:
     //   diffuse  = tex · primary · (0.3·shadow + 0.7)   (a flat −30% in shadow, no tint)
     //   specular = sheen · mask · shadow                 (none in shadow)
-    var diffuse_term = color * primary * (0.3 * shadow_lit + 0.7);
+    let c_shad = eval_cloud_shadow(in.world_position.xyz);
+    var diffuse_term = color * primary * (0.3 * shadow_lit + 0.7) * c_shad;
     let n_px = normalize(in.world_normal);
     if (wow_light.enh_flags.z > 0.001 && eye_z < 75.0) {
         let px_pts = point_light_pixel_sum(in.world_position.xyz, n_px);
         diffuse_term += color * px_pts;
     }
     // Terrain Highlights off draws no sheen (the map's specular flag, `0x7bd8a0`).
-    let spec_term = in.specular * specmask * shadow_lit * wow_light.terrain_opts.z;
+    let spec_term = in.specular * specmask * shadow_lit * wow_light.terrain_opts.z * c_shad;
     var tuned = clamp(diffuse_term + spec_term, vec3<f32>(0.0), vec3<f32>(1.0));
     tuned = apply_wet_terrain(tuned, in.world_position.xyz, n_px, eye_z);
 

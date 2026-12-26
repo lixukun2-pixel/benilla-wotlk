@@ -19,7 +19,7 @@ mod sh; // the model SH probe fold
 pub use blob::LightBlob;
 pub(crate) use character_ambient::unit_ambient;
 pub use character_ambient::CharacterAmbient;
-pub use enhance::VisualEnhancement;
+pub use enhance::{StormVisualState, VisualEnhancement};
 pub use global_light::{new_shared_light_buffer, LightRooms, SharedLightBuffer, WorldPointLight};
 pub use overrides::LightOverrides;
 pub use prop_probes::{PropProbeSlot, PropProbes, MAX_PROP_PROBES};
@@ -225,6 +225,7 @@ impl Plugin for LightingPlugin {
         configure_lighting_sets(app);
         app.init_resource::<WowLighting>()
             .init_resource::<VisualEnhancement>()
+            .init_resource::<StormVisualState>()
             .add_plugins(ExtractResourcePlugin::<VisualEnhancement>::default())
             .init_resource::<CharacterAmbient>()
             .init_resource::<PropProbes>()

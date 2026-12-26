@@ -31,6 +31,28 @@ impl WeatherCatalog {
         self.rows.get(&id).copied()
     }
 
+    /// 按天气类型（1=雨 / 2=雪 / 3=沙尘）与轻重档位查找一个可用的 `Weather.dbc` 环境音效 kit，
+    /// 供玩家在面板手动切换天气时即时播放原生环境雨声/风雪声。
+    pub fn ambience_for_effect(&self, effect_type: u32, heavy: bool) -> u32 {
+        if effect_type == 0 {
+            return 0;
+        }
+        let mut kits: Vec<(u32, u32)> = self
+            .rows
+            .iter()
+            .filter_map(|(&id, r)| {
+                (r.effect_type == effect_type && r.ambience_kit != 0)
+                    .then_some((id, r.ambience_kit))
+            })
+            .collect();
+        kits.sort_by_key(|&(id, _)| id);
+        if kits.is_empty() {
+            return 0;
+        }
+        let idx = if heavy { kits.len() - 1 } else { 0 };
+        kits[idx].1
+    }
+
     pub fn len(&self) -> usize {
         self.rows.len()
     }

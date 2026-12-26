@@ -220,7 +220,7 @@ pub(super) fn setup_sun(
                     depth_bias: sky_order::STARS_BIAS,
                     ..default()
                 },
-                extension: StarExt {},
+                extension: StarExt::default(),
             });
             commands.spawn((
                 Mesh3d(meshes.add(mesh)),
@@ -242,7 +242,7 @@ pub(super) fn setup_sun(
                 depth_bias: sky_order::STARS_BIAS, // first sky draw, as above
                 ..default()
             },
-            extension: StarExt {},
+            extension: StarExt::default(),
         });
         commands.spawn((
             Mesh3d(meshes.add(star_field_mesh(350))),

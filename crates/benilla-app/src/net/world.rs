@@ -13,7 +13,7 @@ use crate::world_state::WorldStates;
 
 /// `Weather.dbc`, which names what an `SMSG_WEATHER` id means.
 #[derive(Resource)]
-struct WeatherTable(WeatherCatalog);
+pub(crate) struct WeatherTable(pub(crate) WeatherCatalog);
 
 /// Registers the handlers.
 pub(super) fn register(app: &mut App) {

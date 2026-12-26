@@ -44,6 +44,10 @@ pub struct WeatherDebug {
     pub grade: f32,
     /// Apply instantly (the wire's `instant` flag) instead of the ramp.
     pub instant: bool,
+    /// 强雷暴模式：玩家主动选择「雷暴大雨」时置 `true`，加快闪电触发频率并提升雷击表现。
+    pub thunderstorm_mode: bool,
+    /// 一次性请求：由移动端面板点击「按系统运行」时置 `true`，`weather_tick` 消费后关闭覆盖并恢复服务器最新天气。
+    pub restore_system: bool,
 }
 
 /// The sound kit probe, played through the real kit path (`sound::kit`); the sound settings are
@@ -71,10 +75,16 @@ impl Default for SoundDebug {
 
 /// Scene lighting controls: `Light.dbc` is sampled at the server game clock unless scrubbed.
 pub struct LightingDebug {
-    /// Follow the live server game clock; when `false`, `manual_minute` sets the time.
+    /// Follow the live server game clock; when `false`, `manual_minute_f` / `manual_minute` sets the time.
     pub follow_server_time: bool,
     /// Minute of the game day (`0..1440`) while not following the server.
     pub manual_minute: u32,
+    /// 连续浮点游戏分钟（`0.0..1440.0`），驱动时间流逝模式下太阳/月亮/云层/晚霞丝滑连续推进。
+    pub manual_minute_f: f64,
+    /// 上一次同步给浮点时钟的整数分钟，保证旧 `debug_panel` 修改 `manual_minute` 仍无缝生效。
+    pub last_synced_minute: u32,
+    /// 客户端视觉时间流逝倍率（`0.0` = 静止；`60.0` = 现实 1 秒等于游戏 1 分钟，即 24 分钟一昼夜）。
+    pub time_speed: f32,
     /// Disable the `Light.dbc` distance fog; the sky dome's horizon band is not fog and stays.
     pub disable_fog: bool,
     /// Hide the gradient sky dome.
@@ -88,9 +98,13 @@ impl Default for LightingDebug {
             .ok()
             .and_then(|v| v.trim().parse::<u32>().ok())
             .map(|m| m % 1440);
+        let init_min = clock.unwrap_or(720);
         Self {
             follow_server_time: clock.is_none(),
-            manual_minute: clock.unwrap_or(720), // noon, only used when not following the server
+            manual_minute: init_min, // noon, only used when not following the server
+            manual_minute_f: f64::from(init_min),
+            last_synced_minute: init_min,
+            time_speed: 0.0,
             disable_fog: false,
             disable_sky_dome: false,
         }

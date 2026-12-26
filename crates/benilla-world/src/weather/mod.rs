@@ -107,6 +107,12 @@ pub struct WeatherState {
     /// and every unreplayed packet is discarded. A same-type grade change does not cut; the rain
     /// thins on the ramp.
     pub(crate) cut_seq: u32,
+    /// 当前是否处于玩家面板手动覆盖模式（供音效与 UI 状态同步）。
+    pub forced_override: bool,
+    /// 当前是否处于强雷暴模式（用于缩短闪电间隔与强化雷击脉冲）。
+    pub thunderstorm_mode: bool,
+    /// 最近一次服务器真实下发的天气快照，供点击「按系统运行」时立刻平滑还原。
+    last_wire: Option<(WeatherKind, f32)>,
 }
 
 /// The `weatherDensity` quality table: the spawn-rate gain `K` in `rate = K·P·grade`.
@@ -124,11 +130,19 @@ impl Default for WeatherState {
             sky_density: 0.0,
             weather_density: 3,
             cut_seq: 0,
+            forced_override: false,
+            thunderstorm_mode: false,
+            last_wire: None,
         }
     }
 }
 
 impl WeatherState {
+    /// 当前目标天气类型（含手动面板覆盖与服务器下发）。
+    pub fn current_kind(&self) -> WeatherKind {
+        self.kind
+    }
+
     /// Applies one wire update as the weather setter does; `Fine` targets 0 whatever its grade.
     fn apply(&mut self, kind: WeatherKind, grade: f32, instant: bool, now: f64) {
         let target = if kind == WeatherKind::Fine {
@@ -241,29 +255,34 @@ fn weather_tick(
         debug.weather.grade = step.grade;
         debug.weather.instant = step.instant;
     }
-    // An armed panel override wins and consumes the wire messages, so a zone re-send cannot
-    // fight it.
-    if debug.weather.force {
-        if debug.weather.dirty {
-            debug.weather.dirty = false;
-            state.apply(
-                WeatherKind::from_wire(debug.weather.kind),
-                debug.weather.grade,
-                debug.weather.instant,
-                now,
-            );
-        }
-        msgs.clear();
-    } else {
-        for m in msgs.read() {
-            state.apply(
-                WeatherKind::from_wire(m.weather_type),
-                m.grade,
-                m.instant,
-                now,
-            );
+    // 始终记录服务器最新下发的真实天气，以便玩家切回「按系统运行」时立刻平滑还原。
+    for m in msgs.read() {
+        let wk = WeatherKind::from_wire(m.weather_type);
+        state.last_wire = Some((wk, m.grade));
+        if !debug.weather.force {
+            state.apply(wk, m.grade, m.instant, now);
         }
     }
+    if debug.weather.restore_system {
+        debug.weather.restore_system = false;
+        debug.weather.force = false;
+        debug.weather.dirty = false;
+        debug.weather.thunderstorm_mode = false;
+        let (wk, grade) = state.last_wire.unwrap_or((WeatherKind::Fine, 0.0));
+        state.apply(wk, grade, false, now);
+    }
+    // An armed panel override wins over the wire while active.
+    if debug.weather.force && debug.weather.dirty {
+        debug.weather.dirty = false;
+        state.apply(
+            WeatherKind::from_wire(debug.weather.kind),
+            debug.weather.grade,
+            debug.weather.instant,
+            now,
+        );
+    }
+    state.forced_override = debug.weather.force;
+    state.thunderstorm_mode = debug.weather.force && debug.weather.thunderstorm_mode;
     state.resolve(now);
 
     // `WOW_WEATHER_DUMP=1` prints the live ramp at 1 Hz while a transition is in flight.
@@ -425,5 +444,52 @@ mod tests {
         assert!((storm_blend(0.125) - 0.5).abs() < 1e-6);
         assert_eq!(storm_blend(0.25), 1.0);
         assert_eq!(storm_blend(1.0), 1.0);
+    }
+
+    #[test]
+    fn restore_system_recovers_last_wire_weather_and_clears_override() {
+        let mut app = App::new();
+        app.init_resource::<Time<Real>>()
+            .init_resource::<WeatherState>()
+            .init_resource::<DebugState>()
+            .add_message::<WeatherMessage>()
+            .add_systems(Update, weather_tick);
+        // 服务器先下发雪天。
+        app.world_mut().write_message(WeatherMessage {
+            weather_type: 2,
+            grade: 0.85,
+            sound_id: 0,
+            instant: true,
+        });
+        app.update();
+        assert_eq!(
+            app.world().resource::<WeatherState>().current_kind(),
+            WeatherKind::Snow
+        );
+
+        // 玩家在面板点击手动「雷暴」。
+        {
+            let mut dbg = app.world_mut().resource_mut::<DebugState>();
+            dbg.weather.force = true;
+            dbg.weather.dirty = true;
+            dbg.weather.kind = 1;
+            dbg.weather.grade = 1.0;
+            dbg.weather.instant = true;
+            dbg.weather.thunderstorm_mode = true;
+        }
+        app.update();
+        let ws = app.world().resource::<WeatherState>();
+        assert_eq!(ws.current_kind(), WeatherKind::Rain);
+        assert!(ws.forced_override && ws.thunderstorm_mode);
+
+        // 玩家点击「按系统运行」：立即恢复服务器缓存的雪天并关闭覆盖标记。
+        app.world_mut()
+            .resource_mut::<DebugState>()
+            .weather
+            .restore_system = true;
+        app.update();
+        let ws = app.world().resource::<WeatherState>();
+        assert_eq!(ws.current_kind(), WeatherKind::Snow);
+        assert!(!ws.forced_override && !ws.thunderstorm_mode);
     }
 }

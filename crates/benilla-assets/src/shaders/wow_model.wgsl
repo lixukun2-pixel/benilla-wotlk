@@ -90,7 +90,7 @@ struct WowLight {
     // Rows 18-19: the interior fog, the 4 s camera-in-WMO MFOG crossfade (the scene fog outdoors).
     wmo_fog_color: vec4<f32>,    // rgb interior fog (gamma); w = enable (mirrors fog_color.w)
     wmo_fog_params: vec4<f32>,   // x = start yd, y = end yd; zw unused
-    // Row 20 `.x` = the point-light count, rows 21-26 阶段一画质增强参数（原版模式全 0），
+    // Row 20 `.x` = the point-light count, rows 21-29 移动端画质增强参数（原版模式全 0），
     // then per light `[pos.xyz, range]`, `[rgb, 0]`.
     point_count: vec4<f32>,
     enh_flags: vec4<f32>,
@@ -99,6 +99,9 @@ struct WowLight {
     enh_sky_horizon: vec4<f32>,
     enh_sky_zenith: vec4<f32>,
     enh_celestial_tint: vec4<f32>,
+    enh_sky_storm: vec4<f32>,
+    enh_lightning: vec4<f32>,
+    enh_extra: vec4<f32>,
     points: array<vec4<f32>, 512>,
     // The interior-prop SH probes, 7 rows per slot (`MAX_PROP_PROBES` = 8192 slots). Only this
     // shader declares this tail; the other shaders bind the same buffer by its prefix.
@@ -772,6 +775,40 @@ fn point_light_pixel_sum(P: vec3<f32>, N: vec3<f32>) -> vec3<f32> {
     return sum;
 }
 
+// 室外大地游移云影（与 terrain.wgsl / static_gx.wgsl 同源，角色与生物走入云影时与地面同步明暗）。
+fn cloud_shadow_hash(p: vec2<f32>) -> f32 {
+    var p3 = fract(vec3<f32>(p.x, p.y, p.x) * 0.1031);
+    p3 += dot(p3, p3.yzx + vec3<f32>(33.33));
+    return fract((p3.x + p3.y) * p3.z);
+}
+
+fn cloud_shadow_noise(p: vec2<f32>) -> f32 {
+    let i = floor(p);
+    let f = fract(p);
+    let u = f * f * (3.0 - 2.0 * f);
+    return mix(
+        mix(cloud_shadow_hash(i), cloud_shadow_hash(i + vec2<f32>(1.0, 0.0)), u.x),
+        mix(cloud_shadow_hash(i + vec2<f32>(0.0, 1.0)), cloud_shadow_hash(i + vec2<f32>(1.0, 1.0)), u.x),
+        u.y,
+    );
+}
+
+fn eval_cloud_shadow(world_pos: vec3<f32>) -> f32 {
+    let str = wow_light.enh_extra.x;
+    if (str <= 0.001) {
+        return 1.0;
+    }
+    let t = wow_light.enh_celestial_tint.w;
+    let cov = wow_light.enh_sky_storm.w;
+    let wind = vec2<f32>(0.0085, 0.0052) * t;
+    let p = world_pos.xz * 0.0085 + wind;
+    let n = cloud_shadow_noise(p) * 0.68
+        + cloud_shadow_noise(p * 2.15 + vec2<f32>(11.3, 5.7)) * 0.32;
+    let thr = mix(0.66, 0.34, clamp(cov, 0.0, 1.0));
+    let mask = smoothstep(thr, thr + 0.24, n);
+    return 1.0 - mask * 0.26 * str;
+}
+
 // 阶段一雨天湿润表面（仅室外受光模型/建筑，排除草丛、室内、自发光与离线角色预览）。
 fn apply_wet_model(rgb: vec3<f32>, P: vec3<f32>, N: vec3<f32>, eye_z: f32) -> vec3<f32> {
     let wet = wow_light.enh_flags.w;
@@ -1127,8 +1164,15 @@ fn fragment(in: WowVsOut) -> WowFragOut {
             shade_k = wow_shadow::shadow_scale(wow_shadow::grazing_fade(shadow, n_lit));
             rgb = rgb * shade_k;
         }
-        // 阶段一增强：室外动态模型/角色/室外 WMO 逐像素多点光 + 雨天湿润表面（排除草丛/室内/特效）。
+        // 室外动态模型/角色/室外 WMO：游移云影 + 逐像素多点光 + 雨天湿润表面（排除草丛湿润/室内/特效）。
         if (!is_interior && (u32(m.clutter_fade.z) & (128u | 256u)) == 0u) {
+            let c_shad = eval_cloud_shadow(in.world_position.xyz);
+            if (c_shad < 0.999) {
+                rgb = rgb * c_shad;
+                if (two_pass) {
+                    pass_lit = pass_lit * c_shad;
+                }
+            }
             let enh_eye_z = -(view.view_from_world * vec4<f32>(in.world_position.xyz, 1.0)).z;
             if (wow_light.enh_flags.z > 0.001 && enh_eye_z < 75.0) {
                 let px_pts = point_light_pixel_sum(in.world_position.xyz, n_lit);

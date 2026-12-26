@@ -10,7 +10,7 @@ use bevy::prelude::*;
 
 use crate::clouds::{occ1_moon, occ1_sun, CloudCoverage};
 use crate::dev_state::DebugState;
-use crate::lighting::WowLighting;
+use crate::lighting::{VisualEnhancement, WowLighting};
 use crate::terrain_stream::TerrainStreamer;
 use crate::view::WorldCamera;
 use crate::wdl::WdlStreamer;
@@ -481,9 +481,12 @@ pub(super) fn follow_moons(
 
 /// Anchor the star dome and fade it by the model-global byte `trunc(curve·254 + 1)`, the draw
 /// skipped below 2, times each patch's [`StarDome::weight`].
+#[allow(clippy::too_many_arguments)]
 pub(super) fn follow_stars(
     cam: Query<(&GlobalTransform, &Projection), With<WorldCamera>>,
     light: Res<WowLighting>,
+    enhance: Option<Res<VisualEnhancement>>,
+    time: Res<Time>,
     debug: Res<DebugState>,
     mut star_mats: ResMut<Assets<StarMaterial>>,
     mut stars: Query<
@@ -509,6 +512,19 @@ pub(super) fn follow_stars(
     } else {
         byte / 255.0
     };
+    let sky_atmo = enhance
+        .as_deref()
+        .map_or(0.0, |e| e.sanitized().sky_atmosphere);
+    let star_enh = if sky_atmo > 0.001 && global > 0.0 {
+        let t = if crate::dev_state::deterministic_run() {
+            0.0
+        } else {
+            (time.elapsed_secs_f64() % 3600.0) as f32
+        };
+        Vec4::new(sky_atmo, t, light.storm_bcc, 0.0)
+    } else {
+        Vec4::ZERO
+    };
     let eye = cam_gt.translation();
     let scale = Vec3::splat(far * 0.88);
     for (mut tf, mut gt, mat, dome) in &mut stars {
@@ -528,8 +544,11 @@ pub(super) fn follow_stars(
         benilla_assets::write_gated(
             &mut star_mats,
             &mat.0,
-            |m| m.base.base_color != color,
-            |m| m.base.base_color = color,
+            |m| m.base.base_color != color || m.extension.enh != star_enh,
+            |m| {
+                m.base.base_color = color;
+                m.extension.enh = star_enh;
+            },
         );
     }
 }

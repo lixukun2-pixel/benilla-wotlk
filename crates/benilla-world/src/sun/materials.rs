@@ -65,9 +65,13 @@ pub(super) const DISC_HORIZON_FADE: f32 = 30.0;
 /// The star patches, blended premultiplied in gamma space by `star.wgsl`, like the reference.
 pub type StarMaterial = ExtendedMaterial<StandardMaterial, StarExt>;
 
-/// No uniforms: the star fragment reads the base colour's alpha, the star-curve fade.
+/// Star enhancement uniform: `x` = `sky_atmosphere` (0 = vanilla white dots), `y` = clock seconds
+/// for gentle asynchronous twinkle, `z` = `storm_bcc`, `w` = reserved.
 #[derive(Asset, AsBindGroup, Clone, TypePath, Default)]
-pub struct StarExt {}
+pub struct StarExt {
+    #[uniform(100)]
+    pub(super) enh: Vec4,
+}
 
 impl MaterialExtension for StarExt {
     /// The shared sky vertex stage, the far-depth pin ([`crate::sky_order`]).

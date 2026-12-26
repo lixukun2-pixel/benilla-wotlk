@@ -205,7 +205,7 @@ fn hsv_value_scale(c: [f32; 3], f: f32) -> [f32; 3] {
 pub(super) fn update_time_lighting(
     world_time: Res<super::WorldTime>,
     sampler: Option<Res<LightSampler>>,
-    debug: Res<DebugState>,
+    mut debug: ResMut<DebugState>,
     cam: Query<&GlobalTransform, With<WorldCamera>>,
     current_map: Option<Res<CurrentMap>>,
     eye_liquid: crate::liquid::EyeLiquid,
@@ -224,24 +224,56 @@ pub(super) fn update_time_lighting(
     let (last_dump, last_fog_dump) = &mut *last_dumps;
     // `minute` drives the `Light.dbc` sample, the clock and the log; the fractional `minute_f`
     // drives the celestial positions and curves, which would otherwise step once per game minute.
-    let (minute, minute_f, source) = if debug.lighting.follow_server_time {
+    let follow_server = debug.lighting.follow_server_time;
+    let (minute, minute_f, half_minute, source, day_f) = if follow_server {
         if world_time.live {
-            (world_time.minute, world_time.minute_f, ClockSource::Server)
+            (
+                world_time.minute,
+                world_time.minute_f,
+                world_time.minute * 2,
+                ClockSource::Server,
+                world_time.day,
+            )
         } else {
             (
                 world_time.minute,
                 world_time.minute_f,
+                world_time.minute * 2,
                 ClockSource::Fallback,
+                world_time.day,
             )
         }
     } else {
-        let m = debug.lighting.manual_minute.min(1439);
-        (m, m as f32, ClockSource::Manual)
-    };
-    // moon02's phase clock: the continuous day count, or under the manual scrub the day fraction.
-    let day_f: f64 = match debug.lighting.follow_server_time {
-        true => world_time.day,
-        false => debug.lighting.manual_minute.min(1439) as f64 / 1440.0,
+        // 兼容直接修改 `manual_minute` 的调试入口，以及连续浮点时间流逝（`time_speed > 0`）。
+        let cur_u32 = debug.lighting.manual_minute.min(1439);
+        let speed = if debug.lighting.time_speed.is_finite() {
+            debug.lighting.time_speed.clamp(0.0, 600.0)
+        } else {
+            0.0
+        };
+        let mut mf = debug.lighting.manual_minute_f;
+        let mut need_write = false;
+        if cur_u32 != debug.lighting.last_synced_minute {
+            mf = f64::from(cur_u32);
+            need_write = true;
+        }
+        if speed > 0.001 && !crate::dev_state::deterministic_run() {
+            let dt = f64::from(time.delta_secs().clamp(0.0, 0.25));
+            mf = (mf + dt * f64::from(speed) / 60.0).rem_euclid(1440.0);
+            need_write = true;
+        } else if !mf.is_finite() {
+            mf = f64::from(cur_u32);
+            need_write = true;
+        }
+        let m_u32 = (mf.floor() as u32) % 1440;
+        if need_write {
+            let l = &mut debug.lighting;
+            l.manual_minute_f = mf;
+            l.manual_minute = m_u32;
+            l.last_synced_minute = m_u32;
+        }
+        let half = ((mf * 2.0).floor() as u32) % 2880;
+        (m_u32, mf as f32, half, ClockSource::Manual, mf / 1440.0)
     };
     clock.minute = minute;
     clock.source = source;
@@ -279,7 +311,7 @@ pub(super) fn update_time_lighting(
                 s.0.sample_blended_with(
                     map,
                     wow_pos,
-                    minute * 2,
+                    half_minute,
                     stormy,
                     submerged,
                     ghost,
