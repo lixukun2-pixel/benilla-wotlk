@@ -337,9 +337,9 @@ fn ensure_sample_env_file(path: &std::path::Path) {
 # WOW_BASE_MIP=0
 # WOW_TEX_MAX_DIM=512
 #
-# 阶段一画质增强预设（默认原版复古 0；1=均衡增强，2=电影光影，亦可在 ESC 画质菜单实时开关）：
+# 画质增强预设（默认原版复古 0；eco=省电氛围，1=均衡电影，2=极致大片，亦可在 ESC 画质菜单实时切换）：
 # WOW_GFX_ENHANCE=0
-# 单独微调（可选）：WOW_ENH_SKY / WOW_ENH_CLOUDS / WOW_ENH_STORM / WOW_ENH_FOLIAGE / WOW_ENH_WINDOW / WOW_ENH_SHARPEN / WOW_ENH_MOTES / WOW_ENH_WATER / WOW_ENH_WATER_REFL
+# 单独微调（可选）：WOW_ENH_SKY / WOW_ENH_CLOUDS / WOW_ENH_STORM / WOW_ENH_FOLIAGE / WOW_ENH_WINDOW / WOW_ENH_SHARPEN / WOW_ENH_MOTES / WOW_ENH_GODRAYS / WOW_ENH_WATER / WOW_ENH_WATER_REFL
 #
 # 触控 HUD 与蓝牙手柄开关（1=开启，0=关闭）：
 # ANILLA_TOUCH=1

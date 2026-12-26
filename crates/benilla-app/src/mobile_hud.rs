@@ -206,6 +206,8 @@ pub struct MobileSettings {
     pub gfx_enh_sharpen: f32,
     /// 轻量氛围微粒池强度（0.0 = 关，0.0..=1.0，晴昼阳光浮尘与深夜克制夜萤，单批次 ≤56 颗）。
     pub gfx_enh_motes: f32,
+    /// 电影级丁达尔体积光束强度（0.0 = 关/零额外 Pass，0.0..=1.0 开启按需 1/4 分辨率径向光束）。
+    pub gfx_enh_god_rays: f32,
 }
 
 impl Default for MobileSettings {
@@ -250,12 +252,13 @@ impl Default for MobileSettings {
             gfx_enh_window: 0.0,
             gfx_enh_sharpen: 0.0,
             gfx_enh_motes: 0.0,
+            gfx_enh_god_rays: 0.0,
         }
     }
 }
 
 impl MobileSettings {
-    /// 将移动端 16 项自由滑块参数转换为渲染器消费的 [`benilla_world::lighting::VisualEnhancement`]。
+    /// 将移动端 17 项自由滑块参数转换为渲染器消费的 [`benilla_world::lighting::VisualEnhancement`]。
     pub fn visual_enhancement(&self) -> benilla_world::lighting::VisualEnhancement {
         benilla_world::lighting::VisualEnhancement {
             water: self.gfx_enh_water,
@@ -274,6 +277,7 @@ impl MobileSettings {
             window_light: self.gfx_enh_window,
             sharpen: self.gfx_enh_sharpen,
             ambient_motes: self.gfx_enh_motes,
+            god_rays: self.gfx_enh_god_rays,
         }
         .sanitized()
     }
@@ -296,18 +300,21 @@ impl MobileSettings {
             && eq(self.gfx_enh_window, p.window_light)
             && eq(self.gfx_enh_sharpen, p.sharpen)
             && eq(self.gfx_enh_motes, p.ambient_motes)
+            && eq(self.gfx_enh_god_rays, p.god_rays)
     }
 
     fn infer_enh_preset(&self) -> u8 {
         use benilla_world::lighting::VisualEnhancement;
         if self.matches_preset(VisualEnhancement::VANILLA) {
             0
-        } else if self.matches_preset(VisualEnhancement::BALANCED) {
+        } else if self.matches_preset(VisualEnhancement::POWER_SAVE) {
             1
-        } else if self.matches_preset(VisualEnhancement::CINEMATIC) {
+        } else if self.matches_preset(VisualEnhancement::BALANCED) {
             2
-        } else {
+        } else if self.matches_preset(VisualEnhancement::CINEMATIC) {
             3
+        } else {
+            4
         }
     }
 
@@ -380,6 +387,7 @@ impl MobileSettings {
             s.gfx_enh_window = env_enh.window_light;
             s.gfx_enh_sharpen = env_enh.sharpen;
             s.gfx_enh_motes = env_enh.ambient_motes;
+            s.gfx_enh_god_rays = env_enh.god_rays;
             s.gfx_enh_preset = s.infer_enh_preset();
         }
         s.clamped()
@@ -440,6 +448,7 @@ impl MobileSettings {
         self.gfx_enh_window = snap05(self.gfx_enh_window, 1.0);
         self.gfx_enh_sharpen = snap05(self.gfx_enh_sharpen, 1.0);
         self.gfx_enh_motes = snap05(self.gfx_enh_motes, 1.0);
+        self.gfx_enh_god_rays = snap05(self.gfx_enh_god_rays, 1.0);
         self.gfx_enh_preset = self.infer_enh_preset();
         self
     }
@@ -473,6 +482,7 @@ impl MobileSettings {
             || (self.gfx_enh_window - other.gfx_enh_window).abs() > 0.001
             || (self.gfx_enh_sharpen - other.gfx_enh_sharpen).abs() > 0.001
             || (self.gfx_enh_motes - other.gfx_enh_motes).abs() > 0.001
+            || (self.gfx_enh_god_rays - other.gfx_enh_god_rays).abs() > 0.001
     }
 
     fn serialize(&self) -> String {
@@ -484,7 +494,7 @@ impl MobileSettings {
              gfx_enh_preset={}\ngfx_enh_water={:.2}\ngfx_enh_water_refl={:.2}\ngfx_enh_fog={:.2}\ngfx_enh_scatter={:.2}\n\
              gfx_enh_wet={:.2}\ngfx_enh_night={:.2}\ngfx_enh_lights={:.2}\ngfx_enh_tonemap={:.2}\ngfx_enh_vibrance={:.2}\n\
              gfx_enh_sky={:.2}\ngfx_enh_clouds={:.2}\ngfx_enh_storm={:.2}\ngfx_enh_foliage={:.2}\n\
-             gfx_enh_window={:.2}\ngfx_enh_sharpen={:.2}\ngfx_enh_motes={:.2}\n",
+             gfx_enh_window={:.2}\ngfx_enh_sharpen={:.2}\ngfx_enh_motes={:.2}\ngfx_enh_god_rays={:.2}\n",
             self.cam_sens_x,
             self.cam_sens_y,
             self.cam_slop_px,
@@ -523,6 +533,7 @@ impl MobileSettings {
             self.gfx_enh_window,
             self.gfx_enh_sharpen,
             self.gfx_enh_motes,
+            self.gfx_enh_god_rays,
         )
     }
 
@@ -576,6 +587,7 @@ impl MobileSettings {
                 "gfx_enh_window" => s.gfx_enh_window = v.parse().unwrap_or(s.gfx_enh_window),
                 "gfx_enh_sharpen" => s.gfx_enh_sharpen = v.parse().unwrap_or(s.gfx_enh_sharpen),
                 "gfx_enh_motes" => s.gfx_enh_motes = v.parse().unwrap_or(s.gfx_enh_motes),
+                "gfx_enh_god_rays" => s.gfx_enh_god_rays = v.parse().unwrap_or(s.gfx_enh_god_rays),
                 // 向下兼容旧版合并键名（`gfx_enh_atmo`、`gfx_enh_lighting`）平滑迁移。
                 "gfx_enh_atmo" if v == "1" => {
                     s.gfx_enh_fog = 0.75;
@@ -991,6 +1003,7 @@ if not ANILLA_MOBILE_BOOTED then
   ANILLA_GFX_ENH_WINDOW = ANILLA_GFX_ENH_WINDOW or 0.0
   ANILLA_GFX_ENH_SHARPEN = ANILLA_GFX_ENH_SHARPEN or 0.0
   ANILLA_GFX_ENH_MOTES = ANILLA_GFX_ENH_MOTES or 0.0
+  ANILLA_GFX_ENH_GODRAYS = ANILLA_GFX_ENH_GODRAYS or 0.0
   -- 实时天气与时间流逝控制（仅当前游戏会话实时生效，点「按系统」立刻恢复服务器天气/时间）
   ANILLA_ENV_WEATHER_MODE = ANILLA_ENV_WEATHER_MODE or 0
   if ANILLA_ENV_TIME_FOLLOW == nil then ANILLA_ENV_TIME_FOLLOW = true end
@@ -1571,9 +1584,10 @@ if not ANILLA_MOBILE_BOOTED then
   local gfxSuppressSlider = false
 
   local ENH_PRESETS = {
-    [0] = { water = 0.00, waterRefl = 0.00, fog = 0.00, scatter = 0.00, wet = 0.00, night = 0.00, lights = 0.00, tonemap = 0.00, vibrance = 0.00, sky = 0.00, clouds = 0.00, storm = 0.00, foliage = 0.00, window = 0.00, sharpen = 0.00, motes = 0.00 },
-    [1] = { water = 0.85, waterRefl = 0.00, fog = 0.75, scatter = 0.70, wet = 0.80, night = 0.45, lights = 1.00, tonemap = 0.70, vibrance = 0.50, sky = 0.80, clouds = 0.75, storm = 0.80, foliage = 0.85, window = 0.85, sharpen = 0.55, motes = 0.75 },
-    [2] = { water = 1.00, waterRefl = 1.00, fog = 1.00, scatter = 1.00, wet = 1.00, night = 0.80, lights = 1.25, tonemap = 0.90, vibrance = 0.65, sky = 1.00, clouds = 1.00, storm = 1.00, foliage = 1.00, window = 1.00, sharpen = 0.70, motes = 1.00 },
+    [0] = { water = 0.00, waterRefl = 0.00, fog = 0.00, scatter = 0.00, wet = 0.00, night = 0.00, lights = 0.00, tonemap = 0.00, vibrance = 0.00, sky = 0.00, clouds = 0.00, storm = 0.00, foliage = 0.00, window = 0.00, sharpen = 0.00, motes = 0.00, godRays = 0.00 },
+    [1] = { water = 0.70, waterRefl = 0.00, fog = 0.60, scatter = 0.55, wet = 0.55, night = 0.35, lights = 0.75, tonemap = 0.60, vibrance = 0.40, sky = 0.75, clouds = 0.50, storm = 0.65, foliage = 0.55, window = 0.70, sharpen = 0.55, motes = 0.00, godRays = 0.00 },
+    [2] = { water = 0.85, waterRefl = 0.00, fog = 0.75, scatter = 0.70, wet = 0.80, night = 0.45, lights = 1.00, tonemap = 0.70, vibrance = 0.50, sky = 0.85, clouds = 0.80, storm = 0.85, foliage = 0.85, window = 0.85, sharpen = 0.55, motes = 0.75, godRays = 0.00 },
+    [3] = { water = 1.00, waterRefl = 1.00, fog = 1.00, scatter = 1.00, wet = 1.00, night = 0.80, lights = 1.25, tonemap = 0.90, vibrance = 0.65, sky = 1.00, clouds = 1.00, storm = 1.00, foliage = 1.00, window = 1.00, sharpen = 0.70, motes = 1.00, godRays = 0.85 },
   }
 
   local function approxEq(a, b)
@@ -1581,7 +1595,7 @@ if not ANILLA_MOBILE_BOOTED then
   end
 
   local function inferEnhPreset()
-    for idx = 0, 2 do
+    for idx = 0, 3 do
       local p = ENH_PRESETS[idx]
       if approxEq(ANILLA_GFX_ENH_WATER, p.water)
         and approxEq(ANILLA_GFX_ENH_WATER_REFL, p.waterRefl)
@@ -1599,11 +1613,12 @@ if not ANILLA_MOBILE_BOOTED then
         and approxEq(ANILLA_GFX_ENH_WINDOW, p.window)
         and approxEq(ANILLA_GFX_ENH_SHARPEN, p.sharpen)
         and approxEq(ANILLA_GFX_ENH_MOTES, p.motes)
+        and approxEq(ANILLA_GFX_ENH_GODRAYS, p.godRays)
       then
         return idx
       end
     end
-    return 3
+    return 4
   end
 
   local function inferPerfPreset()
@@ -1723,15 +1738,19 @@ if not ANILLA_MOBILE_BOOTED then
       end
     end
 
-    -- Tab 1 预设高亮与状态徽章
+    -- Tab 1 预设高亮与状态徽章（4 档预设：原版复古 / 省电氛围 / 均衡电影 / 极致大片）
     if gfxWidgets.enhPresetBtns then
-      for idx = 0, 2 do
+      for idx = 0, 3 do
         stylePillBtn(gfxWidgets.enhPresetBtns[idx], ANILLA_GFX_ENH_PRESET == idx)
       end
     end
     if gfxWidgets.enhBadgeFs then
       local ep = ANILLA_GFX_ENH_PRESET
-      local lbl = (ep == 0 and "原版复古") or (ep == 1 and "均衡增强") or (ep == 2 and "电影光影") or "自定义"
+      local lbl = (ep == 0 and "原版复古")
+        or (ep == 1 and "省电氛围")
+        or (ep == 2 and "均衡电影")
+        or (ep == 3 and "极致大片")
+        or "自定义"
       gfxWidgets.enhBadgeFs:SetText("当前：" .. lbl)
     end
 
@@ -1786,6 +1805,7 @@ if not ANILLA_MOBILE_BOOTED then
     if gfxWidgets.enhWindow then gfxWidgets.enhWindow.refresh(ANILLA_GFX_ENH_WINDOW) end
     if gfxWidgets.enhSharpen then gfxWidgets.enhSharpen.refresh(ANILLA_GFX_ENH_SHARPEN) end
     if gfxWidgets.enhMotes then gfxWidgets.enhMotes.refresh(ANILLA_GFX_ENH_MOTES) end
+    if gfxWidgets.enhGodRays then gfxWidgets.enhGodRays.refresh(ANILLA_GFX_ENH_GODRAYS) end
     if gfxWidgets.envClutterBtn then
       local c = tonumber(ANILLA_GFX_CLUTTER) or 0
       local txt = (c == 0 and "地表草丛：关") or (c == 1 and "地表草丛：中") or "地表草丛：高"
@@ -2168,23 +2188,25 @@ if not ANILLA_MOBILE_BOOTED then
       ANILLA_GFX_ENH_WINDOW = p.window
       ANILLA_GFX_ENH_SHARPEN = p.sharpen
       ANILLA_GFX_ENH_MOTES = p.motes
+      ANILLA_GFX_ENH_GODRAYS = p.godRays
       refreshGraphicsDialog()
     end
 
     local enhPresetBar = CreateFrame("Frame", "AnillaGfxEnhPresetBar", tab1Pane)
     enhPresetBar:SetWidth(964)
-    enhPresetBar:SetHeight(40)
+    enhPresetBar:SetHeight(38)
     enhPresetBar:SetPoint("TOP", tab1Pane, "TOP", 0, 0)
     table.insert(gfxWidgets.chromeParts, enhPresetBar)
 
     gfxWidgets.enhPresetBtns = {}
     local enhPresetDefs = {
       { idx = 0, name = "AnillaGfxEnhPreset0", label = "原版复古", x = 0 },
-      { idx = 1, name = "AnillaGfxEnhPreset1", label = "均衡增强", x = 224 },
-      { idx = 2, name = "AnillaGfxEnhPreset2", label = "电影光影", x = 448 },
+      { idx = 1, name = "AnillaGfxEnhPreset1", label = "省电氛围", x = 186 },
+      { idx = 2, name = "AnillaGfxEnhPreset2", label = "均衡电影", x = 372 },
+      { idx = 3, name = "AnillaGfxEnhPreset3", label = "极致大片", x = 558 },
     }
     for _, p in ipairs(enhPresetDefs) do
-      local pb = makePillBtn(p.name, enhPresetBar, 210, 36, p.label, function()
+      local pb = makePillBtn(p.name, enhPresetBar, 176, 36, p.label, function()
         applyEnhPreset(p.idx)
       end, 15)
       pb:SetPoint("LEFT", enhPresetBar, "LEFT", p.x, 0)
@@ -2192,7 +2214,7 @@ if not ANILLA_MOBILE_BOOTED then
     end
 
     local badge = CreateFrame("Frame", "AnillaGfxEnhBadge", enhPresetBar)
-    badge:SetWidth(224)
+    badge:SetWidth(210)
     badge:SetHeight(34)
     badge:SetPoint("RIGHT", enhPresetBar, "RIGHT", 0, 0)
     if badge.SetBackdrop then
@@ -2215,29 +2237,33 @@ if not ANILLA_MOBILE_BOOTED then
 
     -- 分组小标题：水体与大气 / 光影与色彩
     local leftHdr = tab1Pane:CreateFontString(nil, "OVERLAY")
-    pcall(function() leftHdr:SetFont(fontPath, 14, fontFlags) end)
+    pcall(function() leftHdr:SetFont(fontPath, 13, fontFlags) end)
     leftHdr:SetTextColor(0.86, 0.74, 0.42, 0.96)
-    leftHdr:SetPoint("TOPLEFT", tab1Pane, "TOPLEFT", 2, -50)
-    leftHdr:SetText("水体与大气")
+    leftHdr:SetPoint("TOPLEFT", tab1Pane, "TOPLEFT", 2, -44)
+    leftHdr:SetText("水体与大气（★耗帧项按需触发，关闭零开销）")
     table.insert(gfxWidgets.chromeParts, leftHdr)
 
     local rightHdr = tab1Pane:CreateFontString(nil, "OVERLAY")
-    pcall(function() rightHdr:SetFont(fontPath, 14, fontFlags) end)
+    pcall(function() rightHdr:SetFont(fontPath, 13, fontFlags) end)
     rightHdr:SetTextColor(0.86, 0.74, 0.42, 0.96)
-    rightHdr:SetPoint("TOPLEFT", tab1Pane, "TOPLEFT", 500, -50)
-    rightHdr:SetText("光影与色彩")
+    rightHdr:SetPoint("TOPLEFT", tab1Pane, "TOPLEFT", 500, -44)
+    rightHdr:SetText("光影与色彩（全零额外 Pass）")
     table.insert(gfxWidgets.chromeParts, rightHdr)
 
     local function onEnhSliderMoved()
       ANILLA_GFX_ENH_PRESET = inferEnhPreset()
       if gfxWidgets.enhPresetBtns then
-        for idx = 0, 2 do
+        for idx = 0, 3 do
           stylePillBtn(gfxWidgets.enhPresetBtns[idx], ANILLA_GFX_ENH_PRESET == idx)
         end
       end
       if gfxWidgets.enhBadgeFs then
         local ep = ANILLA_GFX_ENH_PRESET
-        local lbl = (ep == 0 and "原版复古") or (ep == 1 and "均衡增强") or (ep == 2 and "电影光影") or "自定义"
+        local lbl = (ep == 0 and "原版复古")
+          or (ep == 1 and "省电氛围")
+          or (ep == 2 and "均衡电影")
+          or (ep == 3 and "极致大片")
+          or "自定义"
         gfxWidgets.enhBadgeFs:SetText("当前：" .. lbl)
       end
     end
@@ -2250,76 +2276,109 @@ if not ANILLA_MOBILE_BOOTED then
     end
 
     gfxWidgets.enhWater = makeTouchSlider(
-      tab1Pane, "AnillaEnhWater", 0, -74, 466, "清澈活水增强",
+      tab1Pane, "AnillaEnhWater", 0, -64, 466, "清澈活水与水下焦散",
       0.0, 1.0, 0.05, fmtPct,
       function() return ANILLA_GFX_ENH_WATER end,
       function(v) ANILLA_GFX_ENH_WATER = snap05(v) end,
       onEnhSliderMoved
     )
     gfxWidgets.enhWaterRefl = makeTouchSlider(
-      tab1Pane, "AnillaEnhWaterRefl", 0, -152, 466, "水面写实倒影",
+      tab1Pane, "AnillaEnhWaterRefl", 0, -133, 466, "水面写实倒影 ★耗帧",
       0.0, 1.0, 0.05, fmtPct,
       function() return ANILLA_GFX_ENH_WATER_REFL end,
       function(v) ANILLA_GFX_ENH_WATER_REFL = snap05(v) end,
       onEnhSliderMoved
     )
     gfxWidgets.enhFog = makeTouchSlider(
-      tab1Pane, "AnillaEnhFog", 0, -230, 466, "山谷高度雾",
+      tab1Pane, "AnillaEnhFog", 0, -202, 466, "山谷高度雾与雨雾",
       0.0, 1.0, 0.05, fmtPct,
       function() return ANILLA_GFX_ENH_FOG end,
       function(v) ANILLA_GFX_ENH_FOG = snap05(v) end,
       onEnhSliderMoved
     )
     gfxWidgets.enhScatter = makeTouchSlider(
-      tab1Pane, "AnillaEnhScatter", 0, -308, 466, "天体散射光晕",
+      tab1Pane, "AnillaEnhScatter", 0, -271, 466, "天体散射光晕",
       0.0, 1.0, 0.05, fmtPct,
       function() return ANILLA_GFX_ENH_SCATTER end,
       function(v) ANILLA_GFX_ENH_SCATTER = snap05(v) end,
       onEnhSliderMoved
     )
     gfxWidgets.enhWet = makeTouchSlider(
-      tab1Pane, "AnillaEnhWet", 0, -386, 466, "雨天湿润反光",
+      tab1Pane, "AnillaEnhWet", 0, -340, 466, "雨天湿润反光",
       0.0, 1.0, 0.05, fmtPct,
       function() return ANILLA_GFX_ENH_WET end,
       function(v) ANILLA_GFX_ENH_WET = snap05(v) end,
       onEnhSliderMoved
     )
+    gfxWidgets.enhGodRays = makeTouchSlider(
+      tab1Pane, "AnillaEnhGodRays", 0, -409, 466, "丁达尔体积光束 ★耗帧",
+      0.0, 1.0, 0.05, fmtPct,
+      function() return ANILLA_GFX_ENH_GODRAYS end,
+      function(v) ANILLA_GFX_ENH_GODRAYS = snap05(v) end,
+      onEnhSliderMoved
+    )
 
     gfxWidgets.enhNight = makeTouchSlider(
-      tab1Pane, "AnillaEnhNight", 498, -74, 466, "深邃夜晚",
+      tab1Pane, "AnillaEnhNight", 498, -64, 466, "深邃夜晚",
       0.0, 1.0, 0.05, fmtPct,
       function() return ANILLA_GFX_ENH_NIGHT end,
       function(v) ANILLA_GFX_ENH_NIGHT = snap05(v) end,
       onEnhSliderMoved
     )
     gfxWidgets.enhLights = makeTouchSlider(
-      tab1Pane, "AnillaEnhLights", 498, -152, 466, "动态点光强度",
+      tab1Pane, "AnillaEnhLights", 498, -133, 466, "动态点光强度",
       0.0, 1.5, 0.05, fmtPct,
       function() return ANILLA_GFX_ENH_LIGHTS end,
       function(v) ANILLA_GFX_ENH_LIGHTS = snap05(v) end,
       onEnhSliderMoved
     )
     gfxWidgets.enhTonemap = makeTouchSlider(
-      tab1Pane, "AnillaEnhTonemap", 498, -230, 466, "电影色调 ACES",
+      tab1Pane, "AnillaEnhTonemap", 498, -202, 466, "电影色调 ACES",
       0.0, 1.0, 0.05, fmtPct,
       function() return ANILLA_GFX_ENH_TONEMAP end,
       function(v) ANILLA_GFX_ENH_TONEMAP = snap05(v) end,
       onEnhSliderMoved
     )
     gfxWidgets.enhVibrance = makeTouchSlider(
-      tab1Pane, "AnillaEnhVibrance", 498, -308, 466, "色彩鲜活度",
+      tab1Pane, "AnillaEnhVibrance", 498, -271, 466, "色彩鲜活度",
       0.0, 1.0, 0.05, fmtPct,
       function() return ANILLA_GFX_ENH_VIBRANCE end,
       function(v) ANILLA_GFX_ENH_VIBRANCE = snap05(v) end,
       onEnhSliderMoved
     )
     gfxWidgets.enhSharpen = makeTouchSlider(
-      tab1Pane, "AnillaEnhSharpen", 498, -386, 466, "清晰锐化 CAS",
+      tab1Pane, "AnillaEnhSharpen", 498, -340, 466, "清晰锐化 CAS",
       0.0, 1.0, 0.05, fmtPct,
       function() return ANILLA_GFX_ENH_SHARPEN end,
       function(v) ANILLA_GFX_ENH_SHARPEN = snap05(v) end,
       onEnhSliderMoved
     )
+
+    local perfTip = CreateFrame("Frame", "AnillaEnhPerfTip", tab1Pane)
+    perfTip:SetWidth(466)
+    perfTip:SetHeight(58)
+    perfTip:SetPoint("TOPLEFT", tab1Pane, "TOPLEFT", 498, -412)
+    if perfTip.SetBackdrop then
+      pcall(function()
+        perfTip:SetBackdrop({
+          bgFile = "Interface\\Tooltips\\UI-Tooltip-Background",
+          edgeFile = "Interface\\Tooltips\\UI-Tooltip-Border",
+          tile = true, tileSize = 16, edgeSize = 10,
+          insets = { left = 4, right = 4, top = 4, bottom = 4 },
+        })
+        perfTip:SetBackdropColor(0.08, 0.09, 0.12, 0.78)
+        perfTip:SetBackdropBorderColor(0.45, 0.38, 0.25, 0.72)
+      end)
+    end
+    local perfTipFs = perfTip:CreateFontString(nil, "OVERLAY")
+    pcall(function() perfTipFs:SetFont(fontPath, 13, fontFlags) end)
+    perfTipFs:SetTextColor(0.84, 0.82, 0.76, 0.94)
+    perfTipFs:SetPoint("TOPLEFT", perfTip, "TOPLEFT", 12, -8)
+    perfTipFs:SetPoint("BOTTOMRIGHT", perfTip, "BOTTOMRIGHT", -12, 6)
+    if perfTipFs.SetJustifyH then perfTipFs:SetJustifyH("LEFT") end
+    if perfTipFs.SetJustifyV then perfTipFs:SetJustifyV("MIDDLE") end
+    perfTipFs:SetText("★耗帧项仅在有水或面朝太阳/明月时按需执行；省电与均衡档默认关闭，其余均为零额外 Pass。")
+    table.insert(gfxWidgets.chromeParts, perfTip)
 
     -- ===================== Tab 2：天空与天时（大气云影雷暴 + 植被/夜窗/浮尘 + 实时天气时间流逝） =====================
     local tab2Pane = CreateFrame("Frame", "AnillaGfxTab2Pane", dlg)
@@ -2794,7 +2853,7 @@ if not ANILLA_MOBILE_BOOTED then
     refreshPerfUi()
   end
 
-  function ANILLA_SYNC_SETTINGS(sx, sy, slop, inv, perf, rs, fc, fps, pt, cl, sh, mip, fl, td, gl, vm, drs, bm, lx, ly, nlos, ep, ew, ef, es, ewet, en, el, etm, evib, ewrefl, esky, ecld, estorm, efoliage, ewin, esharp, emotes)
+  function ANILLA_SYNC_SETTINGS(sx, sy, slop, inv, perf, rs, fc, fps, pt, cl, sh, mip, fl, td, gl, vm, drs, bm, lx, ly, nlos, ep, ew, ef, es, ewet, en, el, etm, evib, ewrefl, esky, ecld, estorm, efoliage, ewin, esharp, emotes, egodrays)
     ANILLA_CAM_SENS_X = tonumber(sx) or 1.0
     ANILLA_CAM_SENS_Y = tonumber(sy) or 1.0
     ANILLA_CAM_SLOP = tonumber(slop) or 16
@@ -2838,6 +2897,7 @@ if not ANILLA_MOBILE_BOOTED then
     if ewin ~= nil then ANILLA_GFX_ENH_WINDOW = tonumber(ewin) or 0.0 end
     if esharp ~= nil then ANILLA_GFX_ENH_SHARPEN = tonumber(esharp) or 0.0 end
     if emotes ~= nil then ANILLA_GFX_ENH_MOTES = tonumber(emotes) or 0.0 end
+    if egodrays ~= nil then ANILLA_GFX_ENH_GODRAYS = tonumber(egodrays) or 0.0 end
     refreshPerfUi()
     refreshCameraDialog()
     refreshGraphicsDialog()
@@ -4373,7 +4433,7 @@ if not ANILLA_MOBILE_BOOTED then
     end
 
     out[idx] = string.format(
-      "S|%.2f|%.2f|%d|%d|%d|%.2f|%.0f|%d|%.1f|%d|%d|%d|%d|%d|%d|%d|%d|%d|%.0f|%.0f|%d|%d|%.2f|%.2f|%.2f|%.2f|%.2f|%.2f|%.2f|%.2f|%.2f|%.2f|%.2f|%.2f|%.2f|%.2f|%.2f|%.2f",
+      "S|%.2f|%.2f|%d|%d|%d|%.2f|%.0f|%d|%.1f|%d|%d|%d|%d|%d|%d|%d|%d|%d|%.0f|%.0f|%d|%d|%.2f|%.2f|%.2f|%.2f|%.2f|%.2f|%.2f|%.2f|%.2f|%.2f|%.2f|%.2f|%.2f|%.2f|%.2f|%.2f|%.2f",
       tonumber(ANILLA_CAM_SENS_X) or 1.0,
       tonumber(ANILLA_CAM_SENS_Y) or 1.0,
       tonumber(ANILLA_CAM_SLOP) or 16,
@@ -4411,7 +4471,8 @@ if not ANILLA_MOBILE_BOOTED then
       tonumber(ANILLA_GFX_ENH_FOLIAGE) or 0.0,
       tonumber(ANILLA_GFX_ENH_WINDOW) or 0.0,
       tonumber(ANILLA_GFX_ENH_SHARPEN) or 0.0,
-      tonumber(ANILLA_GFX_ENH_MOTES) or 0.0
+      tonumber(ANILLA_GFX_ENH_MOTES) or 0.0,
+      tonumber(ANILLA_GFX_ENH_GODRAYS) or 0.0
     )
     idx = idx + 1
 
@@ -5064,7 +5125,7 @@ pub(crate) fn drive_mobile_hud_in_dispatch(world: &mut World) {
             .map(|s| s.settings)
         {
             let sync_lua = format!(
-                "if ANILLA_SYNC_SETTINGS then ANILLA_SYNC_SETTINGS({:.2},{:.2},{:.0},{},{},{:.2},{:.0},{},{:.1},{},{},{},{},{},{},{},{},{},{:.0},{:.0},{},{},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2}) end",
+                "if ANILLA_SYNC_SETTINGS then ANILLA_SYNC_SETTINGS({:.2},{:.2},{:.0},{},{},{:.2},{:.0},{},{:.1},{},{},{},{},{},{},{},{},{},{:.0},{:.0},{},{},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2}) end",
                 settings.cam_sens_x,
                 settings.cam_sens_y,
                 settings.cam_slop_px,
@@ -5103,6 +5164,7 @@ pub(crate) fn drive_mobile_hud_in_dispatch(world: &mut World) {
                 settings.gfx_enh_window,
                 settings.gfx_enh_sharpen,
                 settings.gfx_enh_motes,
+                settings.gfx_enh_god_rays,
             );
             let _ = crate::ui_script::safe_world::lend(world, |s| s.run(&sync_lua));
         }
@@ -5624,7 +5686,7 @@ fn apply_mobile_graphics_settings(world: &mut World, s: MobileSettings) {
         }
     }
     info!(
-        "mobile_hud: applied graphics settings scale={:.2} farclip={:.0} maxFPS={} particle={:.1} clutter={} shadow={} baseMip={} filter={} texMaxDim={} glow={} vsyncMode={} drs={} enhPreset={} water={:.2} waterRefl={:.2} fog={:.2} scatter={:.2} wet={:.2} night={:.2} lights={:.2} tonemap={:.2} vibrance={:.2} sky={:.2} clouds={:.2} storm={:.2} foliage={:.2} window={:.2} sharpen={:.2} motes={:.2}",
+        "mobile_hud: applied graphics settings scale={:.2} farclip={:.0} maxFPS={} particle={:.1} clutter={} shadow={} baseMip={} filter={} texMaxDim={} glow={} vsyncMode={} drs={} enhPreset={} water={:.2} waterRefl={:.2} fog={:.2} scatter={:.2} wet={:.2} night={:.2} lights={:.2} tonemap={:.2} vibrance={:.2} sky={:.2} clouds={:.2} storm={:.2} foliage={:.2} window={:.2} sharpen={:.2} motes={:.2} godRays={:.2}",
         s.gfx_render_scale,
         s.gfx_farclip,
         s.gfx_fps_cap,
@@ -5654,6 +5716,7 @@ fn apply_mobile_graphics_settings(world: &mut World, s: MobileSettings) {
         s.gfx_enh_window,
         s.gfx_enh_sharpen,
         s.gfx_enh_motes,
+        s.gfx_enh_god_rays,
     );
 }
 
@@ -5957,6 +6020,7 @@ fn parse_poll_payload(
                         gfx_enh_window: num().unwrap_or(cur.gfx_enh_window),
                         gfx_enh_sharpen: num().unwrap_or(cur.gfx_enh_sharpen),
                         gfx_enh_motes: num().unwrap_or(cur.gfx_enh_motes),
+                        gfx_enh_god_rays: num().unwrap_or(cur.gfx_enh_god_rays),
                     }
                     .clamped();
                     if snap.settings_loaded && next != snap.settings {

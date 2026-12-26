@@ -305,6 +305,174 @@ fn sync_gain(
     }
 }
 
+/// Phase 4 丁达尔体积光束每帧投影与门控参数：由主世界 [`sync_god_rays`] 计算并提取到 Render World；
+/// 关闭、背对主天体、室内、水下、幽灵态或暴风浓阴时 `strength == 0.0`，Render 侧直接跳过 1/4 Pass（零带宽）。
+#[derive(Resource, Clone, Copy, Default, PartialEq, Debug, ExtractResource)]
+pub(crate) struct FfxGodRaysInput {
+    pub sun_uv: [f32; 2],
+    pub strength: f32,
+    pub threshold: f32,
+    pub color: [f32; 3],
+    pub density: f32,
+}
+
+impl FfxGodRaysInput {
+    fn to_uniform(self) -> [f32; 8] {
+        [
+            self.sun_uv[0],
+            self.sun_uv[1],
+            self.strength,
+            self.threshold,
+            self.color[0],
+            self.color[1],
+            self.color[2],
+            self.density,
+        ]
+    }
+}
+
+fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// 纯函数计算主天体丁达尔体积光束的屏幕投影 UV 与有效衰减强度，供 [`sync_god_rays`] 与单测共用。
+#[allow(clippy::too_many_arguments)]
+fn compute_god_rays_input(
+    user_strength: f32,
+    cam_rot: Quat,
+    clip_from_view: Mat4,
+    celestial_dir: Vec3,
+    moon_dir_white: Vec3,
+    celestial_tint: [f32; 3],
+    storm_bcc: f32,
+    blocked: bool,
+) -> FfxGodRaysInput {
+    let user = if user_strength.is_finite() {
+        user_strength.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    if user <= 0.001 || blocked || storm_bcc >= 0.85 {
+        return FfxGodRaysInput::default();
+    }
+    let sun_dir = celestial_dir.normalize_or_zero();
+    let moon_dir = moon_dir_white.normalize_or_zero();
+    let (cel_dir, is_moon) = if sun_dir.y > 0.015 {
+        (sun_dir, false)
+    } else if moon_dir.y > 0.04 {
+        (moon_dir, true)
+    } else {
+        return FfxGodRaysInput::default();
+    };
+
+    let to_cel_view = cam_rot.inverse() * cel_dir;
+    let forward_dot = -to_cel_view.z;
+    if forward_dot <= 0.08 {
+        return FfxGodRaysInput::default();
+    }
+    let clip = clip_from_view * to_cel_view.extend(0.0);
+    if !clip.w.is_finite() || clip.w <= 1e-4 {
+        return FfxGodRaysInput::default();
+    }
+    let ndc_x = clip.x / clip.w;
+    let ndc_y = clip.y / clip.w;
+    let u = ndc_x * 0.5 + 0.5;
+    let v = 0.5 - ndc_y * 0.5;
+    let off = (u - 0.5).abs().max((v - 0.5).abs()) - 0.5;
+    let screen_fade = 1.0 - smoothstep(0.0, 0.38, off);
+    let facing_fade = smoothstep(0.08, 0.42, forward_dot);
+    if screen_fade <= 0.002 || facing_fade <= 0.002 {
+        return FfxGodRaysInput::default();
+    }
+
+    let elev = cel_dir.y.clamp(0.0, 1.0);
+    let elev_fade = smoothstep(0.015, 0.14, elev);
+    let low_sun = if is_moon {
+        0.0
+    } else {
+        1.0 - smoothstep(0.08, 0.48, elev)
+    };
+    let storm_clear = (1.0 - storm_bcc * 1.15).clamp(0.0, 1.0);
+    let mode_scale = if is_moon { 0.42 } else { 0.82 + 0.32 * low_sun };
+    let strength =
+        (user * facing_fade * screen_fade * elev_fade * storm_clear * mode_scale).clamp(0.0, 1.15);
+    if strength <= 0.002 {
+        return FfxGodRaysInput::default();
+    }
+
+    let color = if is_moon {
+        [0.58, 0.74, 0.96]
+    } else {
+        let warm_r = (celestial_tint[0] * (1.0 + 0.14 * low_sun)).clamp(0.65, 1.15);
+        let warm_g = (celestial_tint[1] * (0.94 + 0.06 * low_sun)).clamp(0.50, 1.05);
+        let warm_b = (celestial_tint[2] * (0.86 - 0.24 * low_sun)).clamp(0.28, 0.95);
+        [warm_r, warm_g, warm_b]
+    };
+    let threshold = if is_moon { 0.34 } else { 0.58 - 0.09 * low_sun };
+    let density = if is_moon { 0.86 } else { 0.94 + 0.12 * low_sun };
+
+    FfxGodRaysInput {
+        sun_uv: [u, v],
+        strength,
+        threshold,
+        color,
+        density,
+    }
+}
+
+/// 聚合丁达尔体积光束门控所需的只读环境资源。
+#[derive(bevy::ecs::system::SystemParam)]
+struct GodRaysEnv<'w> {
+    enhance: Option<Res<'w, crate::lighting::VisualEnhancement>>,
+    lighting: Option<Res<'w, crate::lighting::WowLighting>>,
+    live: Option<Res<'w, crate::schedule::WorldLive>>,
+    death: Option<Res<'w, FfxDeathFade>>,
+    interior: Option<Res<'w, crate::wmo_portal::CameraInteriorClaim>>,
+    underwater: Option<Res<'w, crate::liquid::Underwater>>,
+}
+
+/// 每帧计算当前主天体的丁达尔体积光束参数；关闭或不可见时立刻清零，零 GPU Pass 开销。
+fn sync_god_rays(
+    env: GodRaysEnv,
+    cam: Query<(&GlobalTransform, &Projection), With<WorldCamera>>,
+    mut out: ResMut<FfxGodRaysInput>,
+) {
+    let user = env
+        .enhance
+        .as_deref()
+        .map_or(0.0, |e| e.sanitized().god_rays);
+    let blocked = !env.live.as_deref().is_some_and(|l| l.0)
+        || env.death.as_deref().is_some_and(|d| d.0 > 0.0)
+        || env
+            .interior
+            .as_deref()
+            .is_some_and(|c| c.0.is_some_and(|room| !room.exterior_visible))
+        || env
+            .underwater
+            .as_deref()
+            .is_some_and(|u| u.0 != benilla_formats::Submersion::Dry);
+    let next = if user <= 0.001 || blocked {
+        FfxGodRaysInput::default()
+    } else if let (Some(lighting), Ok((cam_tf, proj))) = (env.lighting.as_deref(), cam.single()) {
+        compute_god_rays_input(
+            user,
+            cam_tf.to_scale_rotation_translation().1,
+            proj.get_clip_from_view(),
+            lighting.celestial_dir,
+            lighting.moon_dir_white,
+            lighting.celestial_tint,
+            lighting.storm_bcc,
+            false,
+        )
+    } else {
+        FfxGodRaysInput::default()
+    };
+    if *out != next {
+        *out = next;
+    }
+}
+
 /// Adds [`FfxGlow`] to any world camera without it: its combine is the frame's one gamma decode,
 /// without which the frame presents over-bright.
 fn ensure_ffx_glow(
@@ -340,6 +508,7 @@ struct FfxGlowLabel;
 #[derive(Resource)]
 struct FfxGlowPipelines {
     layout_filter: BindGroupLayoutDescriptor,
+    layout_rays: BindGroupLayoutDescriptor,
     layout_combine: BindGroupLayoutDescriptor,
     sampler: Sampler,
     /// The 128×128 sine bump map, built once as the reference builds it, and its sampler, which
@@ -350,6 +519,7 @@ struct FfxGlowPipelines {
     downsample: CachedRenderPipelineId,
     gauss_h: CachedRenderPipelineId,
     gauss_v: CachedRenderPipelineId,
+    god_rays: CachedRenderPipelineId,
     combine: FfxCombinePipeline,
 }
 
@@ -439,6 +609,20 @@ fn init_pipelines(
             ),
         ),
     );
+    let layout_rays = BindGroupLayoutDescriptor::new(
+        "ffx_god_rays_layout",
+        &BindGroupLayoutEntries::with_indices(
+            ShaderStages::FRAGMENT,
+            (
+                (0, texture_2d(TextureSampleType::Float { filterable: true })),
+                (1, sampler(SamplerBindingType::Filtering)),
+                (
+                    7,
+                    uniform_buffer_sized(false, Some(std::num::NonZero::new(32).unwrap())),
+                ),
+            ),
+        ),
+    );
     let layout_combine = BindGroupLayoutDescriptor::new(
         "ffx_glow_combine_layout",
         &BindGroupLayoutEntries::sequential(
@@ -451,6 +635,8 @@ fn init_pipelines(
                 // In every combine's layout, dry included, so both entries share one bind group.
                 texture_2d(TextureSampleType::Float { filterable: true }),
                 sampler(SamplerBindingType::Filtering),
+                // Phase 4: 1/4 分辨率丁达尔体积光束缓冲（仅开启且面朝天体时采样）。
+                texture_2d(TextureSampleType::Float { filterable: true }),
             ),
         ),
     );
@@ -521,6 +707,8 @@ fn init_pipelines(
         pipeline_cache.queue_render_pipeline(pipeline("ffx_glow_h", &layout_filter, "fs_gauss_h"));
     let gauss_v =
         pipeline_cache.queue_render_pipeline(pipeline("ffx_glow_v", &layout_filter, "fs_gauss_v"));
+    let god_rays =
+        pipeline_cache.queue_render_pipeline(pipeline("ffx_god_rays", &layout_rays, "fs_god_rays"));
     let combine = FfxCombinePipeline {
         layout: layout_combine.clone(),
         shader,
@@ -528,6 +716,7 @@ fn init_pipelines(
     };
     commands.insert_resource(FfxGlowPipelines {
         layout_filter,
+        layout_rays,
         layout_combine,
         sampler,
         wave_view,
@@ -535,6 +724,7 @@ fn init_pipelines(
         downsample,
         gauss_h,
         gauss_v,
+        god_rays,
         combine,
     });
 }
@@ -545,9 +735,13 @@ fn init_pipelines(
 struct FfxGlowTextures {
     quarter_a: CachedTexture,
     quarter_b: CachedTexture,
+    /// Phase 4: ¼-res 丁达尔体积光束缓冲，复用 TextureCache；关闭或背阳时不渲染、不采样。
+    quarter_rays: CachedTexture,
     /// The combine's 48-byte uniform, `(gain, death, haze, dither)`, wave/grade, and CAS/extra,
     /// rewritten each frame by a queue write, which lands before the graph's submit.
     gain_buf: Buffer,
+    /// Phase 4: 32-byte 丁达尔体积光束生成 Pass uniform（太阳屏幕 UV、强度、门限、色温与步进密度）。
+    rays_buf: Buffer,
     /// Cached: the Gauss passes bind only the ¼-res pair. The downsample and combine bind the main
     /// texture, which `post_process_write` flips per call on a `Write` view, so bind per frame.
     gauss_h_bind: BindGroup,
@@ -671,10 +865,12 @@ fn prepare_textures(
         };
         let quarter_a = tex("ffx_glow_quarter_a", vp.x / 4, vp.y / 4);
         let quarter_b = tex("ffx_glow_quarter_b", vp.x / 4, vp.y / 4);
+        let quarter_rays = tex("ffx_god_rays_quarter", vp.x / 4, vp.y / 4);
         // The cache returns the same textures while the viewport holds: rebuild only on a change.
         if existing.is_some_and(|t| {
             t.quarter_a.texture.id() == quarter_a.texture.id()
                 && t.quarter_b.texture.id() == quarter_b.texture.id()
+                && t.quarter_rays.texture.id() == quarter_rays.texture.id()
                 && t.combine.as_ref().map(|c| c.format) == combine.as_ref().map(|c| c.format)
         }) {
             continue;
@@ -699,10 +895,18 @@ fn prepare_textures(
             usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let rays_buf = render_device.create_buffer(&BufferDescriptor {
+            label: Some("ffx_god_rays_uniform"),
+            size: 32,
+            usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
         commands.entity(entity).insert(FfxGlowTextures {
             quarter_a,
             quarter_b,
+            quarter_rays,
             gain_buf,
+            rays_buf,
             gauss_h_bind,
             gauss_v_bind,
             combine,
@@ -905,6 +1109,52 @@ impl ViewNode for FfxGlowNode {
             }
         }
 
+        // Phase 4: 按需 1/4 分辨率丁达尔体积光束 Pass（仅当玩家开启且主天体在前方室外时运行；
+        // 关闭、背阳、室内、水下或暴风浓阴时直接跳过，零额外带宽）。
+        if uniform[9] > 0.001 {
+            if let (Some(rays_pipeline), Some(rays_in)) = (
+                pipeline_cache.get_render_pipeline(pipelines.god_rays),
+                world.get_resource::<FfxGodRaysInput>(),
+            ) {
+                let rays_u = rays_in.to_uniform();
+                world.resource::<RenderQueue>().write_buffer(
+                    &textures.rays_buf,
+                    0,
+                    bytemuck::cast_slice(&rays_u),
+                );
+                let layout_rays = pipeline_cache.get_bind_group_layout(&pipelines.layout_rays);
+                let rays_bind = render_device.create_bind_group(
+                    "ffx_god_rays",
+                    &layout_rays,
+                    &BindGroupEntries::with_indices((
+                        (0, source),
+                        (1, &pipelines.sampler),
+                        (7, textures.rays_buf.as_entire_binding()),
+                    )),
+                );
+                let mut pass =
+                    render_context
+                        .command_encoder()
+                        .begin_render_pass(&RenderPassDescriptor {
+                            label: Some("ffx_god_rays"),
+                            color_attachments: &[Some(RenderPassColorAttachment {
+                                view: &textures.quarter_rays.default_view,
+                                depth_slice: None,
+                                resolve_target: None,
+                                ops: Operations::default(),
+                            })],
+                            depth_stencil_attachment: None,
+                            timestamp_writes: None,
+                            occlusion_query_set: None,
+                        });
+                let span = diagnostics.pass_span(&mut pass, "ffx_god_rays");
+                pass.set_pipeline(rays_pipeline);
+                pass.set_bind_group(0, &rays_bind, &[]);
+                pass.draw(0..3, 0..1);
+                span.end(&mut pass);
+            }
+        }
+
         let Some((combine, out)) = out else {
             return Ok(()); // claimed: the combine is the UI camera's pass
         };
@@ -926,6 +1176,7 @@ impl ViewNode for FfxGlowNode {
                 textures.gain_buf.as_entire_binding(),
                 &pipelines.wave_view,
                 &pipelines.wave_sampler,
+                &textures.quarter_rays.default_view,
             )),
         );
         let scissor = out.scissor_rect();
@@ -1018,6 +1269,13 @@ fn live_combine(world: &World, glow: &FfxGlow) -> ([f32; 12], bool) {
             enh.vibrance,
             enh.sharpen,
         );
+    }
+    if matches!(glow.state, FfxState::Player) && uniform[1] == 0.0 {
+        if let Some(rays) = world.get_resource::<FfxGodRaysInput>() {
+            if rays.strength > 0.002 {
+                uniform[9] = rays.strength;
+            }
+        }
     }
     (uniform, wave_armed(glow.state, wave, player))
 }
@@ -1145,6 +1403,7 @@ impl ViewNode for FfxTransparent2dNode {
                         textures.gain_buf.as_entire_binding(),
                         &pipelines.wave_view,
                         &pipelines.wave_sampler,
+                        &textures.quarter_rays.default_view,
                     )),
                 );
                 Some((combine, bind))
@@ -1234,6 +1493,7 @@ impl Plugin for FfxGlowPlugin {
             .init_resource::<FfxHazeMix>()
             .init_resource::<FfxWave>()
             .init_resource::<FfxSwitches>()
+            .init_resource::<FfxGodRaysInput>()
             .add_plugins((
                 ExtractComponentPlugin::<FfxGlow>::default(),
                 ExtractComponentPlugin::<FfxBackdrop>::default(),
@@ -1243,6 +1503,7 @@ impl Plugin for FfxGlowPlugin {
                 ExtractResourcePlugin::<FfxHazeMix>::default(),
                 ExtractResourcePlugin::<FfxWave>::default(),
                 ExtractResourcePlugin::<FfxSwitches>::default(),
+                ExtractResourcePlugin::<FfxGodRaysInput>::default(),
             ))
             .add_systems(
                 Update,
@@ -1258,6 +1519,12 @@ impl Plugin for FfxGlowPlugin {
                     // The same pass's target, ahead of the render.
                     ensure_ffx_glow.in_set(crate::schedule::WorldWork::Update),
                 ),
+            )
+            .add_systems(
+                PostUpdate,
+                sync_god_rays
+                    .in_set(crate::schedule::WorldWork::Render)
+                    .after(bevy::transform::TransformSystems::Propagate),
             );
         let Some(render_app) = app.get_sub_app_mut(RenderApp) else {
             return;
@@ -1800,6 +2067,108 @@ mod tests {
         assert_eq!(
             pane_u, [0.0; 12],
             "portrait and UI model panes stay untouched"
+        );
+    }
+
+    #[test]
+    fn god_rays_projects_sun_and_sleeps_when_behind_blocked_or_stormy() {
+        let proj = Mat4::perspective_rh(std::f32::consts::FRAC_PI_4, 16.0 / 9.0, 0.1, 1000.0);
+        let sun_ahead = Vec3::new(0.0, 0.25, -0.968).normalize();
+        let moon_below = Vec3::new(0.0, -0.4, 0.9).normalize();
+
+        // 正前方低空太阳：投影落在屏幕中上部且有效光强 > 0。
+        let on = compute_god_rays_input(
+            0.85,
+            Quat::IDENTITY,
+            proj,
+            sun_ahead,
+            moon_below,
+            [1.0, 0.9, 0.7],
+            0.0,
+            false,
+        );
+        assert!(on.strength > 0.5, "facing sun arms god rays: {on:?}");
+        assert!((on.sun_uv[0] - 0.5).abs() < 0.02, "centered horizontally");
+        assert!(
+            on.sun_uv[1] < 0.45 && on.sun_uv[1] > 0.0,
+            "upper screen half"
+        );
+
+        // 背对太阳：自动休眠（0 Pass）。
+        let behind = compute_god_rays_input(
+            0.85,
+            Quat::IDENTITY,
+            proj,
+            Vec3::new(0.0, 0.25, 0.968).normalize(),
+            moon_below,
+            [1.0, 0.9, 0.7],
+            0.0,
+            false,
+        );
+        assert_eq!(behind.strength, 0.0, "sun behind camera sleeps pass");
+
+        // 室内/水下/暴风/关闭开关：一律自动休眠。
+        assert_eq!(
+            compute_god_rays_input(
+                0.85,
+                Quat::IDENTITY,
+                proj,
+                sun_ahead,
+                moon_below,
+                [1.0; 3],
+                0.0,
+                true
+            )
+            .strength,
+            0.0
+        );
+        assert_eq!(
+            compute_god_rays_input(
+                0.85,
+                Quat::IDENTITY,
+                proj,
+                sun_ahead,
+                moon_below,
+                [1.0; 3],
+                0.90,
+                false
+            )
+            .strength,
+            0.0
+        );
+        assert_eq!(
+            compute_god_rays_input(
+                0.0,
+                Quat::IDENTITY,
+                proj,
+                sun_ahead,
+                moon_below,
+                [1.0; 3],
+                0.0,
+                false
+            )
+            .strength,
+            0.0
+        );
+
+        // 夜晚正前方明月：呈清冷克制银蓝光束（强度远低于烈日）。
+        let moon_night = compute_god_rays_input(
+            1.0,
+            Quat::IDENTITY,
+            proj,
+            Vec3::new(0.0, -0.5, -0.86).normalize(),
+            sun_ahead,
+            [1.0; 3],
+            0.0,
+            false,
+        );
+        assert!(
+            moon_night.strength > 0.15 && moon_night.strength < 0.55,
+            "subtle moonlight shafts: {moon_night:?}"
+        );
+        assert!(
+            moon_night.color[2] > moon_night.color[0],
+            "cool silver-blue moon tint"
         );
     }
 }

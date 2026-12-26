@@ -42,6 +42,8 @@ pub struct VisualEnhancement {
     pub sharpen: f32,
     /// 轻量氛围微粒池强度（`0.0` = 关，`0.0..=1.0`，晴昼阳光浮尘花粉与深夜克制萤火，单批次 ≤56 颗，室内/雷暴自动静默）。
     pub ambient_motes: f32,
+    /// 电影级丁达尔体积光束强度（`0.0` = 关/零额外 Pass，`0.0..=1.0` 开启按需 1/4 分辨率屏幕空间径向光柱；仅面朝太阳/明月且室外非暴风时运行）。
+    pub god_rays: f32,
 }
 
 impl VisualEnhancement {
@@ -63,9 +65,31 @@ impl VisualEnhancement {
         window_light: 0.0,
         sharpen: 0.0,
         ambient_motes: 0.0,
+        god_rays: 0.0,
     };
 
-    /// 均衡增强预设（日常游玩推荐，全零额外 Pass：开清澈活水、大气体积云影、雷暴、活体植被、夜窗立体光影、CAS 锐化与氛围微粒，关实体倒影快照省电）。
+    /// 省电氛围预设（长续航与中低端机推荐：全零额外 Pass，保留核心光影、活水、云雾、夜窗与 CAS 清晰锐化，关闭倒影快照、微粒池与丁达尔光束）。
+    pub const POWER_SAVE: Self = Self {
+        water: 0.70,
+        water_reflection: 0.0,
+        height_fog: 0.60,
+        scatter: 0.55,
+        wet_strength: 0.55,
+        night_darken: 0.35,
+        point_light_scale: 0.75,
+        tonemap: 0.60,
+        vibrance: 0.40,
+        sky_atmosphere: 0.75,
+        volumetric_clouds: 0.50,
+        thunderstorm: 0.65,
+        foliage_wind: 0.55,
+        window_light: 0.70,
+        sharpen: 0.55,
+        ambient_motes: 0.0,
+        god_rays: 0.0,
+    };
+
+    /// 均衡电影预设（日常游玩推荐，全零额外 Pass：开清澈活水、大气体积云影、雷暴、活体植被、夜窗立体光影、CAS 锐化与氛围微粒，默认关闭两项 `★耗帧` 额外 Pass）。
     pub const BALANCED: Self = Self {
         water: 0.85,
         water_reflection: 0.0,
@@ -76,16 +100,17 @@ impl VisualEnhancement {
         point_light_scale: 1.0,
         tonemap: 0.70,
         vibrance: 0.50,
-        sky_atmosphere: 0.80,
-        volumetric_clouds: 0.75,
-        thunderstorm: 0.80,
+        sky_atmosphere: 0.85,
+        volumetric_clouds: 0.80,
+        thunderstorm: 0.85,
         foliage_wind: 0.85,
         window_light: 0.85,
         sharpen: 0.55,
         ambient_motes: 0.75,
+        god_rays: 0.0,
     };
 
-    /// 电影光影预设（夜景与风景大片推荐：默认开启水面写实倒影折射、全满立体云影、雷暴、活体植被、夜窗立体光影、CAS 锐化与氛围微粒）。
+    /// 极致大片预设（旗舰机与风景截图推荐：开启全部两项 `★耗帧` 按需额外 Pass——水面写实倒影折射与 1/4 分辨率丁达尔体积光束）。
     pub const CINEMATIC: Self = Self {
         water: 1.0,
         water_reflection: 1.0,
@@ -103,6 +128,7 @@ impl VisualEnhancement {
         window_light: 1.0,
         sharpen: 0.70,
         ambient_motes: 1.0,
+        god_rays: 0.85,
     };
 
     /// 是否处于全部关闭的原版复古状态。
@@ -123,6 +149,7 @@ impl VisualEnhancement {
             && self.window_light <= 0.0
             && self.sharpen <= 0.0
             && self.ambient_motes <= 0.0
+            && self.god_rays <= 0.0
     }
 
     /// 过滤 NaN / Inf 并将所有浮点强度夹紧到合法区间。
@@ -145,6 +172,7 @@ impl VisualEnhancement {
             window_light: clamp(self.window_light, 1.0),
             sharpen: clamp(self.sharpen, 1.0),
             ambient_motes: clamp(self.ambient_motes, 1.0),
+            god_rays: clamp(self.god_rays, 1.0),
         }
     }
 
@@ -160,8 +188,9 @@ impl VisualEnhancement {
             .map(str::trim)
             .unwrap_or("")
         {
+            "eco" | "powersave" | "power_save" => Self::POWER_SAVE,
             "1" | "balanced" => Self::BALANCED,
-            "2" | "cinematic" => Self::CINEMATIC,
+            "2" | "3" | "cinematic" => Self::CINEMATIC,
             _ => Self::VANILLA,
         };
         if let Some(v) = lookup("WOW_ENH_WATER") {
@@ -217,6 +246,9 @@ impl VisualEnhancement {
         }
         if let Some(v) = lookup("WOW_ENH_MOTES") {
             cfg.ambient_motes = parse_f32_or_flag(&v, cfg.ambient_motes);
+        }
+        if let Some(v) = lookup("WOW_ENH_GODRAYS") {
+            cfg.god_rays = parse_f32_or_flag(&v, cfg.god_rays);
         }
         cfg.sanitized()
     }
@@ -341,6 +373,7 @@ mod tests {
             "WOW_ENH_WINDOW" => Some("0.88".into()),
             "WOW_ENH_SHARPEN" => Some("0.60".into()),
             "WOW_ENH_MOTES" => Some("0.70".into()),
+            "WOW_ENH_GODRAYS" => Some("0.85".into()),
             _ => None,
         });
         assert_eq!(custom.water, 0.0);
@@ -356,9 +389,18 @@ mod tests {
         assert_eq!(custom.window_light, 0.88);
         assert_eq!(custom.sharpen, 0.60);
         assert_eq!(custom.ambient_motes, 0.70);
+        assert_eq!(custom.god_rays, 0.85);
         assert!(!custom.is_vanilla());
+        assert_eq!(VisualEnhancement::POWER_SAVE.water_reflection, 0.0);
+        assert_eq!(VisualEnhancement::POWER_SAVE.god_rays, 0.0);
         assert_eq!(VisualEnhancement::BALANCED.water_reflection, 0.0);
+        assert_eq!(VisualEnhancement::BALANCED.god_rays, 0.0);
         assert_eq!(VisualEnhancement::CINEMATIC.water_reflection, 1.0);
+        assert_eq!(VisualEnhancement::CINEMATIC.god_rays, 0.85);
+
+        let eco =
+            VisualEnhancement::from_lookup(|k| (k == "WOW_GFX_ENHANCE").then(|| "eco".to_string()));
+        assert_eq!(eco, VisualEnhancement::POWER_SAVE);
 
         let nan = VisualEnhancement {
             height_fog: f32::NAN,
@@ -372,6 +414,7 @@ mod tests {
             window_light: 2.5,
             sharpen: -0.4,
             ambient_motes: f32::NAN,
+            god_rays: f32::INFINITY,
             ..VisualEnhancement::VANILLA
         }
         .sanitized();
@@ -386,6 +429,7 @@ mod tests {
         assert_eq!(nan.window_light, 1.0);
         assert_eq!(nan.sharpen, 0.0);
         assert_eq!(nan.ambient_motes, 0.0);
+        assert_eq!(nan.god_rays, 0.0);
     }
 
     #[test]

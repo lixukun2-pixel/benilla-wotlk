@@ -18,13 +18,25 @@ struct FfxCombine {
     // xy = the GlowWave phases `(t mod 3174)/3174` and `(t mod 2805)/2805`, t in ms;
     // z = 阶段一电影级色调映射强度 (0..1), w = 轻量鲜活度强度 (0..1)。
     wave: vec4<f32>,
-    // x = Phase 3 轻量 FidelityFX CAS 对比度自适应锐化强度 (0..1), yzw 预留给后续体积光束。
+    // x = Phase 3 轻量 FidelityFX CAS 对比度自适应锐化强度 (0..1),
+    // y = Phase 4 丁达尔体积光束合成开关/权重 (>0.001 时叠加 quarter_rays), zw 预留。
     extra: vec4<f32>,
 }
 @group(0) @binding(3) var<uniform> ffx: FfxCombine;
 // The 128×128 wave LUT and its repeat sampler: bound on every combine, sampled only underwater.
 @group(0) @binding(4) var wave_tex: texture_2d<f32>;
 @group(0) @binding(5) var wave_samp: sampler;
+// Phase 4: 1/4 分辨率丁达尔体积光束缓冲，仅在 ffx.extra.y > 0.001 时采样（关闭/背阳/室内零采样）。
+@group(0) @binding(6) var rays_tex: texture_2d<f32>;
+
+// Phase 4: 1/4 分辨率丁达尔体积光束生成 Pass 独立 uniform（binding 7，与 combine 零冲突）。
+struct FfxGodRays {
+    // xy = 主天体屏幕投影 UV, z = 有效体积光束强度 (0..1), w = 天空亮度提取门限
+    params: vec4<f32>,
+    // rgb = 天体体积光束暖金/月银染色, w = 屏幕空间径向步进密度系数
+    color: vec4<f32>,
+}
+@group(0) @binding(7) var<uniform> rays_u: FfxGodRays;
 
 
 
@@ -58,6 +70,60 @@ fn fs_gauss_h(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
 @fragment
 fn fs_gauss_v(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
     return gauss4(in.uv, vec2<f32>(0.0, 1.0));
+}
+
+// Phase 4: 按需 1/4 分辨率屏幕空间丁达尔体积光束（18-step IGN 抖动径向散射）。
+// 从当前屏幕像素向太阳/明月投影 UV 做指数衰减步进，透过树冠、山脊、塔尖与拱门缝隙形成电影级耶稣光；
+// 不读 3D 深度缓冲，100% 保留移动端 Tile GPU 的 `StoreOp::Discard` 省电路径。
+@fragment
+fn fs_god_rays(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
+    let sun_uv = rays_u.params.xy;
+    let strength = rays_u.params.z;
+    let threshold = rays_u.params.w;
+    let ray_color = rays_u.color.rgb;
+    let density = rays_u.color.w;
+    if strength <= 0.001 {
+        return vec4<f32>(0.0);
+    }
+
+    let dims = vec2<f32>(textureDimensions(in_tex));
+    let aspect = dims.x / max(dims.y, 1.0);
+    let delta_uv = in.uv - sun_uv;
+    let dist_aspect = length(vec2<f32>(delta_uv.x * aspect, delta_uv.y));
+    let cone = 1.0 - smoothstep(0.18, 1.15, dist_aspect);
+    if cone <= 0.002 {
+        return vec4<f32>(0.0);
+    }
+
+    const STEPS: u32 = 18u;
+    let march_vec = delta_uv * min(1.0, 0.92 / max(length(delta_uv), 0.001));
+    let step_uv = march_vec * (density / f32(STEPS));
+    let jitter = fract(52.9829189 * fract(dot(in.position.xy, vec2<f32>(0.06711056, 0.00583715))));
+    var sample_uv = in.uv - step_uv * jitter;
+
+    var illum_decay = 1.0;
+    var accum = vec3<f32>(0.0);
+    let one = vec3<f32>(1.0);
+    let zero = vec3<f32>(0.0);
+    for (var i = 0u; i < STEPS; i = i + 1u) {
+        sample_uv -= step_uv;
+        let in_bounds = step(0.0, sample_uv.x) * step(sample_uv.x, 1.0)
+            * step(0.0, sample_uv.y) * step(sample_uv.y, 1.0);
+        let safe_uv = clamp(sample_uv, vec2<f32>(0.001), vec2<f32>(0.999));
+        let s = clamp(textureSampleLevel(in_tex, in_samp, safe_uv, 0.0).rgb, zero, one);
+        let luma = dot(s, vec3<f32>(0.299, 0.587, 0.114));
+        let max_c = max(s.r, max(s.g, s.b));
+        let sky_bright = smoothstep(threshold, min(threshold + 0.36, 0.98), max(luma, max_c * 0.92));
+        let step_dist = length(vec2<f32>((sample_uv.x - sun_uv.x) * aspect, sample_uv.y - sun_uv.y));
+        let radial_w = exp(-step_dist * 2.1);
+        accum += s * (sky_bright * radial_w * illum_decay * in_bounds);
+        illum_decay *= 0.925;
+    }
+
+    let raw = (accum / f32(STEPS)) * (1.80 * cone);
+    let luma_raw = dot(raw, vec3<f32>(0.3333));
+    let shaft = mix(raw, vec3<f32>(luma_raw) * ray_color, 0.58) * strength;
+    return vec4<f32>(clamp(shaft, zero, vec3<f32>(0.85)), 1.0);
 }
 
 fn srgb_to_linear(c: vec3<f32>) -> vec3<f32> {
@@ -169,6 +235,11 @@ fn combine_body(uv: vec2<f32>, frag_coord: vec2<f32>) -> vec4<f32> {
     // and 84/255 while submerged.
     let hazed = mix(sg, min(bg, vec3<f32>(1.0)), ffx.lane.z);
     var outg = min(hazed + ffx.lane.x * bg * bg, vec3<f32>(1.0));
+    if ffx.extra.y > 0.001 {
+        let rays = max(textureSample(rays_tex, in_samp, uv).rgb, vec3<f32>(0.0));
+        // 柔和胶片滤色叠加：置于 ACES 之前让光柱高光自然滚降，绝不刺眼死白。
+        outg = clamp(outg + rays * (1.0 - outg * 0.52), vec3<f32>(0.0), vec3<f32>(1.0));
+    }
     if ffx.wave.z > 0.001 || ffx.wave.w > 0.001 {
         outg = apply_filmic_grade(outg, ffx.wave.z, ffx.wave.w);
     }
