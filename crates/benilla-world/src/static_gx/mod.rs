@@ -62,8 +62,99 @@ const WORD_HAS_VC: u32 = 1 << 27;
 // `ShadeSel::Matte`, fixed 1.0: a map doodad never reaches the 2.5 site. Not `WORD_SHADE_LIT`, so
 // lifting the shader's `min(I, 1)` cap leaves this at 1.0.
 const WORD_MATTE: u32 = 1 << 28;
+// 室外静态树冠/树叶/灌木标记（仅用于 GPU 微风摇曳与逆光叶脉透射，原版模式全忽略，零新增顶点字节）。
+const WORD_FOLIAGE: u32 = 1 << 29;
 // An interior M2 prop is WORD_INTERIOR with WORD_WMO clear, the entity shader's `interior_prop =
 // flags.z && !flags.x`: SH-probe light from its record slot, interior fog, no live point lights.
+
+/// 精准识别室外静态 M2 植被的枝叶/树冠/灌木 submesh（严格排除树干、建筑、铁栅栏、桥梁、旗帜、灯笼等）。
+pub(crate) fn is_static_foliage_canopy(
+    model_path: &str,
+    tex_path: Option<&str>,
+    is_cutout: bool,
+) -> bool {
+    if !is_cutout {
+        return false;
+    }
+    let basename = |p: &str| -> String {
+        p.rsplit(['\\', '/'])
+            .next()
+            .unwrap_or(p)
+            .to_ascii_lowercase()
+    };
+    let model_low = model_path.to_ascii_lowercase();
+    let model_file = basename(model_path);
+    let tex_file = tex_path.map(basename).unwrap_or_default();
+
+    // 贴图名显式指示树干/树皮/木桩时绝不摇曳，保持树干稳固扎根。
+    const TRUNK_EXCLUSIONS: &[&str] = &["bark", "trunk", "stump"];
+    if TRUNK_EXCLUSIONS.iter().any(|k| tex_file.contains(k)) {
+        return false;
+    }
+
+    // 针对文件名排除常见也使用 AlphaTest 的人造/非植物物件，宁缺毋滥。
+    const NON_FOLIAGE_FILE_DENY: &[&str] = &[
+        "fence",
+        "gate",
+        "grate",
+        "chain",
+        "lantern",
+        "lamp",
+        "torch",
+        "banner",
+        "flag",
+        "tent",
+        "awning",
+        "roof",
+        "wall",
+        "bridge",
+        "wheel",
+        "cart",
+        "boat",
+        "ship",
+        "statue",
+        "ruin",
+        "cobweb",
+        "spiderweb",
+        "skull",
+        "bone",
+        "cage",
+        "sign",
+        "rail",
+        "stair",
+        "window",
+        "door",
+        "arch",
+        "pillar",
+        "totem",
+        "altar",
+        "crystal",
+        "portal",
+        "ladder",
+        "rope",
+        "plank",
+        "crate",
+        "barrel",
+        "net",
+    ];
+    if NON_FOLIAGE_FILE_DENY
+        .iter()
+        .any(|k| model_file.contains(k) || tex_file.contains(k))
+    {
+        return false;
+    }
+
+    const FOLIAGE_KEYWORDS: &[&str] = &[
+        "tree", "bush", "shrub", "fern", "foliage", "canopy", "leaf", "leaves", "branch", "vine",
+        "ivy", "weed", "reed", "cattail", "grass", "flower", "flora", "plant", "palm", "pine",
+        "birch", "oak", "willow", "bamboo", "kelp", "seaweed", "hedge", "bramble", "thorn",
+        "bough", "frond", "sapling", "blossom", "petal", "lily", "cypress", "cedar", "spruce",
+        "aspen", "maple", "mangrove",
+    ];
+    FOLIAGE_KEYWORDS
+        .iter()
+        .any(|k| model_low.contains(k) || tex_file.contains(k))
+}
 
 /// On unless `WOW_STATIC_GX=0`; read once, and the plugin registers nothing when off.
 pub fn enabled() -> bool {
@@ -157,6 +248,8 @@ struct GxItem {
     wrap_y: bool,
     /// The `ShadeSel::Matte` sun family, intensity fixed at 1.0.
     matte: bool,
+    /// 室外静态树冠/灌木枝叶标记（`WORD_FOLIAGE`）。
+    foliage: bool,
     wmo: Option<GxItemWmo>,
     prop: Option<GxItemProp>,
     /// `Some(uid)` on a fader item: the placement it exiles with.
@@ -591,6 +684,10 @@ impl StaticGx {
                 entry.slack = None;
             }
         }
+        let cutout = b.blend == ModelBlend::AlphaTest && !crate::model_render::alphatest_disabled();
+        let foliage = wmo.is_none()
+            && prop.is_none()
+            && is_static_foliage_canopy(&b.object.label, b.geometry.texture.as_deref(), cutout);
         entry.items.push(GxItem {
             geometry: b.geometry.clone(),
             transform: b.transform,
@@ -599,12 +696,13 @@ impl StaticGx {
             owner: b.owner,
             texture: b.texture.as_ref().map(Handle::id),
             _texture_handle: b.texture,
-            cutout: b.blend == ModelBlend::AlphaTest && !crate::model_render::alphatest_disabled(),
+            cutout,
             two_sided: b.two_sided,
             unlit: b.unlit,
             fog_off: matches!(b.fog_policy, benilla_formats::FogPolicy::Off),
             shade_lit,
             matte,
+            foliage,
             wrap_x: b.geometry.wrap_x,
             wrap_y: b.geometry.wrap_y,
             wmo,
@@ -1117,5 +1215,47 @@ mod tests {
         );
         assert!(src.contains("mix(fog_color.xyz, pass_amb * shade_k, factor)"));
         assert!(src.contains("mix(wow_light.fog_color.xyz, pass_lit * shade_k, lit_factor)"));
+    }
+
+    #[test]
+    fn foliage_classifier_identifies_canopies_and_rejects_trunks_and_props() {
+        // 树冠/枝叶/灌木 AlphaTest 精准放行（包括 Duskwood/Felwood 含 wood 的区域目录名）。
+        assert!(is_static_foliage_canopy(
+            r"World\Azeroth\Duskwood\PassiveDoodads\Trees\DuskwoodTree01.m2",
+            Some(r"World\Azeroth\Duskwood\PassiveDoodads\Trees\DuskwoodTreeLeaf01.blp"),
+            true,
+        ));
+        assert!(is_static_foliage_canopy(
+            r"World\Kalimdor\Felwood\PassiveDoodads\Bush\FelwoodBush02.m2",
+            Some(r"World\Kalimdor\Felwood\PassiveDoodads\Bush\FelwoodBush02.blp"),
+            true,
+        ));
+        // 树干（Opaque 或贴图含 Bark/Trunk/Stump）严格拒绝。
+        assert!(!is_static_foliage_canopy(
+            r"World\Azeroth\Duskwood\PassiveDoodads\Trees\DuskwoodTree01.m2",
+            Some(r"World\Azeroth\Duskwood\PassiveDoodads\Trees\DuskwoodTreeBark01.blp"),
+            true,
+        ));
+        assert!(!is_static_foliage_canopy(
+            r"World\Azeroth\Elwynn\PassiveDoodads\Trees\ElwynnTree01.m2",
+            Some(r"World\Azeroth\Elwynn\PassiveDoodads\Trees\ElwynnTreeLeaf01.blp"),
+            false,
+        ));
+        // 铁栅栏、旗帜、灯笼、桥梁、蛛网等人造/非植物 AlphaTest 严格拒绝。
+        assert!(!is_static_foliage_canopy(
+            r"World\Azeroth\Elwynn\PassiveDoodads\Fence\ElwynnFence01.m2",
+            Some(r"World\Azeroth\Elwynn\PassiveDoodads\Fence\ElwynnFence01.blp"),
+            true,
+        ));
+        assert!(!is_static_foliage_canopy(
+            r"World\Generic\Human\Passive Doodads\Lanterns\StormwindLantern01.m2",
+            Some(r"World\Generic\Human\Passive Doodads\Lanterns\LanternGlow.blp"),
+            true,
+        ));
+        assert!(!is_static_foliage_canopy(
+            r"World\Azeroth\Duskwood\PassiveDoodads\SpiderWeb\DuskwoodCobweb01.m2",
+            Some(r"World\Azeroth\Duskwood\PassiveDoodads\SpiderWeb\Cobweb01.blp"),
+            true,
+        ));
     }
 }

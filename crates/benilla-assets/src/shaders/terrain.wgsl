@@ -61,7 +61,7 @@ struct WowLight {
     // Terrain Texture Low, the half-size alpha and shadow maps (`global_light::build_light_data`).
     terrain_opts: vec4<f32>,
     // The dynamic point-light table (`global_light::build_light_data`): row 20 `.x` = live count,
-    // rows 21-29 移动端画质增强参数（原版模式全 0），then two rows per light.
+    // rows 21-34 移动端画质增强参数（原版模式全 0），then two rows per light.
     point_count: vec4<f32>,
     enh_flags: vec4<f32>,
     enh_fog: vec4<f32>,
@@ -72,6 +72,11 @@ struct WowLight {
     enh_sky_storm: vec4<f32>,
     enh_lightning: vec4<f32>,
     enh_extra: vec4<f32>,
+    enh_wind: vec4<f32>,
+    enh_trample0: vec4<f32>,
+    enh_trample1: vec4<f32>,
+    enh_trample2: vec4<f32>,
+    enh_trample3: vec4<f32>,
     points: array<vec4<f32>, 512>,
 };
 @group(#{MATERIAL_BIND_GROUP}) @binding(90) var<storage, read> wow_light: WowLight;

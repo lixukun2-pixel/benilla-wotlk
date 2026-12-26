@@ -38,6 +38,11 @@ struct WowLight {
     enh_sky_storm: vec4<f32>,
     enh_lightning: vec4<f32>,
     enh_extra: vec4<f32>,
+    enh_wind: vec4<f32>,
+    enh_trample0: vec4<f32>,
+    enh_trample1: vec4<f32>,
+    enh_trample2: vec4<f32>,
+    enh_trample3: vec4<f32>,
     points: array<vec4<f32>, 512>,
     // lighting::prop_probes: 8192 slots of 7 rows; the buffer's later regions are not mirrored.
     prop_probes: array<vec4<f32>, 57344>,
@@ -76,6 +81,7 @@ const WORD_HAS_VC: u32 = 134217728u;   // 1 << 27: the batch authors vertex colo
 // INTERIOR without WMO is an interior M2 prop, the entity shader's `interior_prop =
 // flags.z && !flags.x`: probe lighting, interior fog, no point lights.
 const WORD_MATTE: u32 = 268435456u;    // 1 << 28: ShadeSel::Matte, fixed intensity 1.0
+const WORD_FOLIAGE: u32 = 536870912u;  // 1 << 29: 室外树冠/枝叶/灌木微风与透光标记
 
 // The alpha-test cutout reference 224/255, as wow_model.wgsl's VANILLA_ALPHA_KEY.
 const VANILLA_ALPHA_KEY: f32 = 0.8784314;
@@ -147,6 +153,68 @@ struct GxVsOut {
     @location(5) color: vec4<f32>,
 }
 
+// 室外静态树冠与灌木的 GPU 微风摇曳 + 低矮灌木擦身拨开（根部锚点锚定，零新增顶点属性）。
+fn eval_foliage_sway(world: vec3<f32>, anchor: vec3<f32>) -> vec3<f32> {
+    let rel = world - anchor;
+    let h_rel = max(rel.y, 0.0);
+    let h_weight = smoothstep(0.08, 1.35, h_rel);
+    if (h_weight <= 0.002) {
+        return vec3<f32>(0.0);
+    }
+    let r_xz = length(rel.xz);
+    let reach = clamp(0.45 + r_xz * 0.22 + h_rel * 0.06, 0.45, 1.55);
+    let weight = h_weight * reach;
+
+    let t = wow_light.enh_celestial_tint.w;
+    let w_dir = wow_light.enh_wind.xy;
+    let w_perp = vec2<f32>(-w_dir.y, w_dir.x);
+    let w_str = wow_light.enh_wind.z;
+    let gust = wow_light.enh_wind.w;
+
+    // 整冠低频主摇曳（以树根锚点锁相，保证同一棵树枝叶连贯自然不撕裂）。
+    let tree_phase = dot(anchor.xz, w_dir) * 0.14 - t * (0.95 + 0.28 * w_str);
+    let canopy_sway = (0.22 + 0.78 * sin(tree_phase)) * (0.095 * w_str * gust);
+    // 外层枝叶细颤（轻柔高频叶动）。
+    let leaf_phase = dot(world, vec3<f32>(1.15, 0.85, 1.35)) + t * (2.6 + 0.85 * w_str);
+    let leaf_side = sin(leaf_phase) * (0.032 * (0.6 + 0.4 * w_str));
+    let leaf_up = cos(leaf_phase * 1.23 + 0.7) * (0.020 * (0.6 + 0.4 * w_str));
+    var disp_xz = (w_dir * canopy_sway + w_perp * leaf_side) * weight;
+
+    // 矮灌木/蕨类擦身轻拨（仅距根部 < 2.6 yd 生效）。
+    if (h_rel < 2.6) {
+        let bush_w = smoothstep(2.6, 1.2, h_rel) * h_weight;
+        let s0 = wow_light.enh_trample0;
+        if (s0.w > 0.005 && abs(world.y - s0.y) < 2.2) {
+            let d = world.xz - s0.xz;
+            let dist = length(d);
+            let rad = 1.55 + 0.45 * s0.w;
+            if (dist < rad) {
+                let pdir = select(w_dir, d / max(dist, 0.04), dist > 0.04);
+                let f = 1.0 - dist / rad;
+                disp_xz += pdir * (f * f * s0.w * 0.38 * bush_w);
+            }
+        }
+        let s1 = wow_light.enh_trample1;
+        if (s1.w > 0.005 && abs(world.y - s1.y) < 2.2) {
+            let d = world.xz - s1.xz;
+            let dist = length(d);
+            let rad = 1.45 + 0.40 * s1.w;
+            if (dist < rad) {
+                let pdir = select(w_dir, d / max(dist, 0.04), dist > 0.04);
+                let f = 1.0 - dist / rad;
+                disp_xz += pdir * (f * f * s1.w * 0.30 * bush_w);
+            }
+        }
+    }
+
+    let d_len = length(disp_xz);
+    if (d_len > 0.55) {
+        disp_xz = disp_xz * (0.55 / d_len);
+    }
+    let dy = leaf_up * h_weight - min(d_len * 0.18, 0.14);
+    return vec3<f32>(disp_xz.x, dy, disp_xz.y);
+}
+
 @vertex
 fn vertex(v: GxVertex) -> GxVsOut {
     var out: GxVsOut;
@@ -163,8 +231,13 @@ fn vertex(v: GxVertex) -> GxVsOut {
         return out;
     }
     // Camera-relative for f32 precision: the recentred vertex plus (cell origin - camera).
-    let p_cam = v.position + (cell.origin.xyz - view.world_position);
-    let world = v.position + cell.origin.xyz;
+    var p_cam = v.position + (cell.origin.xyz - view.world_position);
+    var world = v.position + cell.origin.xyz;
+    if ((v.word & WORD_FOLIAGE) != 0u && wow_light.enh_extra.w > 0.001) {
+        let sway = eval_foliage_sway(world, v.anchor);
+        p_cam += sway;
+        world += sway;
+    }
     let view_rot = mat3x3<f32>(
         view.view_from_world[0].xyz,
         view.view_from_world[1].xyz,
@@ -605,6 +678,16 @@ fn fragment(in: GxVsOut) -> @location(0) vec4<f32> {
                 if (two_pass) {
                     pass_lit = apply_wet_static(pass_lit, in.world_position.xyz, n_lit, eye_z);
                 }
+            }
+            // 室外树冠/灌木逆光叶脉透射（迎着太阳/月亮仰望林冠时叶缘泛出通透微光）。
+            if ((in.word & WORD_FOLIAGE) != 0u && wow_light.enh_extra.w > 0.001 && wow_light.enh_celestial.y > 0.03) {
+                let v_to_eye = wow_normalize(view.world_position.xyz - in.world_position.xyz);
+                let cel_dir = wow_normalize(wow_light.enh_celestial.xyz);
+                let back_cos = max(dot(-v_to_eye, cel_dir), 0.0);
+                let storm_clear = clamp(1.0 - 0.65 * wow_light.enh_extra.z, 0.15, 1.0);
+                let sss = pow(back_cos, 3.4) * wow_light.enh_extra.w * storm_clear * c_shad * shade_k * 0.36;
+                let sss_tint = mix(wow_light.enh_celestial_tint.rgb, vec3<f32>(0.90, 1.0, 0.62), 0.28);
+                rgb = clamp(rgb + base.rgb * sss_tint * sss, vec3<f32>(0.0), vec3<f32>(1.0));
             }
         }
     }

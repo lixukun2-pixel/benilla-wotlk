@@ -90,7 +90,7 @@ struct WowLight {
     // Rows 18-19: the interior fog, the 4 s camera-in-WMO MFOG crossfade (the scene fog outdoors).
     wmo_fog_color: vec4<f32>,    // rgb interior fog (gamma); w = enable (mirrors fog_color.w)
     wmo_fog_params: vec4<f32>,   // x = start yd, y = end yd; zw unused
-    // Row 20 `.x` = the point-light count, rows 21-29 移动端画质增强参数（原版模式全 0），
+    // Row 20 `.x` = the point-light count, rows 21-34 移动端画质增强参数（原版模式全 0），
     // then per light `[pos.xyz, range]`, `[rgb, 0]`.
     point_count: vec4<f32>,
     enh_flags: vec4<f32>,
@@ -102,6 +102,11 @@ struct WowLight {
     enh_sky_storm: vec4<f32>,
     enh_lightning: vec4<f32>,
     enh_extra: vec4<f32>,
+    enh_wind: vec4<f32>,
+    enh_trample0: vec4<f32>,
+    enh_trample1: vec4<f32>,
+    enh_trample2: vec4<f32>,
+    enh_trample3: vec4<f32>,
     points: array<vec4<f32>, 512>,
     // The interior-prop SH probes, 7 rows per slot (`MAX_PROP_PROBES` = 8192 slots). Only this
     // shader declares this tail; the other shaders bind the same buffer by its prefix.
@@ -523,6 +528,72 @@ fn wow_lit_primary(
     return clamp(inst_tint * (lit + point_diffuse) + sidn_e + highlight, vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
+// 单个角色/坐骑踩草足迹槽的径向拨开位移（含高度差防穿楼与草心防零除）。
+fn eval_trample_slot(world: vec3<f32>, slot: vec4<f32>, fallback_dir: vec2<f32>) -> vec2<f32> {
+    if (slot.w <= 0.005) {
+        return vec2<f32>(0.0);
+    }
+    if (abs(world.y - slot.y) > 2.2) {
+        return vec2<f32>(0.0);
+    }
+    let diff = world.xz - slot.xz;
+    let dist = length(diff);
+    let rad = 1.35 + 0.52 * slot.w;
+    if (dist >= rad) {
+        return vec2<f32>(0.0);
+    }
+    let push_dir = select(fallback_dir, diff / max(dist, 0.03), dist > 0.03);
+    let falloff = 1.0 - dist / rad;
+    return push_dir * (falloff * falloff * slot.w * 0.72);
+}
+
+// 活体地表草丛 GPU 位移：双频阵风麦浪 + 天气强风联动 + 4 级玩家/坐骑踩草弯折回弹 + 弧长微压。
+fn eval_clutter_disp(world: vec3<f32>, h_norm: f32, seed: f32) -> vec3<f32> {
+    let h = clamp(h_norm, 0.0, 1.0);
+    if (h <= 0.002) {
+        return vec3<f32>(0.0);
+    }
+    let bend = h * sqrt(h);
+    let t = wow_light.enh_celestial_tint.w;
+    let w_dir = wow_light.enh_wind.xy;
+    let w_perp = vec2<f32>(-w_dir.y, w_dir.x);
+    let w_str = wow_light.enh_wind.z;
+    let gust_env = wow_light.enh_wind.w;
+
+    // 大尺度草原推进风浪（顺风滚过大片草地）+ 横向扰动。
+    let wave_coord = dot(world.xz, w_dir) * 0.42 - t * (1.85 + 0.55 * w_str);
+    let cross_coord = dot(world.xz, w_perp) * 0.25 + t * 0.55;
+    let wave_main = sin(wave_coord + 0.65 * sin(cross_coord));
+    let wave_gust = 0.5 + 0.5 * sin(wave_coord * 0.48 - 1.1);
+    let along = (0.28 + 0.58 * wave_gust + 0.42 * wave_main) * (0.145 * w_str * gust_env);
+
+    // 高频个体草叶微颤（基于每株草相位 seed，消除同频僵硬感）。
+    let flutter_t = t * (3.2 + 1.1 * w_str) + seed * 6.2831853 + dot(world.xz, vec2<f32>(1.7, 2.3));
+    let sway_side = sin(flutter_t) * (0.048 * (0.65 + 0.45 * w_str));
+    let flutter_along = cos(flutter_t * 1.37 + seed * 3.1) * (0.025 * w_str);
+    var disp_xz = w_dir * (along + flutter_along) + w_perp * sway_side;
+
+    // 玩家与坐骑实时踩草 + 3 级历史足迹缓弹尾迹。
+    var trample = eval_trample_slot(world, wow_light.enh_trample0, w_dir)
+        + eval_trample_slot(world, wow_light.enh_trample1, w_dir)
+        + eval_trample_slot(world, wow_light.enh_trample2, w_dir)
+        + eval_trample_slot(world, wow_light.enh_trample3, w_dir);
+    let t_len = length(trample);
+    if (t_len > 0.85) {
+        trample = trample * (0.85 / t_len);
+    }
+    disp_xz += trample;
+
+    let d_len = length(disp_xz);
+    if (d_len > 0.95) {
+        disp_xz = disp_xz * (0.95 / d_len);
+    }
+    let horiz = disp_xz * bend;
+    // 近似弧长守恒：草杆吹弯/踩倒时顺势微微下压，避免拉长穿帮。
+    let drop_y = -min(length(horiz) * 0.42, 0.32 * h);
+    return vec3<f32>(horiz.x, drop_y, horiz.y);
+}
+
 // Bevy 0.18's `mesh.wgsl` vertex stage plus our skinning and point lights. A `MaterialExtension`
 // replaces the whole stage, so this must track Bevy's on upgrades.
 @vertex
@@ -559,9 +630,17 @@ fn vertex(vertex: WowVertex) -> WowVsOut {
     // Precision: camera-relative to clip space; `clip_from_world × p_world` cancels
     // catastrophically with camera and geometry near 9 k yd. `world_position` is absolute again:
     // lighting and fog need no such precision.
-    let p_cam = (frame_from_local * vec4<f32>(vertex.position, 1.0)).xyz
+    var p_cam = (frame_from_local * vec4<f32>(vertex.position, 1.0)).xyz
         + (frame_origin - view.world_position);
-    out.world_position = vec4<f32>(p_cam + view.world_position, 1.0);
+    var p_world = p_cam + view.world_position;
+#ifdef VERTEX_UVS_B
+    if (m.clutter_fade.w > 0.5 && wow_light.enh_extra.w > 0.001) {
+        let disp = eval_clutter_disp(p_world, vertex.uv_b.x, vertex.uv_b.y);
+        p_cam += disp;
+        p_world += disp;
+    }
+#endif
+    out.world_position = vec4<f32>(p_world, 1.0);
     let view_rot = mat3x3<f32>(
         view.view_from_world[0].xyz,
         view.view_from_world[1].xyz,
@@ -1188,6 +1267,21 @@ fn fragment(in: WowVsOut) -> WowFragOut {
                     pass_lit = apply_wet_model(pass_lit, in.world_position.xyz, n_lit, enh_eye_z);
                 }
             }
+#ifdef VERTEX_UVS_B
+            // 活体草叶逆光透射（Subsurface Backlight）：迎着太阳/月亮看草丛时叶尖透出温暖通透微光。
+            if (m.clutter_fade.w > 0.5 && wow_light.enh_extra.w > 0.001 && wow_light.enh_celestial.y > 0.03) {
+                let tip = smoothstep(0.18, 0.92, clamp(in.uv_b.x, 0.0, 1.0));
+                if (tip > 0.005) {
+                    let v_to_eye = wow_normalize(view.world_position.xyz - in.world_position.xyz);
+                    let cel_dir = wow_normalize(wow_light.enh_celestial.xyz);
+                    let back_cos = max(dot(-v_to_eye, cel_dir), 0.0);
+                    let storm_clear = clamp(1.0 - 0.65 * wow_light.enh_extra.z, 0.15, 1.0);
+                    let sss = pow(back_cos, 3.0) * tip * wow_light.enh_extra.w * storm_clear * c_shad * shade_k * 0.56;
+                    let sss_tint = mix(wow_light.enh_celestial_tint.rgb, vec3<f32>(0.92, 1.0, 0.62), 0.30);
+                    rgb = clamp(rgb + albedo * sss_tint * sss, vec3<f32>(0.0), vec3<f32>(1.0));
+                }
+            }
+#endif
         }
     }
 #endif

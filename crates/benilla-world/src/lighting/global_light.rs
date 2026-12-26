@@ -35,7 +35,7 @@ use crate::world_map::CurrentMap;
 ///      interior-tagged content in place of 4-5 ·
 ///   20 point_count (x = live entries, y = the horizon's far plane, read by `wdl`, z = the scene
 ///      fog's rate, w = the interior fog's) ·
-///   21-29 移动端画质增强参数（默认全 0 走原版路径）：
+///   21-34 移动端画质增强参数（默认全 0 走原版路径）：
 ///      21 enh_flags (`x`=清澈活水, `y`=大气强度, `z`=逐像素多点光, `w`=平滑雨天湿润度) ·
 ///      22 enh_fog (`x`=高度雾密度, `y`=高度衰减 k, `z`=平滑低谷基准高度, `w`=天体散射强度) ·
 ///      23 enh_celestial (`xyz`=当前主天体方向, `w`=85 yd 内近景光源数) ·
@@ -44,8 +44,10 @@ use crate::world_map::CurrentMap;
 ///      26 enh_celestial_tint (`rgb`=天体散射与波光色, `w`=截断动画时钟秒) ·
 ///      27 enh_sky_storm (`x`=物理大气与星空, `y`=立体体积云与云影, `z`=闪电脉冲亮度, `w`=有效云覆盖度) ·
 ///      28 enh_lightning (`xyz`=闪电爆发天穹方向, `w`=锯齿电弧可见度) ·
-///      29 enh_extra (`x`=室外大地云影有效强度, `y`=星空系数, `z`=暴风融合度 `storm_bcc`, `w`=预留) ·
-///   30+ the point-light table, two rows per light,
+///      29 enh_extra (`x`=室外大地云影有效强度, `y`=星空系数, `z`=暴风融合度 `storm_bcc`, `w`=活体植被风动强度) ·
+///      30 enh_wind (`xy`=世界主风向 XZ, `z`=天气风力强度, `w`=阵风自然脉冲倍率) ·
+///      31-34 enh_trample0..3 (`xyz`=玩家/坐骑实时落脚点与 3 级历史足迹世界坐标, `w`=压弯与缓弹权重) ·
+///   35+ the point-light table, two rows per light,
 ///      `[pos.xyz, range]` and `[rgb, 0]`, here because Bevy's clusterable buffer is
 ///      fragment-only in the view layout and the point term is per vertex.
 ///
@@ -59,8 +61,8 @@ struct LightStd430 {
     points: [[f32; 4]; 2 * MAX_POINT_LIGHTS],
 }
 
-/// Header row count of the layout above (rows 0..=29), which every light blob sizes against.
-pub const LIGHT_HEADER_ROWS: usize = 30;
+/// Header row count of the layout above (rows 0..=34), which every light blob sizes against.
+pub const LIGHT_HEADER_ROWS: usize = 35;
 
 /// Packs the model-lighting core from `(ambient, diffuse, sun_dir)` and leaves every other lane
 /// alone: rows 0-2, the SH block (6-11 and 12 `.xyz`, ambient in the DC `.w` lanes) and the sun's
@@ -237,6 +239,10 @@ struct EnhFrameState {
     flash_seed: f32,
     /// 尚未到达的延迟雷声队列：`(剩余延迟秒, 音量强度)`。
     pending_thunder: Vec<(f32, f32)>,
+    /// 玩家/坐骑踩草的 3 级历史缓弹足迹槽：`[x, y, z, strength]`（移动后约 0.9s 平滑回正）。
+    trample_trail: [[f32; 4]; 3],
+    /// 上一次落入历史足迹槽的角色脚底坐标。
+    last_trample_anchor: Option<Vec3>,
 }
 
 impl Default for EnhFrameState {
@@ -253,6 +259,8 @@ impl Default for EnhFrameState {
             flash_dir: Vec3::new(0.4, 0.35, -0.84).normalize(),
             flash_seed: 0.0,
             pending_thunder: Vec::new(),
+            trample_trail: [[0.0; 4]; 3],
+            last_trample_anchor: None,
         }
     }
 }
@@ -520,9 +528,12 @@ fn build_light_data(
     // committed raw. Entries past the count stay stale; the count row guards every reader.
     let value = shadow_value(quality.map_or(0, |q| q.0));
     fresh.rows[12][3] = f32::from(value == 3);
+    let viewer_copy = viewer.as_deref().copied();
     if value == 1 {
         // The cutoff plane's height: 2 yd above the camera's target, else the camera (`0x79abbf`).
-        fresh.rows[5][2] = viewer.and_then(|v| v.at).map_or(cam_pos.y, |at| at.y + 2.0);
+        fresh.rows[5][2] = viewer_copy
+            .and_then(|v| v.at)
+            .map_or(cam_pos.y, |at| at.y + 2.0);
     }
     let mut pts: Vec<(f32, Vec3, f32, [f32; 3])> = lights_q
         .iter()
@@ -596,6 +607,10 @@ fn build_light_data(
             if enh_state.last_map != cur_map {
                 enh_state.wetness = 0.0;
             }
+            if teleported {
+                enh_state.trample_trail = [[0.0; 4]; 3];
+                enh_state.last_trample_anchor = None;
+            }
         } else if let Some(prev_y) = enh_state.smooth_cam_y {
             let alpha = 1.0 - (-dt * 1.5).exp();
             enh_state.smooth_cam_y = Some(prev_y + (cam_pos.y - prev_y) * alpha);
@@ -603,6 +618,10 @@ fn build_light_data(
         enh_state.last_map = cur_map;
         enh_state.last_cam = Some(cam_pos);
 
+        let weather_kind = enh_in
+            .weather
+            .as_deref()
+            .map_or(WeatherKind::Fine, |w| w.current_kind());
         let weather_dens = enh_in
             .weather
             .as_deref()
@@ -666,6 +685,7 @@ fn build_light_data(
             || enh.volumetric_clouds > 0.001
             || enh.sky_atmosphere > 0.001
             || enh.thunderstorm > 0.001
+            || enh.foliage_wind > 0.001
         {
             time_sec
         } else {
@@ -682,6 +702,77 @@ fn build_light_data(
         let sun_elev_gate = ((l.celestial_dir.y - 0.04) / 0.24).clamp(0.0, 1.0);
         let partial_cloud = (eff_cloud_cov * 1.4).clamp(0.18, 1.0) * (1.0 - 0.55 * l.storm_bcc);
         let cloud_shadow_str = enh.volumetric_clouds * sun_elev_gate * partial_cloud;
+
+        // 活体植被风场与玩家/坐骑踩草缓弹尾迹（零额外 Pass，联动天气强风）。
+        let (wind_row, trample_rows) = if enh.foliage_wind > 0.001 {
+            // 与云影风向同源并随时间缓慢 ±16° 摆动，营造自然起伏感。
+            let wind_ang = 0.55 + 0.28 * (anim_clock * 0.13).sin();
+            let (ws, wc) = wind_ang.sin_cos();
+            let weather_wind = match weather_kind {
+                WeatherKind::Fine => 1.0,
+                WeatherKind::Rain => {
+                    1.0 + 1.05 * weather_dens + if storm_boost { 0.65 } else { 0.0 }
+                }
+                WeatherKind::Snow => 1.0 + 0.65 * weather_dens,
+                WeatherKind::Sand => 1.0 + 1.45 * weather_dens,
+            };
+            let wind_str = weather_wind * enh.foliage_wind;
+            // 多频自然阵风包络（4~12s 一波扫过草原），暴风时阵风更猛烈。
+            let gust = 0.72
+                + 0.28 * (0.5 + 0.5 * (anim_clock * 0.43).sin())
+                + 0.18 * (0.5 + 0.5 * (anim_clock * 1.07 + 1.3).sin())
+                + 0.20 * l.storm_bcc;
+
+            // 先对历史足迹槽做平滑指数回弹（约 0.9s 从压倒恢复直立）。
+            let decay = (-dt * 2.45).exp();
+            for slot in &mut enh_state.trample_trail {
+                slot[3] *= decay;
+                if slot[3] < 0.015 {
+                    *slot = [0.0; 4];
+                }
+            }
+            let live_trample = if let Some(v) = viewer_copy.filter(|v| v.at.is_some()) {
+                let foot = v.at.unwrap();
+                let speed_boost = ((v.planar_speed - 3.5) / 10.5).clamp(0.0, 1.0);
+                // 站立 0.95 -> 奔跑/坐骑疾驰平滑提升至 1.35（更大拨草范围与压弯深度）。
+                let strength = (0.95 + 0.40 * speed_boost) * enh.foliage_wind;
+                match enh_state.last_trample_anchor {
+                    Some(prev) => {
+                        let d_horiz = Vec2::new(foot.x - prev.x, foot.z - prev.z).length();
+                        if d_horiz > 18.0 {
+                            // 瞬移或跳崖直接重置尾迹，避免留下异地压痕。
+                            enh_state.trample_trail = [[0.0; 4]; 3];
+                            enh_state.last_trample_anchor = Some(foot);
+                        } else if d_horiz >= 1.15 {
+                            enh_state.trample_trail[2] = enh_state.trample_trail[1];
+                            enh_state.trample_trail[1] = enh_state.trample_trail[0];
+                            enh_state.trample_trail[0] = [prev.x, prev.y, prev.z, strength * 0.92];
+                            enh_state.last_trample_anchor = Some(foot);
+                        }
+                    }
+                    None => {
+                        enh_state.last_trample_anchor = Some(foot);
+                    }
+                }
+                [foot.x, foot.y, foot.z, strength]
+            } else {
+                enh_state.last_trample_anchor = None;
+                [0.0; 4]
+            };
+            (
+                [wc, ws, wind_str, gust],
+                [
+                    live_trample,
+                    enh_state.trample_trail[0],
+                    enh_state.trample_trail[1],
+                    enh_state.trample_trail[2],
+                ],
+            )
+        } else {
+            enh_state.trample_trail = [[0.0; 4]; 3];
+            enh_state.last_trample_anchor = None;
+            ([0.0; 4], [[0.0; 4]; 4])
+        };
 
         fresh.rows[21] = [
             enh.water,
@@ -706,9 +797,21 @@ fn build_light_data(
             lightning_dir.z,
             bolt_alpha,
         ];
-        fresh.rows[29] = [cloud_shadow_str, l.star_alpha, l.storm_bcc, 0.0];
+        fresh.rows[29] = [
+            cloud_shadow_str,
+            l.star_alpha,
+            l.storm_bcc,
+            enh.foliage_wind,
+        ];
+        fresh.rows[30] = wind_row;
+        fresh.rows[31] = trample_rows[0];
+        fresh.rows[32] = trample_rows[1];
+        fresh.rows[33] = trample_rows[2];
+        fresh.rows[34] = trample_rows[3];
     } else {
         enh_in.state.wetness = 0.0;
+        enh_in.state.trample_trail = [[0.0; 4]; 3];
+        enh_in.state.last_trample_anchor = None;
     }
     // `WOW_POINTS_DUMP=1` prints the nearest 8 packed lights once a second; `=frame` every frame,
     // which a pool that changes frame to frame needs.
@@ -1070,5 +1173,63 @@ mod tests {
         assert!(blob.rows[21][3] > 0.0, "rain should increase wetness");
         assert_eq!(blob.rows[23][3], 1.0, "only the 10yd light is within 85yd");
         assert_eq!(blob.rows[25][3], 1.0, "rain ripples reflect rain density");
+        assert_eq!(blob.rows[29][3], 1.0, "foliage wind enabled in cinematic");
+        assert!(blob.rows[30][2] > 1.8, "heavy rain boosts foliage wind");
+    }
+
+    #[test]
+    fn foliage_wind_packs_wind_and_trample_trail() {
+        let mut app = App::new();
+        app.insert_resource(WowLighting::default())
+            .insert_resource(VisualEnhancement::BALANCED)
+            .insert_resource(Viewer {
+                at: Some(Vec3::new(10.0, 2.0, 10.0)),
+                planar_speed: 7.0,
+                ..Default::default()
+            })
+            .init_resource::<crate::dev_state::DebugState>()
+            .init_resource::<crate::view::ViewDistance>()
+            .init_resource::<WowLightData>()
+            .init_resource::<Time>()
+            .add_systems(Update, build_light_data);
+        app.world_mut()
+            .spawn((crate::view::WorldCamera, GlobalTransform::IDENTITY));
+
+        app.world_mut()
+            .resource_mut::<Time>()
+            .advance_by(std::time::Duration::from_millis(100));
+        app.update();
+        let b1 = app.world().resource::<WowLightData>().0;
+        assert!((b1.rows[29][3] - VisualEnhancement::BALANCED.foliage_wind).abs() < 1e-5);
+        assert!(b1.rows[31][3] > 0.8, "live foot trample active");
+        assert_eq!(b1.rows[32][3], 0.0, "no history before moving");
+
+        // Move > 1.15 yd to push previous footstep into the spring-back trail.
+        app.world_mut().resource_mut::<Viewer>().at = Some(Vec3::new(12.0, 2.0, 10.0));
+        app.world_mut()
+            .resource_mut::<Time>()
+            .advance_by(std::time::Duration::from_millis(100));
+        app.update();
+        let b2 = app.world().resource::<WowLightData>().0;
+        assert!((b2.rows[31][0] - 12.0).abs() < 1e-4, "live trample moved");
+        assert!(
+            (b2.rows[32][0] - 10.0).abs() < 1e-4,
+            "trail recorded old foot"
+        );
+        assert!(b2.rows[32][3] > 0.6, "trail starts strong");
+
+        // Wait 1s stationary: trail should smoothly spring back toward zero.
+        for _ in 0..10 {
+            app.world_mut()
+                .resource_mut::<Time>()
+                .advance_by(std::time::Duration::from_millis(150));
+            app.update();
+        }
+        let b3 = app.world().resource::<WowLightData>().0;
+        assert!(
+            b3.rows[32][3] < 0.1,
+            "trail decayed smoothly: {}",
+            b3.rows[32][3]
+        );
     }
 }

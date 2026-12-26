@@ -348,6 +348,30 @@ fn scatter_chunk(
     by_model.into_iter().collect()
 }
 
+/// 计算一簇草丛的局部高度范围与挺立系数：极矮贴地的落叶/碎石（总高 < 0.06 yd）不参与风吹摆动，
+/// 直立草叶/花茎则获得完整的 `[0, 1]` 归一化高度（底部扎根 0.0 纹丝不动，草尖 1.0 自由摇曳）。
+fn clutter_height_params(positions: &[[f32; 3]]) -> (f32, f32, f32) {
+    let mut min_y = f32::MAX;
+    let mut max_y = f32::MIN;
+    for p in positions {
+        let y = wow_to_bevy(*p).y;
+        min_y = min_y.min(y);
+        max_y = max_y.max(y);
+    }
+    if min_y >= max_y {
+        return (0.0, 1.0, 0.0);
+    }
+    let span = max_y - min_y;
+    let upright_gate = ((span - 0.06) / 0.14).clamp(0.0, 1.0);
+    (min_y, span.max(0.05), upright_gate)
+}
+
+/// 基于簇世界坐标与偏航角的确定性 `[0, 1)` 随机相位，避免相邻草丛机械同频摆动。
+fn clutter_tuft_seed(origin: Vec3, yaw: f32) -> f32 {
+    let v = origin.x * 12.9898 + origin.z * 78.233 + yaw * 37.719;
+    (v.sin() * 43_758.547).fract().abs()
+}
+
 /// Build one chunk's clutter: each model's instances merged into one mesh per submesh, every tuft's
 /// transform, tint and ground normal baked in, spawned as children of `chunk_entity`.
 fn build_chunk_clutter(
@@ -379,10 +403,13 @@ fn build_chunk_clutter(
             let vcount = sub.positions.len() * placements.len();
             let mut positions = Vec::with_capacity(vcount);
             let mut uvs = Vec::with_capacity(vcount);
+            // UV_1 烘焙 `[h_norm, tuft_seed]` 供 GPU 活体植被风浪与踩草回弹使用（原版模式全忽略）。
+            let mut uvs_b = Vec::with_capacity(vcount);
             // The ground normal under each tuft, never the blade's own M2 normal.
             let mut normals = Vec::with_capacity(vcount);
             let mut colors = Vec::with_capacity(vcount);
             let mut indices = Vec::with_capacity(sub.indices.len() * placements.len());
+            let (min_y, span_y, upright_gate) = clutter_height_params(&sub.positions);
             for sp in placements {
                 let d = &sp.placement;
                 let base = positions.len() as u32;
@@ -390,14 +417,18 @@ fn build_chunk_clutter(
                 let rot = Quat::from_rotation_y(d.yaw);
                 // The reference's random per-tuft scale, in [0.9, 1.1].
                 let inst_scale = d.scale;
+                let seed = clutter_tuft_seed(origin, d.yaw);
                 // One tint per tuft. The reference makes the grey the lit material (colour material
                 // on ambient and diffuse), `clamp(grey × light) × texture`; the shader multiplies
                 // it outside the clamp, `texture × grey × clamp(light)`, so under light above 1.0 a
                 // shadowed tuft comes out darker than the reference's.
                 let tint = [sp.tint, sp.tint, sp.tint, 1.0];
                 for (i, p) in sub.positions.iter().enumerate() {
-                    positions.push((rot * (wow_to_bevy(*p) * inst_scale) + origin).to_array());
+                    let local = wow_to_bevy(*p);
+                    let h_norm = ((local.y - min_y) / span_y).clamp(0.0, 1.0) * upright_gate;
+                    positions.push((rot * (local * inst_scale) + origin).to_array());
                     uvs.push(sub.uvs[i]);
+                    uvs_b.push([h_norm, seed]);
                     normals.push(sp.ground_normal);
                     colors.push(tint);
                 }
@@ -409,6 +440,7 @@ fn build_chunk_clutter(
             );
             mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions);
             mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, uvs);
+            mesh.insert_attribute(Mesh::ATTRIBUTE_UV_1, uvs_b);
             mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, normals);
             // The MCSH tint, under the `VERTEX_COLORS` def the shader's clutter path reads.
             mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, colors);
@@ -646,5 +678,26 @@ mod tests {
         assert!(ultrawide > wide);
         // Dead ahead is the degenerate case: no width, no extra reach.
         assert!((frustum_corner_reach(0.0, 0.0) - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn clutter_height_params_gates_flat_pebbles_and_normalizes_grass() {
+        // Flat pebble (< 0.06 yd tall in WoW Z) must not sway.
+        let flat = [[0.0, 0.0, 0.0], [0.2, 0.0, 0.04]];
+        let (_, _, gate_flat) = clutter_height_params(&flat);
+        assert_eq!(gate_flat, 0.0);
+
+        // Tall grass blade (0.6 yd tall) gets full upright gate and normalized [0, 1] span.
+        let grass = [[0.0, 0.0, -0.05], [0.0, 0.0, 0.55]];
+        let (min_y, span_y, gate_grass) = clutter_height_params(&grass);
+        assert!((min_y + 0.05).abs() < 1e-6);
+        assert!((span_y - 0.60).abs() < 1e-6);
+        assert_eq!(gate_grass, 1.0);
+
+        let s1 = clutter_tuft_seed(Vec3::new(10.0, 0.0, 20.0), 0.5);
+        let s2 = clutter_tuft_seed(Vec3::new(10.5, 0.0, 20.0), 0.5);
+        assert!((0.0..1.0).contains(&s1));
+        assert!((0.0..1.0).contains(&s2));
+        assert!((s1 - s2).abs() > 1e-3);
     }
 }

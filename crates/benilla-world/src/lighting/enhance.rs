@@ -34,6 +34,8 @@ pub struct VisualEnhancement {
     pub volumetric_clouds: f32,
     /// 雷暴多脉冲云间闪电、锯齿电弧与物理延迟雷声强度（`0.0` = 关，`0.0..=1.0`，仅中大雨/雷暴室外生效）。
     pub thunderstorm: f32,
+    /// 活体植被与风吹草动强度（`0.0` = 原版静止植被，`0.0..=1.0` 开启草丛双频麦浪、天气强风、玩家/坐骑踩草缓弹、树冠微拂与逆光透叶）。
+    pub foliage_wind: f32,
 }
 
 impl VisualEnhancement {
@@ -51,9 +53,10 @@ impl VisualEnhancement {
         sky_atmosphere: 0.0,
         volumetric_clouds: 0.0,
         thunderstorm: 0.0,
+        foliage_wind: 0.0,
     };
 
-    /// 均衡增强预设（日常游玩推荐，全零额外 Pass：开清澈活水、大气体积云影与雷暴，关实体倒影快照省电）。
+    /// 均衡增强预设（日常游玩推荐，全零额外 Pass：开清澈活水、大气体积云影、雷暴与活体植被，关实体倒影快照省电）。
     pub const BALANCED: Self = Self {
         water: 0.85,
         water_reflection: 0.0,
@@ -67,9 +70,10 @@ impl VisualEnhancement {
         sky_atmosphere: 0.80,
         volumetric_clouds: 0.75,
         thunderstorm: 0.80,
+        foliage_wind: 0.85,
     };
 
-    /// 电影光影预设（夜景与风景大片推荐：默认开启水面写实倒影折射、全满立体云影与雷暴）。
+    /// 电影光影预设（夜景与风景大片推荐：默认开启水面写实倒影折射、全满立体云影、雷暴与活体植被）。
     pub const CINEMATIC: Self = Self {
         water: 1.0,
         water_reflection: 1.0,
@@ -83,6 +87,7 @@ impl VisualEnhancement {
         sky_atmosphere: 1.0,
         volumetric_clouds: 1.0,
         thunderstorm: 1.0,
+        foliage_wind: 1.0,
     };
 
     /// 是否处于全部关闭的原版复古状态。
@@ -99,6 +104,7 @@ impl VisualEnhancement {
             && self.sky_atmosphere <= 0.0
             && self.volumetric_clouds <= 0.0
             && self.thunderstorm <= 0.0
+            && self.foliage_wind <= 0.0
     }
 
     /// 过滤 NaN / Inf 并将所有浮点强度夹紧到合法区间。
@@ -117,6 +123,7 @@ impl VisualEnhancement {
             sky_atmosphere: clamp(self.sky_atmosphere, 1.0),
             volumetric_clouds: clamp(self.volumetric_clouds, 1.0),
             thunderstorm: clamp(self.thunderstorm, 1.0),
+            foliage_wind: clamp(self.foliage_wind, 1.0),
         }
     }
 
@@ -177,6 +184,9 @@ impl VisualEnhancement {
         }
         if let Some(v) = lookup("WOW_ENH_STORM") {
             cfg.thunderstorm = parse_f32_or_flag(&v, cfg.thunderstorm);
+        }
+        if let Some(v) = lookup("WOW_ENH_FOLIAGE") {
+            cfg.foliage_wind = parse_f32_or_flag(&v, cfg.foliage_wind);
         }
         cfg.sanitized()
     }
@@ -297,6 +307,7 @@ mod tests {
             "WOW_ENH_SKY" => Some("0.9".into()),
             "WOW_ENH_CLOUDS" => Some("0.65".into()),
             "WOW_ENH_STORM" => Some("off".into()),
+            "WOW_ENH_FOLIAGE" => Some("0.92".into()),
             _ => None,
         });
         assert_eq!(custom.water, 0.0);
@@ -308,6 +319,7 @@ mod tests {
         assert_eq!(custom.sky_atmosphere, 0.9);
         assert_eq!(custom.volumetric_clouds, 0.65);
         assert_eq!(custom.thunderstorm, 0.0);
+        assert_eq!(custom.foliage_wind, 0.92);
         assert!(!custom.is_vanilla());
         assert_eq!(VisualEnhancement::BALANCED.water_reflection, 0.0);
         assert_eq!(VisualEnhancement::CINEMATIC.water_reflection, 1.0);
@@ -320,6 +332,7 @@ mod tests {
             sky_atmosphere: 1.8,
             volumetric_clouds: -0.2,
             thunderstorm: f32::INFINITY,
+            foliage_wind: f32::NAN,
             ..VisualEnhancement::VANILLA
         }
         .sanitized();
@@ -330,6 +343,7 @@ mod tests {
         assert_eq!(nan.sky_atmosphere, 1.0);
         assert_eq!(nan.volumetric_clouds, 0.0);
         assert_eq!(nan.thunderstorm, 0.0);
+        assert_eq!(nan.foliage_wind, 0.0);
     }
 
     #[test]

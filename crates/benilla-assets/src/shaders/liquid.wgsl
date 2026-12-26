@@ -58,7 +58,7 @@ struct WowLight {
     wmo_fog_color: vec4<f32>,      // 18 rgb = interior fog (block 2); w = enable
     wmo_fog_params: vec4<f32>,     // 19 x = start yd; y = end yd
     point_count: vec4<f32>,        // 20 z = the scene fog's rate, w = the interior fog's
-    // 21-29: 移动端画质增强参数（原版模式全 0）。
+    // 21-34: 移动端画质增强参数（原版模式全 0）。
     enh_flags: vec4<f32>,          // 21 x = 清澈活水, y = 大气强度, z = 逐像素点光, w = 湿润度
     enh_fog: vec4<f32>,            // 22 x = 高度雾密度, y = 衰减 k, z = 基准海拔, w = 天体散射
     enh_celestial: vec4<f32>,      // 23 xyz = 主天体方向, w = 85yd 近景光源数
@@ -67,8 +67,13 @@ struct WowLight {
     enh_celestial_tint: vec4<f32>, // 26 rgb = 天体波光/散射色, w = 动画时钟秒
     enh_sky_storm: vec4<f32>,      // 27 x = 大气星空, y = 立体体积云, z = 闪电亮度, w = 云覆盖度
     enh_lightning: vec4<f32>,      // 28 xyz = 闪电爆发方向, w = 电弧可见度
-    enh_extra: vec4<f32>,          // 29 x = 云影强度, y = 星空系数, z = storm_bcc
-    points: array<vec4<f32>, 512>, // 30+ 动态点光源表（供夜间水面灯光倒影）
+    enh_extra: vec4<f32>,          // 29 x = 云影强度, y = 星空系数, z = storm_bcc, w = 活体植被
+    enh_wind: vec4<f32>,           // 30 xy = 风向, z = 风力, w = 阵风脉冲
+    enh_trample0: vec4<f32>,       // 31 踩草实时落脚点
+    enh_trample1: vec4<f32>,       // 32 踩草尾迹 1
+    enh_trample2: vec4<f32>,       // 33 踩草尾迹 2
+    enh_trample3: vec4<f32>,       // 34 踩草尾迹 3
+    points: array<vec4<f32>, 512>, // 35+ 动态点光源表（供夜间水面灯光倒影）
 };
 @group(#{MATERIAL_BIND_GROUP}) @binding(90) var<storage, read> wow_light: WowLight;
 

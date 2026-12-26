@@ -198,6 +198,8 @@ pub struct MobileSettings {
     pub gfx_enh_clouds: f32,
     /// 雷暴闪电、锯齿电弧与物理延迟雷声强度（0.0 = 关，0.0..=1.0）。
     pub gfx_enh_storm: f32,
+    /// 活体植被与风吹草动强度（0.0 = 关，0.0..=1.0，草丛麦浪/踩草回弹/树冠微拂/逆光透叶）。
+    pub gfx_enh_foliage: f32,
 }
 
 impl Default for MobileSettings {
@@ -238,12 +240,13 @@ impl Default for MobileSettings {
             gfx_enh_sky: 0.0,
             gfx_enh_clouds: 0.0,
             gfx_enh_storm: 0.0,
+            gfx_enh_foliage: 0.0,
         }
     }
 }
 
 impl MobileSettings {
-    /// 将移动端 12 项自由滑块参数转换为渲染器消费的 [`benilla_world::lighting::VisualEnhancement`]。
+    /// 将移动端 13 项自由滑块参数转换为渲染器消费的 [`benilla_world::lighting::VisualEnhancement`]。
     pub fn visual_enhancement(&self) -> benilla_world::lighting::VisualEnhancement {
         benilla_world::lighting::VisualEnhancement {
             water: self.gfx_enh_water,
@@ -258,6 +261,7 @@ impl MobileSettings {
             sky_atmosphere: self.gfx_enh_sky,
             volumetric_clouds: self.gfx_enh_clouds,
             thunderstorm: self.gfx_enh_storm,
+            foliage_wind: self.gfx_enh_foliage,
         }
         .sanitized()
     }
@@ -276,6 +280,7 @@ impl MobileSettings {
             && eq(self.gfx_enh_sky, p.sky_atmosphere)
             && eq(self.gfx_enh_clouds, p.volumetric_clouds)
             && eq(self.gfx_enh_storm, p.thunderstorm)
+            && eq(self.gfx_enh_foliage, p.foliage_wind)
     }
 
     fn infer_enh_preset(&self) -> u8 {
@@ -356,6 +361,7 @@ impl MobileSettings {
             s.gfx_enh_sky = env_enh.sky_atmosphere;
             s.gfx_enh_clouds = env_enh.volumetric_clouds;
             s.gfx_enh_storm = env_enh.thunderstorm;
+            s.gfx_enh_foliage = env_enh.foliage_wind;
             s.gfx_enh_preset = s.infer_enh_preset();
         }
         s.clamped()
@@ -412,6 +418,7 @@ impl MobileSettings {
         self.gfx_enh_sky = snap05(self.gfx_enh_sky, 1.0);
         self.gfx_enh_clouds = snap05(self.gfx_enh_clouds, 1.0);
         self.gfx_enh_storm = snap05(self.gfx_enh_storm, 1.0);
+        self.gfx_enh_foliage = snap05(self.gfx_enh_foliage, 1.0);
         self.gfx_enh_preset = self.infer_enh_preset();
         self
     }
@@ -441,6 +448,7 @@ impl MobileSettings {
             || (self.gfx_enh_sky - other.gfx_enh_sky).abs() > 0.001
             || (self.gfx_enh_clouds - other.gfx_enh_clouds).abs() > 0.001
             || (self.gfx_enh_storm - other.gfx_enh_storm).abs() > 0.001
+            || (self.gfx_enh_foliage - other.gfx_enh_foliage).abs() > 0.001
     }
 
     fn serialize(&self) -> String {
@@ -451,7 +459,7 @@ impl MobileSettings {
              gfx_glow={}\ngfx_vsync_mode={}\ngfx_drs={}\nbag_merge={}\nloot_x={:.0}\nloot_y={:.0}\nnameplate_los={}\n\
              gfx_enh_preset={}\ngfx_enh_water={:.2}\ngfx_enh_water_refl={:.2}\ngfx_enh_fog={:.2}\ngfx_enh_scatter={:.2}\n\
              gfx_enh_wet={:.2}\ngfx_enh_night={:.2}\ngfx_enh_lights={:.2}\ngfx_enh_tonemap={:.2}\ngfx_enh_vibrance={:.2}\n\
-             gfx_enh_sky={:.2}\ngfx_enh_clouds={:.2}\ngfx_enh_storm={:.2}\n",
+             gfx_enh_sky={:.2}\ngfx_enh_clouds={:.2}\ngfx_enh_storm={:.2}\ngfx_enh_foliage={:.2}\n",
             self.cam_sens_x,
             self.cam_sens_y,
             self.cam_slop_px,
@@ -486,6 +494,7 @@ impl MobileSettings {
             self.gfx_enh_sky,
             self.gfx_enh_clouds,
             self.gfx_enh_storm,
+            self.gfx_enh_foliage,
         )
     }
 
@@ -535,6 +544,7 @@ impl MobileSettings {
                 "gfx_enh_sky" => s.gfx_enh_sky = v.parse().unwrap_or(s.gfx_enh_sky),
                 "gfx_enh_clouds" => s.gfx_enh_clouds = v.parse().unwrap_or(s.gfx_enh_clouds),
                 "gfx_enh_storm" => s.gfx_enh_storm = v.parse().unwrap_or(s.gfx_enh_storm),
+                "gfx_enh_foliage" => s.gfx_enh_foliage = v.parse().unwrap_or(s.gfx_enh_foliage),
                 // 向下兼容旧版合并键名（`gfx_enh_atmo`、`gfx_enh_lighting`）平滑迁移。
                 "gfx_enh_atmo" if v == "1" => {
                     s.gfx_enh_fog = 0.75;
@@ -946,6 +956,7 @@ if not ANILLA_MOBILE_BOOTED then
   ANILLA_GFX_ENH_SKY = ANILLA_GFX_ENH_SKY or 0.0
   ANILLA_GFX_ENH_CLOUDS = ANILLA_GFX_ENH_CLOUDS or 0.0
   ANILLA_GFX_ENH_STORM = ANILLA_GFX_ENH_STORM or 0.0
+  ANILLA_GFX_ENH_FOLIAGE = ANILLA_GFX_ENH_FOLIAGE or 0.0
   -- 实时天气与时间流逝控制（仅当前游戏会话实时生效，点「按系统」立刻恢复服务器天气/时间）
   ANILLA_ENV_WEATHER_MODE = ANILLA_ENV_WEATHER_MODE or 0
   if ANILLA_ENV_TIME_FOLLOW == nil then ANILLA_ENV_TIME_FOLLOW = true end
@@ -1526,9 +1537,9 @@ if not ANILLA_MOBILE_BOOTED then
   local gfxSuppressSlider = false
 
   local ENH_PRESETS = {
-    [0] = { water = 0.00, waterRefl = 0.00, fog = 0.00, scatter = 0.00, wet = 0.00, night = 0.00, lights = 0.00, tonemap = 0.00, vibrance = 0.00, sky = 0.00, clouds = 0.00, storm = 0.00 },
-    [1] = { water = 0.85, waterRefl = 0.00, fog = 0.75, scatter = 0.70, wet = 0.80, night = 0.45, lights = 1.00, tonemap = 0.70, vibrance = 0.50, sky = 0.80, clouds = 0.75, storm = 0.80 },
-    [2] = { water = 1.00, waterRefl = 1.00, fog = 1.00, scatter = 1.00, wet = 1.00, night = 0.80, lights = 1.25, tonemap = 0.90, vibrance = 0.65, sky = 1.00, clouds = 1.00, storm = 1.00 },
+    [0] = { water = 0.00, waterRefl = 0.00, fog = 0.00, scatter = 0.00, wet = 0.00, night = 0.00, lights = 0.00, tonemap = 0.00, vibrance = 0.00, sky = 0.00, clouds = 0.00, storm = 0.00, foliage = 0.00 },
+    [1] = { water = 0.85, waterRefl = 0.00, fog = 0.75, scatter = 0.70, wet = 0.80, night = 0.45, lights = 1.00, tonemap = 0.70, vibrance = 0.50, sky = 0.80, clouds = 0.75, storm = 0.80, foliage = 0.85 },
+    [2] = { water = 1.00, waterRefl = 1.00, fog = 1.00, scatter = 1.00, wet = 1.00, night = 0.80, lights = 1.25, tonemap = 0.90, vibrance = 0.65, sky = 1.00, clouds = 1.00, storm = 1.00, foliage = 1.00 },
   }
 
   local function approxEq(a, b)
@@ -1550,6 +1561,7 @@ if not ANILLA_MOBILE_BOOTED then
         and approxEq(ANILLA_GFX_ENH_SKY, p.sky)
         and approxEq(ANILLA_GFX_ENH_CLOUDS, p.clouds)
         and approxEq(ANILLA_GFX_ENH_STORM, p.storm)
+        and approxEq(ANILLA_GFX_ENH_FOLIAGE, p.foliage)
       then
         return idx
       end
@@ -1733,6 +1745,23 @@ if not ANILLA_MOBILE_BOOTED then
     if gfxWidgets.enhSky then gfxWidgets.enhSky.refresh(ANILLA_GFX_ENH_SKY) end
     if gfxWidgets.enhClouds then gfxWidgets.enhClouds.refresh(ANILLA_GFX_ENH_CLOUDS) end
     if gfxWidgets.enhStorm then gfxWidgets.enhStorm.refresh(ANILLA_GFX_ENH_STORM) end
+    if gfxWidgets.enhFoliage then gfxWidgets.enhFoliage.refresh(ANILLA_GFX_ENH_FOLIAGE) end
+    if gfxWidgets.envClutterBtn then
+      local c = tonumber(ANILLA_GFX_CLUTTER) or 0
+      local txt = (c == 0 and "地表草丛：关") or (c == 1 and "地表草丛：中") or "地表草丛：高"
+      gfxWidgets.envClutterBtn:SetText(txt)
+      stylePillBtn(gfxWidgets.envClutterBtn, c > 0)
+    end
+    if gfxWidgets.envFootFs then
+      local c = tonumber(ANILLA_GFX_CLUTTER) or 0
+      if (tonumber(ANILLA_GFX_ENH_FOLIAGE) or 0) > 0.05 and c == 0 then
+        gfxWidgets.envFootFs:SetTextColor(1.0, 0.86, 0.36, 0.96)
+        gfxWidgets.envFootFs:SetText("当前地表草丛已关（仅树冠随风）；点右侧按钮一键开启草丛，体验麦浪与踩草回弹。")
+      else
+        gfxWidgets.envFootFs:SetTextColor(0.76, 0.78, 0.82, 0.92)
+        gfxWidgets.envFootFs:SetText("提示：时间流逝与手动天气仅改变本地视觉与氛围音效，随时点「按系统」恢复。")
+      end
+    end
     if gfxWidgets.envTimeSlider then gfxWidgets.envTimeSlider.refresh(showMin) end
     if gfxWidgets.renderScale then gfxWidgets.renderScale.refresh(ANILLA_GFX_RENDER_SCALE) end
     if gfxWidgets.farclip then gfxWidgets.farclip.refresh(ANILLA_GFX_FARCLIP) end
@@ -2095,6 +2124,7 @@ if not ANILLA_MOBILE_BOOTED then
       ANILLA_GFX_ENH_SKY = p.sky
       ANILLA_GFX_ENH_CLOUDS = p.clouds
       ANILLA_GFX_ENH_STORM = p.storm
+      ANILLA_GFX_ENH_FOLIAGE = p.foliage
       refreshGraphicsDialog()
     end
 
@@ -2278,7 +2308,7 @@ if not ANILLA_MOBILE_BOOTED then
     pcall(function() skyHdr:SetFont(fontPath, 14, fontFlags) end)
     skyHdr:SetTextColor(0.86, 0.74, 0.42, 0.96)
     skyHdr:SetPoint("TOPLEFT", tab2Pane, "TOPLEFT", 2, 0)
-    skyHdr:SetText("天空、立体云影与雷暴（零额外 Pass）")
+    skyHdr:SetText("天空、立体云影、雷暴与活体植被（零额外 Pass）")
     table.insert(gfxWidgets.chromeParts, skyHdr)
 
     gfxWidgets.enhSky = makeTouchSlider(
@@ -2302,32 +2332,25 @@ if not ANILLA_MOBILE_BOOTED then
       function(v) ANILLA_GFX_ENH_STORM = snap05(v) end,
       onEnhSliderMoved
     )
-
-    local skyTip = CreateFrame("Frame", "AnillaEnhSkyTip", tab2Pane)
-    skyTip:SetWidth(466)
-    skyTip:SetHeight(68)
-    skyTip:SetPoint("TOPLEFT", tab2Pane, "TOPLEFT", 498, -102)
-    if skyTip.SetBackdrop then
-      pcall(function()
-        skyTip:SetBackdrop({
-          bgFile = "Interface\\Tooltips\\UI-Tooltip-Background",
-          edgeFile = "Interface\\Tooltips\\UI-Tooltip-Border",
-          tile = true, tileSize = 16, edgeSize = 10,
-          insets = { left = 4, right = 4, top = 4, bottom = 4 },
-        })
-        skyTip:SetBackdropColor(0.08, 0.09, 0.12, 0.78)
-        skyTip:SetBackdropBorderColor(0.45, 0.38, 0.25, 0.72)
-      end)
-    end
-    local skyTipFs = skyTip:CreateFontString(nil, "OVERLAY")
-    pcall(function() skyTipFs:SetFont(fontPath, 13, fontFlags) end)
-    skyTipFs:SetTextColor(0.84, 0.82, 0.76, 0.94)
-    skyTipFs:SetPoint("TOPLEFT", skyTip, "TOPLEFT", 12, -10)
-    skyTipFs:SetPoint("BOTTOMRIGHT", skyTip, "BOTTOMRIGHT", -12, 8)
-    if skyTipFs.SetJustifyH then skyTipFs:SetJustifyH("LEFT") end
-    if skyTipFs.SetJustifyV then skyTipFs:SetJustifyV("MIDDLE") end
-    skyTipFs:SetText("立体云含地面游移云影与省电水面流云倒影；中大雨/雷暴时自动触发云内爆闪、电弧与延迟雷声。")
-    table.insert(gfxWidgets.chromeParts, skyTip)
+    gfxWidgets.enhFoliage = makeTouchSlider(
+      tab2Pane, "AnillaEnhFoliage", 498, -102, 466, "活体植被与风吹草动",
+      0.0, 1.0, 0.05, fmtPct,
+      function() return ANILLA_GFX_ENH_FOLIAGE end,
+      function(v) ANILLA_GFX_ENH_FOLIAGE = snap05(v) end,
+      function()
+        onEnhSliderMoved()
+        if gfxWidgets.envFootFs then
+          local c = tonumber(ANILLA_GFX_CLUTTER) or 0
+          if (tonumber(ANILLA_GFX_ENH_FOLIAGE) or 0) > 0.05 and c == 0 then
+            gfxWidgets.envFootFs:SetTextColor(1.0, 0.86, 0.36, 0.96)
+            gfxWidgets.envFootFs:SetText("当前地表草丛已关（仅树冠随风）；点右侧按钮一键开启草丛，体验麦浪与踩草回弹。")
+          else
+            gfxWidgets.envFootFs:SetTextColor(0.76, 0.78, 0.82, 0.92)
+            gfxWidgets.envFootFs:SetText("提示：时间流逝与手动天气仅改变本地视觉与氛围音效，随时点「按系统」恢复。")
+          end
+        end
+      end
+    )
 
     -- 实时天气与时间流逝控制盒
     local envBox = CreateFrame("Frame", "AnillaEnvControlBox", tab2Pane)
@@ -2479,8 +2502,16 @@ if not ANILLA_MOBILE_BOOTED then
     local envFootFs = envBox:CreateFontString(nil, "OVERLAY")
     pcall(function() envFootFs:SetFont(fontPath, 13, fontFlags) end)
     envFootFs:SetTextColor(0.76, 0.78, 0.82, 0.92)
-    envFootFs:SetPoint("BOTTOMLEFT", envBox, "BOTTOMLEFT", 18, 14)
-    envFootFs:SetText("提示：时间流逝与手动天气仅改变本地客户端视觉与氛围音效，不发网络包，随时点「按系统」恢复。")
+    envFootFs:SetPoint("BOTTOMLEFT", envBox, "BOTTOMLEFT", 18, 16)
+    envFootFs:SetText("提示：时间流逝与手动天气仅改变本地视觉与氛围音效，随时点「按系统」恢复。")
+    gfxWidgets.envFootFs = envFootFs
+
+    local envClutterBtn = makePillBtn("AnillaEnvClutterBtn", envBox, 180, 32, "地表草丛：关", function()
+      ANILLA_GFX_CLUTTER = ((tonumber(ANILLA_GFX_CLUTTER) or 0) + 1) % 3
+      refreshGraphicsDialog()
+    end, 14)
+    envClutterBtn:SetPoint("BOTTOMRIGHT", envBox, "BOTTOMRIGHT", -14, 10)
+    gfxWidgets.envClutterBtn = envClutterBtn
 
     -- ===================== Tab 3：性能与基础 =====================
     local tab3Pane = CreateFrame("Frame", "AnillaGfxTab3Pane", dlg)
@@ -2725,7 +2756,7 @@ if not ANILLA_MOBILE_BOOTED then
     refreshPerfUi()
   end
 
-  function ANILLA_SYNC_SETTINGS(sx, sy, slop, inv, perf, rs, fc, fps, pt, cl, sh, mip, fl, td, gl, vm, drs, bm, lx, ly, nlos, ep, ew, ef, es, ewet, en, el, etm, evib, ewrefl, esky, ecld, estorm)
+  function ANILLA_SYNC_SETTINGS(sx, sy, slop, inv, perf, rs, fc, fps, pt, cl, sh, mip, fl, td, gl, vm, drs, bm, lx, ly, nlos, ep, ew, ef, es, ewet, en, el, etm, evib, ewrefl, esky, ecld, estorm, efoliage)
     ANILLA_CAM_SENS_X = tonumber(sx) or 1.0
     ANILLA_CAM_SENS_Y = tonumber(sy) or 1.0
     ANILLA_CAM_SLOP = tonumber(slop) or 16
@@ -2765,6 +2796,7 @@ if not ANILLA_MOBILE_BOOTED then
     if esky ~= nil then ANILLA_GFX_ENH_SKY = tonumber(esky) or 0.0 end
     if ecld ~= nil then ANILLA_GFX_ENH_CLOUDS = tonumber(ecld) or 0.0 end
     if estorm ~= nil then ANILLA_GFX_ENH_STORM = tonumber(estorm) or 0.0 end
+    if efoliage ~= nil then ANILLA_GFX_ENH_FOLIAGE = tonumber(efoliage) or 0.0 end
     refreshPerfUi()
     refreshCameraDialog()
     refreshGraphicsDialog()
@@ -4300,7 +4332,7 @@ if not ANILLA_MOBILE_BOOTED then
     end
 
     out[idx] = string.format(
-      "S|%.2f|%.2f|%d|%d|%d|%.2f|%.0f|%d|%.1f|%d|%d|%d|%d|%d|%d|%d|%d|%d|%.0f|%.0f|%d|%d|%.2f|%.2f|%.2f|%.2f|%.2f|%.2f|%.2f|%.2f|%.2f|%.2f|%.2f|%.2f",
+      "S|%.2f|%.2f|%d|%d|%d|%.2f|%.0f|%d|%.1f|%d|%d|%d|%d|%d|%d|%d|%d|%d|%.0f|%.0f|%d|%d|%.2f|%.2f|%.2f|%.2f|%.2f|%.2f|%.2f|%.2f|%.2f|%.2f|%.2f|%.2f|%.2f",
       tonumber(ANILLA_CAM_SENS_X) or 1.0,
       tonumber(ANILLA_CAM_SENS_Y) or 1.0,
       tonumber(ANILLA_CAM_SLOP) or 16,
@@ -4334,7 +4366,8 @@ if not ANILLA_MOBILE_BOOTED then
       tonumber(ANILLA_GFX_ENH_WATER_REFL) or 0.0,
       tonumber(ANILLA_GFX_ENH_SKY) or 0.0,
       tonumber(ANILLA_GFX_ENH_CLOUDS) or 0.0,
-      tonumber(ANILLA_GFX_ENH_STORM) or 0.0
+      tonumber(ANILLA_GFX_ENH_STORM) or 0.0,
+      tonumber(ANILLA_GFX_ENH_FOLIAGE) or 0.0
     )
     idx = idx + 1
 
@@ -4987,7 +5020,7 @@ pub(crate) fn drive_mobile_hud_in_dispatch(world: &mut World) {
             .map(|s| s.settings)
         {
             let sync_lua = format!(
-                "if ANILLA_SYNC_SETTINGS then ANILLA_SYNC_SETTINGS({:.2},{:.2},{:.0},{},{},{:.2},{:.0},{},{:.1},{},{},{},{},{},{},{},{},{},{:.0},{:.0},{},{},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2}) end",
+                "if ANILLA_SYNC_SETTINGS then ANILLA_SYNC_SETTINGS({:.2},{:.2},{:.0},{},{},{:.2},{:.0},{},{:.1},{},{},{},{},{},{},{},{},{},{:.0},{:.0},{},{},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2}) end",
                 settings.cam_sens_x,
                 settings.cam_sens_y,
                 settings.cam_slop_px,
@@ -5022,6 +5055,7 @@ pub(crate) fn drive_mobile_hud_in_dispatch(world: &mut World) {
                 settings.gfx_enh_sky,
                 settings.gfx_enh_clouds,
                 settings.gfx_enh_storm,
+                settings.gfx_enh_foliage,
             );
             let _ = crate::ui_script::safe_world::lend(world, |s| s.run(&sync_lua));
         }
@@ -5543,7 +5577,7 @@ fn apply_mobile_graphics_settings(world: &mut World, s: MobileSettings) {
         }
     }
     info!(
-        "mobile_hud: applied graphics settings scale={:.2} farclip={:.0} maxFPS={} particle={:.1} clutter={} shadow={} baseMip={} filter={} texMaxDim={} glow={} vsyncMode={} drs={} enhPreset={} water={:.2} waterRefl={:.2} fog={:.2} scatter={:.2} wet={:.2} night={:.2} lights={:.2} tonemap={:.2} vibrance={:.2} sky={:.2} clouds={:.2} storm={:.2}",
+        "mobile_hud: applied graphics settings scale={:.2} farclip={:.0} maxFPS={} particle={:.1} clutter={} shadow={} baseMip={} filter={} texMaxDim={} glow={} vsyncMode={} drs={} enhPreset={} water={:.2} waterRefl={:.2} fog={:.2} scatter={:.2} wet={:.2} night={:.2} lights={:.2} tonemap={:.2} vibrance={:.2} sky={:.2} clouds={:.2} storm={:.2} foliage={:.2}",
         s.gfx_render_scale,
         s.gfx_farclip,
         s.gfx_fps_cap,
@@ -5569,6 +5603,7 @@ fn apply_mobile_graphics_settings(world: &mut World, s: MobileSettings) {
         s.gfx_enh_sky,
         s.gfx_enh_clouds,
         s.gfx_enh_storm,
+        s.gfx_enh_foliage,
     );
 }
 
@@ -5868,6 +5903,7 @@ fn parse_poll_payload(
                         gfx_enh_sky: num().unwrap_or(cur.gfx_enh_sky),
                         gfx_enh_clouds: num().unwrap_or(cur.gfx_enh_clouds),
                         gfx_enh_storm: num().unwrap_or(cur.gfx_enh_storm),
+                        gfx_enh_foliage: num().unwrap_or(cur.gfx_enh_foliage),
                     }
                     .clamped();
                     if snap.settings_loaded && next != snap.settings {
