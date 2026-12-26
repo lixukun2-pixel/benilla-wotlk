@@ -344,17 +344,25 @@ function UI.CreateTab(parent, text, w, h, onClick)
   return tab
 end
 
--- 浅暖柔和羊皮纸渲染器（采用客户端内嵌 1024×768 原创暖黄淡纹手工羊皮纸贴图，明亮通透不盖字，仅 1 个 Quad）
+-- 统一羊皮纸渲染器（与巨龙任务面板 questbg-parchment 完全统一）：
+-- · 客户端已启用 DragonUI 时：直接复用巨龙任务面板同一张 questbg-parchment.blp（精准裁去四周黑底）；
+-- · 纯原生零插件模式下：自动回退至同色同质感的客户端内嵌 1024×768 暖焦糖羊皮纸 Interface\Anilla\ParchmentBg。
 local function applyAgedParchmentStyle(box)
-  -- 明亮暖蜂蜜羊皮黄兜底底色（无贴图环境下亦清晰可读）+ 温润古金棕边框
-  box:SetBackdropColor(0.95, 0.88, 0.69, 0.98)
-  box:SetBackdropBorderColor(0.56, 0.41, 0.21, 1)
+  -- 暖焦糖金兜底底色（与巨龙 questbg-parchment 均值一致）+ 温润古棕边框
+  box:SetBackdropColor(0.88, 0.68, 0.40, 0.98)
+  box:SetBackdropBorderColor(0.48, 0.33, 0.16, 1)
 
-  -- 单张高清原创羊皮纸底图（暖黄手工纸纤维 + 四角极淡藤蔓花纹与中央星盘暗纹，阅读区高明度绝不遮挡文字）
   local bg = box:CreateTexture(nil, "BACKGROUND")
   bg:SetPoint("TOPLEFT", box, "TOPLEFT", 3, -3)
   bg:SetPoint("BOTTOMRIGHT", box, "BOTTOMRIGHT", -3, 3)
-  bg:SetTexture("Interface\\Anilla\\ParchmentBg")
+  local useDuiParchment = _G.DragonUI and _G.DragonUI.WorldMap ~= nil
+  if useDuiParchment then
+    bg:SetTexture("Interface\\AddOns\\DragonUI\\Textures\\WorldMap\\questbg-parchment")
+    -- 精准裁去图集内 questbg-parchment 区域四周极细黑底（atlas 原框 0.000977..0.292969, 0.000977..0.398438）
+    bg:SetTexCoord(0.012, 0.281, 0.012, 0.386)
+  else
+    bg:SetTexture("Interface\\Anilla\\ParchmentBg")
+  end
   bg:SetVertexColor(1, 1, 1, 1)
   box.parchmentBg = bg
 end
@@ -1021,6 +1029,7 @@ local STOCK_MODAL_NAMES = {
   "WorldMapFrame", "MerchantFrame", "BankFrame", "GuildBankFrame",
   "GossipFrame", "QuestFrame", "InspectFrame", "DressUpFrame",
   "MacroFrame", "GameMenuFrame", "KeyBindingFrame",
+  "AnillaCameraSettingsFrame", "AnillaGraphicsSettingsFrame",
   "TaxiFrame", "TradeFrame", "ItemSocketingFrame", "WorldStateScoreFrame",
   "DragonUI_SpellbookFrame", "DragonUI_BagsterFrame1", "DragonUI_BagsterFrame2",
   "DragonUICollectionsFrame", "DragonUI_TalentFrame", "DragonUI_ProfessionsFrame",

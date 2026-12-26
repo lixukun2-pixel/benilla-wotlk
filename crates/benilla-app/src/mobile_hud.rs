@@ -996,27 +996,24 @@ if not ANILLA_MOBILE_BOOTED then
           BlackoutWorld:Hide()
         end
         if duiMap then
-          -- 巨龙 UI 大地图自带独立窗口尺寸与任务侧栏，严禁施加原生 1.30 缩放或强行覆盖其位置
-          if WorldMapFrame.GetScale and WorldMapFrame.SetScale
-            and (not InCombatLockdown or not InCombatLockdown())
-          then
-            local sc = WorldMapFrame:GetScale() or 1
-            if math.abs(sc - 1.0) > 0.01 then
-              WorldMapFrame:SetScale(1.0)
-            end
-          end
+          -- 巨龙 UI 现代大地图尺寸由 15_taxi_worldmap.lua 自适应安全等比放大，此处不再强锁 1.0 压小窗口
           return
         end
         if WORLDMAP_SETTINGS and WORLDMAP_WINDOWED_SIZE
           and WORLDMAP_SETTINGS.size == WORLDMAP_WINDOWED_SIZE
         then
-          -- 将 3.3.5a 官方窗口化大地图等比放大 30%（保持全部瓦片、任务点与点击坐标完全精准）
+          -- 纯原生窗口化大地图按屏幕安全高度自适应放大（默认约 1.50x，由 15_taxi_worldmap.lua 复核对齐）
+          local uiW = (UIParent and UIParent.GetWidth and UIParent:GetWidth()) or 1365
+          local uiH = (UIParent and UIParent.GetHeight and UIParent:GetHeight()) or 768
+          local mw = (WorldMapFrame.GetWidth and WorldMapFrame:GetWidth()) or 610
+          local mh = (WorldMapFrame.GetHeight and WorldMapFrame:GetHeight()) or 430
+          local sc = math.min(1.62, math.max(1.42, math.min((uiH - 94) / math.max(300, mh), (uiW - 76) / math.max(400, mw))))
           if WorldMapFrame.SetScale then
-            WorldMapFrame:SetScale(1.30)
+            WorldMapFrame:SetScale(sc)
           end
           if not WorldMapFrame:IsUserPlaced() then
             WorldMapFrame:ClearAllPoints()
-            WorldMapFrame:SetPoint("CENTER", UIParent, "CENTER", 0, 14)
+            WorldMapFrame:SetPoint("CENTER", UIParent, "CENTER", 0, 18)
           end
         end
       end)
@@ -1107,6 +1104,9 @@ if not ANILLA_MOBILE_BOOTED then
           GameMenuButtonPerfMonitor:SetText("性能监控：关")
         end
       end
+      if AnillaUI and AnillaUI.RefreshGameMenu then
+        pcall(AnillaUI.RefreshGameMenu)
+      end
     end)
   end
 
@@ -1178,12 +1178,16 @@ if not ANILLA_MOBILE_BOOTED then
       return AnillaCameraSettingsFrame
     end
     local fontPath, _, fontFlags = getHudFont()
+    local uiW = (UIParent and UIParent.GetWidth and UIParent:GetWidth()) or 1365
+    local uiH = (UIParent and UIParent.GetHeight and UIParent:GetHeight()) or 768
+    local W = math.min(820, math.max(600, uiW - 96))
+    local H = math.min(600, math.max(548, uiH - 56))
     local dlg = CreateFrame("Frame", "AnillaCameraSettingsFrame", UIParent)
     dlg:SetFrameStrata("DIALOG")
     dlg:SetFrameLevel(120)
-    dlg:SetWidth(396)
-    dlg:SetHeight(328)
-    dlg:SetPoint("CENTER", UIParent, "CENTER", 0, 12)
+    dlg:SetWidth(W)
+    dlg:SetHeight(H)
+    dlg:SetPoint("CENTER", UIParent, "CENTER", 0, 8)
     if dlg.EnableMouse then dlg:EnableMouse(true) end
     if dlg.SetBackdrop then
       pcall(function()
@@ -1193,77 +1197,95 @@ if not ANILLA_MOBILE_BOOTED then
           tile = true, tileSize = 32, edgeSize = 24,
           insets = { left = 8, right = 8, top = 8, bottom = 8 },
         })
-        dlg:SetBackdropColor(0.05, 0.05, 0.07, 0.95)
+        dlg:SetBackdropColor(0.08, 0.075, 0.07, 0.97)
       end)
     end
 
+    local closeBtn = CreateFrame("Button", "AnillaCamCloseBtn", dlg)
+    closeBtn:SetSize(44, 44)
+    closeBtn:SetPoint("TOPRIGHT", dlg, "TOPRIGHT", -12, -10)
+    closeBtn:SetNormalTexture("Interface\\Buttons\\UI-Panel-MinimizeButton-Up")
+    closeBtn:SetPushedTexture("Interface\\Buttons\\UI-Panel-MinimizeButton-Down")
+    closeBtn:SetHighlightTexture("Interface\\Buttons\\UI-Panel-MinimizeButton-Highlight", "ADD")
+    closeBtn:SetScript("OnClick", function() dlg:Hide() end)
+
     local title = dlg:CreateFontString(nil, "OVERLAY")
-    pcall(function() title:SetFont(fontPath, 15, fontFlags) end)
-    title:SetTextColor(1.0, 0.84, 0.24, 1.0)
-    title:SetPoint("TOP", dlg, "TOP", 0, -18)
+    pcall(function() title:SetFont(fontPath, 20, "OUTLINE") end)
+    title:SetTextColor(1.0, 0.84, 0.12, 1.0)
+    title:SetPoint("TOP", dlg, "TOP", 0, -20)
     title:SetText("视角与显示设置")
 
     local sub = dlg:CreateFontString(nil, "OVERLAY")
-    pcall(function() sub:SetFont(fontPath, 11, fontFlags) end)
-    sub:SetTextColor(0.78, 0.78, 0.80, 0.92)
-    sub:SetPoint("TOP", title, "BOTTOM", 0, -4)
-    sub:SetText("调整右侧滑屏转动视角的速度与防误触滑动距离")
+    pcall(function() sub:SetFont(fontPath, 14, fontFlags) end)
+    sub:SetTextColor(0.84, 0.82, 0.76, 0.95)
+    sub:SetPoint("TOP", title, "BOTTOM", 0, -6)
+    sub:SetText("调整右侧滑屏转动视角的速度、防误触触发距离与上下方向")
+
+    local function styleBigBtn(b, sz)
+      local fs = b.GetFontString and b:GetFontString()
+      if fs then
+        pcall(fs.SetFont, fs, fontPath, sz or 17, "OUTLINE")
+        fs:SetTextColor(1.0, 0.85, 0.14, 1.0)
+      end
+    end
 
     local function makeStepperRow(idPrefix, yOffset, label, minV, maxV, stepV, fmtFn, getFn, setFn)
       local lbl = dlg:CreateFontString(nil, "OVERLAY")
-      pcall(function() lbl:SetFont(fontPath, 12, fontFlags) end)
-      lbl:SetTextColor(0.96, 0.92, 0.80, 1.0)
-      lbl:SetPoint("TOPLEFT", dlg, "TOPLEFT", 24, yOffset)
+      pcall(function() lbl:SetFont(fontPath, 17, "OUTLINE") end)
+      lbl:SetTextColor(0.98, 0.94, 0.84, 1.0)
+      lbl:SetPoint("TOPLEFT", dlg, "TOPLEFT", 36, yOffset)
       lbl:SetText(label)
 
       local valFs = dlg:CreateFontString(nil, "OVERLAY")
-      pcall(function() valFs:SetFont(fontPath, 12, fontFlags) end)
-      valFs:SetTextColor(1.0, 0.86, 0.32, 1.0)
-      valFs:SetPoint("TOPRIGHT", dlg, "TOPRIGHT", -24, yOffset)
+      pcall(function() valFs:SetFont(fontPath, 18, "OUTLINE") end)
+      valFs:SetTextColor(1.0, 0.86, 0.24, 1.0)
+      valFs:SetPoint("TOPRIGHT", dlg, "TOPRIGHT", -36, yOffset)
 
       local minusBtn = CreateFrame("Button", idPrefix .. "MinusBtn", dlg, "UIPanelButtonTemplate")
-      minusBtn:SetWidth(36)
-      minusBtn:SetHeight(24)
-      minusBtn:SetPoint("TOPLEFT", dlg, "TOPLEFT", 24, yOffset - 20)
+      minusBtn:SetWidth(58)
+      minusBtn:SetHeight(44)
+      minusBtn:SetPoint("TOPLEFT", dlg, "TOPLEFT", 36, yOffset - 28)
       minusBtn:SetText("-")
+      styleBigBtn(minusBtn, 22)
 
       local plusBtn = CreateFrame("Button", idPrefix .. "PlusBtn", dlg, "UIPanelButtonTemplate")
-      plusBtn:SetWidth(36)
-      plusBtn:SetHeight(24)
-      plusBtn:SetPoint("TOPRIGHT", dlg, "TOPRIGHT", -24, yOffset - 20)
+      plusBtn:SetWidth(58)
+      plusBtn:SetHeight(44)
+      plusBtn:SetPoint("TOPRIGHT", dlg, "TOPRIGHT", -36, yOffset - 28)
       plusBtn:SetText("+")
+      styleBigBtn(plusBtn, 22)
 
       local track = CreateFrame("Button", idPrefix .. "TrackBtn", dlg)
-      track:SetHeight(16)
-      track:SetPoint("LEFT", minusBtn, "RIGHT", 10, 0)
-      track:SetPoint("RIGHT", plusBtn, "LEFT", -10, 0)
+      track:SetHeight(32)
+      track:SetPoint("LEFT", minusBtn, "RIGHT", 14, 0)
+      track:SetPoint("RIGHT", plusBtn, "LEFT", -14, 0)
       if track.SetBackdrop then
         pcall(function()
           track:SetBackdrop({
             bgFile = "Interface\\Tooltips\\UI-Tooltip-Background",
             edgeFile = "Interface\\Tooltips\\UI-Tooltip-Border",
-            tile = true, tileSize = 16, edgeSize = 8,
-            insets = { left = 2, right = 2, top = 2, bottom = 2 },
+            tile = true, tileSize = 16, edgeSize = 12,
+            insets = { left = 3, right = 3, top = 3, bottom = 3 },
           })
-          track:SetBackdropColor(0.05, 0.05, 0.07, 0.92)
-          track:SetBackdropBorderColor(0.75, 0.64, 0.39, 0.85)
+          track:SetBackdropColor(0.05, 0.05, 0.07, 0.95)
+          track:SetBackdropBorderColor(0.78, 0.66, 0.40, 0.95)
         end)
       end
 
       local fill = track:CreateTexture(nil, "ARTWORK")
       fill:SetTexture("Interface\\TargetingFrame\\UI-StatusBar")
-      fill:SetVertexColor(0.84, 0.68, 0.28, 0.94)
-      fill:SetPoint("TOPLEFT", track, "TOPLEFT", 3, -3)
-      fill:SetPoint("BOTTOMLEFT", track, "BOTTOMLEFT", 3, 3)
-      fill:SetWidth(40)
+      fill:SetVertexColor(0.88, 0.70, 0.26, 0.96)
+      fill:SetPoint("TOPLEFT", track, "TOPLEFT", 4, -4)
+      fill:SetPoint("BOTTOMLEFT", track, "BOTTOMLEFT", 4, 4)
+      fill:SetWidth(60)
 
       local function refresh(v)
         local c = clampNum(v, minV, maxV)
         valFs:SetText(fmtFn(c))
         local ratio = (c - minV) / math.max(0.0001, maxV - minV)
-        local tw = (track.GetWidth and track:GetWidth()) or 220
-        if tw < 40 then tw = 220 end
-        fill:SetWidth(math.max(4, (tw - 6) * ratio))
+        local tw = (track.GetWidth and track:GetWidth()) or (W - 216)
+        if tw < 80 then tw = W - 216 end
+        fill:SetWidth(math.max(6, (tw - 8) * ratio))
       end
 
       minusBtn:SetScript("OnClick", function()
@@ -1300,8 +1322,8 @@ if not ANILLA_MOBILE_BOOTED then
 
     camWidgets.sensX = makeStepperRow(
       "AnillaCamSensX",
-      -58,
-      "水平灵敏度（左右转向）",
+      -80,
+      "水平灵敏度（左右转向速度）",
       0.2, 3.0, 0.1,
       function(v) return string.format("%.1fx", v) end,
       function() return ANILLA_CAM_SENS_X end,
@@ -1309,8 +1331,8 @@ if not ANILLA_MOBILE_BOOTED then
     )
     camWidgets.sensY = makeStepperRow(
       "AnillaCamSensY",
-      -114,
-      "垂直灵敏度（上下俯仰）",
+      -170,
+      "垂直灵敏度（上下俯仰速度）",
       0.2, 3.0, 0.1,
       function(v) return string.format("%.1fx", v) end,
       function() return ANILLA_CAM_SENS_Y end,
@@ -1318,55 +1340,106 @@ if not ANILLA_MOBILE_BOOTED then
     )
     camWidgets.slop = makeStepperRow(
       "AnillaCamSlop",
-      -170,
-      "滑动触发距离（越小越灵敏，越大防误触）",
+      -260,
+      "滑动触发距离（越小越跟手，越大防误触）",
       4, 48, 2,
       function(v) return string.format("%d px", math.floor(v + 0.5)) end,
       function() return ANILLA_CAM_SLOP end,
       function(v) ANILLA_CAM_SLOP = math.floor(v + 0.5) end
     )
 
-    local invCheck = CreateFrame("CheckButton", "AnillaCamInvertCheck", dlg, "UICheckButtonTemplate")
-    invCheck:SetPoint("TOPLEFT", dlg, "TOPLEFT", 22, -222)
+    -- 整行大触控开关卡片（反转上下滑动方向）
+    local invRow = CreateFrame("Button", "AnillaCamInvertRow", dlg)
+    invRow:SetPoint("TOPLEFT", dlg, "TOPLEFT", 36, -356)
+    invRow:SetPoint("TOPRIGHT", dlg, "TOPRIGHT", -36, -356)
+    invRow:SetHeight(50)
+    if invRow.SetBackdrop then
+      pcall(function()
+        invRow:SetBackdrop({
+          bgFile = "Interface\\Tooltips\\UI-Tooltip-Background",
+          edgeFile = "Interface\\Tooltips\\UI-Tooltip-Border",
+          tile = true, tileSize = 16, edgeSize = 12,
+          insets = { left = 3, right = 3, top = 3, bottom = 3 },
+        })
+        invRow:SetBackdropColor(0.09, 0.085, 0.08, 0.95)
+        invRow:SetBackdropBorderColor(0.54, 0.48, 0.38, 0.95)
+      end)
+    end
+
+    local invCheck = CreateFrame("CheckButton", "AnillaCamInvertCheck", invRow, "UICheckButtonTemplate")
+    invCheck:SetSize(36, 36)
+    invCheck:SetPoint("LEFT", invRow, "LEFT", 12, 0)
     invCheck:SetChecked(ANILLA_CAM_INVERT and 1 or nil)
     invCheck:SetScript("OnClick", function(self)
       ANILLA_CAM_INVERT = self:GetChecked() and true or false
     end)
     local invText = _G["AnillaCamInvertCheckText"]
     if invText then
-      invText:SetText("反转上下滑动视角方向")
+      pcall(invText.SetFont, invText, fontPath, 16, "OUTLINE")
+      invText:SetTextColor(0.98, 0.94, 0.84, 1.0)
+      invText:SetText("  反转上下滑动视角方向")
     else
-      local fs = dlg:CreateFontString(nil, "OVERLAY")
-      pcall(function() fs:SetFont(fontPath, 12, fontFlags) end)
-      fs:SetTextColor(0.96, 0.92, 0.80, 1.0)
-      fs:SetPoint("LEFT", invCheck, "RIGHT", 4, 0)
+      local fs = invRow:CreateFontString(nil, "OVERLAY")
+      pcall(function() fs:SetFont(fontPath, 16, "OUTLINE") end)
+      fs:SetTextColor(0.98, 0.94, 0.84, 1.0)
+      fs:SetPoint("LEFT", invCheck, "RIGHT", 10, 0)
       fs:SetText("反转上下滑动视角方向")
     end
+    invRow:SetScript("OnClick", function()
+      ANILLA_CAM_INVERT = not ANILLA_CAM_INVERT
+      invCheck:SetChecked(ANILLA_CAM_INVERT and 1 or nil)
+    end)
     camWidgets.invert = invCheck
 
-    local losCheck = CreateFrame("CheckButton", "AnillaNameplateLosCheck", dlg, "UICheckButtonTemplate")
-    losCheck:SetPoint("TOPLEFT", dlg, "TOPLEFT", 22, -252)
+    -- 整行大触控开关卡片（姓名板防穿墙遮挡）
+    local losRow = CreateFrame("Button", "AnillaNameplateLosRow", dlg)
+    losRow:SetPoint("TOPLEFT", dlg, "TOPLEFT", 36, -420)
+    losRow:SetPoint("TOPRIGHT", dlg, "TOPRIGHT", -36, -420)
+    losRow:SetHeight(50)
+    if losRow.SetBackdrop then
+      pcall(function()
+        losRow:SetBackdrop({
+          bgFile = "Interface\\Tooltips\\UI-Tooltip-Background",
+          edgeFile = "Interface\\Tooltips\\UI-Tooltip-Border",
+          tile = true, tileSize = 16, edgeSize = 12,
+          insets = { left = 3, right = 3, top = 3, bottom = 3 },
+        })
+        losRow:SetBackdropColor(0.09, 0.085, 0.08, 0.95)
+        losRow:SetBackdropBorderColor(0.54, 0.48, 0.38, 0.95)
+      end)
+    end
+
+    local losCheck = CreateFrame("CheckButton", "AnillaNameplateLosCheck", losRow, "UICheckButtonTemplate")
+    losCheck:SetSize(36, 36)
+    losCheck:SetPoint("LEFT", losRow, "LEFT", 12, 0)
     losCheck:SetChecked((ANILLA_NAMEPLATE_LOS ~= false) and 1 or nil)
     losCheck:SetScript("OnClick", function(self)
       ANILLA_NAMEPLATE_LOS = self:GetChecked() and true or false
     end)
     local losText = _G["AnillaNameplateLosCheckText"]
     if losText then
-      losText:SetText("姓名板防穿墙遮挡（隐藏隔墙/隔山/隔房血条）")
+      pcall(losText.SetFont, losText, fontPath, 16, "OUTLINE")
+      losText:SetTextColor(0.98, 0.94, 0.84, 1.0)
+      losText:SetText("  姓名板防穿墙遮挡（隐藏隔墙/隔山/隔房血条）")
     else
-      local fs = dlg:CreateFontString(nil, "OVERLAY")
-      pcall(function() fs:SetFont(fontPath, 12, fontFlags) end)
-      fs:SetTextColor(0.96, 0.92, 0.80, 1.0)
-      fs:SetPoint("LEFT", losCheck, "RIGHT", 4, 0)
+      local fs = losRow:CreateFontString(nil, "OVERLAY")
+      pcall(function() fs:SetFont(fontPath, 16, "OUTLINE") end)
+      fs:SetTextColor(0.98, 0.94, 0.84, 1.0)
+      fs:SetPoint("LEFT", losCheck, "RIGHT", 10, 0)
       fs:SetText("姓名板防穿墙遮挡（隐藏隔墙/隔山/隔房血条）")
     end
+    losRow:SetScript("OnClick", function()
+      ANILLA_NAMEPLATE_LOS = not (ANILLA_NAMEPLATE_LOS ~= false)
+      losCheck:SetChecked((ANILLA_NAMEPLATE_LOS ~= false) and 1 or nil)
+    end)
     camWidgets.nameplateLos = losCheck
 
     local resetBtn = CreateFrame("Button", "AnillaCamResetBtn", dlg, "UIPanelButtonTemplate")
-    resetBtn:SetWidth(116)
-    resetBtn:SetHeight(26)
-    resetBtn:SetPoint("BOTTOMRIGHT", dlg, "BOTTOM", -10, 18)
-    resetBtn:SetText("恢复默认")
+    resetBtn:SetWidth(240)
+    resetBtn:SetHeight(48)
+    resetBtn:SetPoint("BOTTOMRIGHT", dlg, "BOTTOM", -16, 22)
+    resetBtn:SetText("恢 复 默 认")
+    styleBigBtn(resetBtn, 17)
     resetBtn:SetScript("OnClick", function()
       ANILLA_CAM_SENS_X = 1.0
       ANILLA_CAM_SENS_Y = 1.0
@@ -1377,14 +1450,16 @@ if not ANILLA_MOBILE_BOOTED then
     end)
 
     local doneBtn = CreateFrame("Button", "AnillaCamDoneBtn", dlg, "UIPanelButtonTemplate")
-    doneBtn:SetWidth(116)
-    doneBtn:SetHeight(26)
-    doneBtn:SetPoint("BOTTOMLEFT", dlg, "BOTTOM", 10, 18)
-    doneBtn:SetText("完成")
+    doneBtn:SetWidth(240)
+    doneBtn:SetHeight(48)
+    doneBtn:SetPoint("BOTTOMLEFT", dlg, "BOTTOM", 16, 22)
+    doneBtn:SetText("完 成")
+    styleBigBtn(doneBtn, 18)
     doneBtn:SetScript("OnClick", function()
       dlg:Hide()
     end)
 
+    if UISpecialFrames then table.insert(UISpecialFrames, "AnillaCameraSettingsFrame") end
     dlg:Hide()
     AnillaCameraSettingsFrame = dlg
     return dlg
@@ -1629,12 +1704,22 @@ if not ANILLA_MOBILE_BOOTED then
       return AnillaGraphicsSettingsFrame
     end
     local fontPath, _, fontFlags = getHudFont()
+    local uiW = (UIParent and UIParent.GetWidth and UIParent:GetWidth()) or 1365
+    local uiH = (UIParent and UIParent.GetHeight and UIParent:GetHeight()) or 768
+    local W = 1024
+    local H = 664
     local dlg = CreateFrame("Frame", "AnillaGraphicsSettingsFrame", UIParent)
     dlg:SetFrameStrata("DIALOG")
     dlg:SetFrameLevel(122)
-    dlg:SetWidth(640)
-    dlg:SetHeight(488)
-    dlg:SetPoint("CENTER", UIParent, "CENTER", 0, -4)
+    dlg:SetWidth(W)
+    dlg:SetHeight(H)
+    dlg:SetPoint("CENTER", UIParent, "CENTER", 0, 2)
+    if dlg.SetScale then
+      local fitScale = math.min(1.0, (uiH - 36) / H, (uiW - 48) / W)
+      if fitScale < 0.999 then
+        dlg:SetScale(math.max(0.72, fitScale))
+      end
+    end
     if dlg.EnableMouse then dlg:EnableMouse(true) end
     if dlg.SetBackdrop then
       pcall(function()
@@ -1653,7 +1738,15 @@ if not ANILLA_MOBILE_BOOTED then
     gfxWidgets.allSliderRows = {}
     gfxWidgets.chromeParts = {}
 
-    local function makePillBtn(name, parent, w, h, label, onClick)
+    local function styleGfxStdBtn(b, sz)
+      local fs = b.GetFontString and b:GetFontString()
+      if fs then
+        pcall(fs.SetFont, fs, fontPath, sz or 16, "OUTLINE")
+        fs:SetTextColor(1.0, 0.86, 0.22, 1.0)
+      end
+    end
+
+    local function makePillBtn(name, parent, w, h, label, onClick, fontSize)
       local b = CreateFrame("Button", name, parent)
       b:SetWidth(w)
       b:SetHeight(h)
@@ -1669,7 +1762,7 @@ if not ANILLA_MOBILE_BOOTED then
         end)
       end
       local fs = b:CreateFontString(nil, "OVERLAY")
-      pcall(function() fs:SetFont(fontPath, 12, fontFlags) end)
+      pcall(function() fs:SetFont(fontPath, fontSize or 15, fontFlags) end)
       fs:SetPoint("CENTER", b, "CENTER", 0, 0)
       fs:SetText(label)
       b.__labelFs = fs
@@ -1680,61 +1773,62 @@ if not ANILLA_MOBILE_BOOTED then
 
     -- 顶部标题栏 + 透视预览 + 关闭按钮
     local title = dlg:CreateFontString(nil, "OVERLAY")
-    pcall(function() title:SetFont(fontPath, 16, fontFlags) end)
+    pcall(function() title:SetFont(fontPath, 20, "OUTLINE") end)
     title:SetTextColor(1.0, 0.85, 0.30, 1.0)
-    title:SetPoint("TOP", dlg, "TOP", 0, -15)
+    title:SetPoint("TOP", dlg, "TOP", 0, -16)
     title:SetText("画质与性能")
     table.insert(gfxWidgets.chromeParts, title)
 
     local closeBtn = CreateFrame("Button", "AnillaGfxCloseBtn", dlg, "UIPanelButtonTemplate")
-    closeBtn:SetWidth(24)
-    closeBtn:SetHeight(24)
-    closeBtn:SetPoint("TOPRIGHT", dlg, "TOPRIGHT", -16, -12)
+    closeBtn:SetWidth(38)
+    closeBtn:SetHeight(38)
+    closeBtn:SetPoint("TOPRIGHT", dlg, "TOPRIGHT", -18, -12)
     closeBtn:SetText("×")
+    styleGfxStdBtn(closeBtn, 19)
     closeBtn:SetScript("OnClick", function()
       ANILLA_GFX_PEEK_LOCKED = false
       dlg:Hide()
     end)
 
-    local peekBtn = makePillBtn("AnillaGfxPeekBtn", dlg, 82, 24, "透视预览", function()
+    local peekBtn = makePillBtn("AnillaGfxPeekBtn", dlg, 118, 38, "透视预览", function()
       ANILLA_GFX_PEEK_LOCKED = not ANILLA_GFX_PEEK_LOCKED
       updateGfxPeekVisual(nil)
-    end)
-    peekBtn:SetPoint("RIGHT", closeBtn, "LEFT", -8, 0)
+    end, 15)
+    peekBtn:SetPoint("RIGHT", closeBtn, "LEFT", -10, 0)
     gfxWidgets.peekBtn = peekBtn
 
     -- 双页签栏（记住上次停留页签）
     local tabBar = CreateFrame("Frame", "AnillaGfxTabBar", dlg)
-    tabBar:SetWidth(600)
-    tabBar:SetHeight(30)
-    tabBar:SetPoint("TOP", dlg, "TOP", 0, -44)
+    tabBar:SetWidth(964)
+    tabBar:SetHeight(44)
+    tabBar:SetPoint("TOP", dlg, "TOP", 0, -56)
     table.insert(gfxWidgets.chromeParts, tabBar)
 
-    local tab1Btn = makePillBtn("AnillaGfxTab1Btn", tabBar, 296, 28, "画面增强", function()
+    local tab1Btn = makePillBtn("AnillaGfxTab1Btn", tabBar, 476, 40, "画面增强", function()
       ANILLA_GFX_ACTIVE_TAB = 1
       refreshGraphicsDialog()
-    end)
+    end, 16)
     tab1Btn:SetPoint("LEFT", tabBar, "LEFT", 0, 0)
     local tab1Line = tab1Btn:CreateTexture(nil, "OVERLAY")
     tab1Line:SetTexture("Interface\\TargetingFrame\\UI-StatusBar")
     tab1Line:SetVertexColor(1.0, 0.84, 0.28, 1.0)
-    tab1Line:SetHeight(2)
-    tab1Line:SetPoint("BOTTOMLEFT", tab1Btn, "BOTTOMLEFT", 4, 2)
-    tab1Line:SetPoint("BOTTOMRIGHT", tab1Btn, "BOTTOMRIGHT", -4, 2)
+    tab1Line:SetHeight(3)
+    tab1Line:SetPoint("BOTTOMLEFT", tab1Btn, "BOTTOMLEFT", 6, 2)
+    tab1Line:SetPoint("BOTTOMRIGHT", tab1Btn, "BOTTOMRIGHT", -6, 2)
     gfxWidgets.tab1Btn = tab1Btn
     gfxWidgets.tab1Underline = tab1Line
 
-    local tab2Btn = makePillBtn("AnillaGfxTab2Btn", tabBar, 296, 28, "性能与基础", function()
+    local tab2Btn = makePillBtn("AnillaGfxTab2Btn", tabBar, 476, 40, "性能与基础", function()
       ANILLA_GFX_ACTIVE_TAB = 2
       refreshGraphicsDialog()
-    end)
+    end, 16)
     tab2Btn:SetPoint("RIGHT", tabBar, "RIGHT", 0, 0)
     local tab2Line = tab2Btn:CreateTexture(nil, "OVERLAY")
     tab2Line:SetTexture("Interface\\TargetingFrame\\UI-StatusBar")
     tab2Line:SetVertexColor(1.0, 0.84, 0.28, 1.0)
-    tab2Line:SetHeight(2)
-    tab2Line:SetPoint("BOTTOMLEFT", tab2Btn, "BOTTOMLEFT", 4, 2)
-    tab2Line:SetPoint("BOTTOMRIGHT", tab2Btn, "BOTTOMRIGHT", -4, 2)
+    tab2Line:SetHeight(3)
+    tab2Line:SetPoint("BOTTOMLEFT", tab2Btn, "BOTTOMLEFT", 6, 2)
+    tab2Line:SetPoint("BOTTOMRIGHT", tab2Btn, "BOTTOMRIGHT", -6, 2)
     gfxWidgets.tab2Btn = tab2Btn
     gfxWidgets.tab2Underline = tab2Line
 
@@ -1742,55 +1836,55 @@ if not ANILLA_MOBILE_BOOTED then
     local function makeTouchSlider(parent, idPrefix, xOffset, yOffset, width, label, minV, maxV, stepV, fmtFn, getFn, setFn, onChanged)
       local row = CreateFrame("Frame", idPrefix .. "Row", parent)
       row:SetWidth(width)
-      row:SetHeight(52)
+      row:SetHeight(72)
       row:SetPoint("TOPLEFT", parent, "TOPLEFT", xOffset, yOffset)
       table.insert(gfxWidgets.allSliderRows, row)
 
       local lbl = row:CreateFontString(nil, "OVERLAY")
-      pcall(function() lbl:SetFont(fontPath, 12, fontFlags) end)
+      pcall(function() lbl:SetFont(fontPath, 15, fontFlags) end)
       lbl:SetTextColor(0.96, 0.93, 0.84, 1.0)
       lbl:SetPoint("TOPLEFT", row, "TOPLEFT", 2, 0)
       lbl:SetText(label)
 
       local valFs = row:CreateFontString(nil, "OVERLAY")
-      pcall(function() valFs:SetFont(fontPath, 12, fontFlags) end)
+      pcall(function() valFs:SetFont(fontPath, 15, fontFlags) end)
       valFs:SetTextColor(1.0, 0.85, 0.30, 1.0)
       valFs:SetPoint("TOPRIGHT", row, "TOPRIGHT", -2, 0)
 
       local refresh
 
-      local minusBtn = makePillBtn(idPrefix .. "MinusBtn", row, 24, 22, "-", function()
+      local minusBtn = makePillBtn(idPrefix .. "MinusBtn", row, 38, 34, "-", function()
         local raw = (tonumber(getFn()) or minV) - stepV
         local snapped = minV + math.floor((raw - minV) / stepV + 0.5) * stepV
         local nv = clampNum(snapped, minV, maxV)
         setFn(nv)
         if refresh then refresh(nv) end
         if onChanged then onChanged(nv) end
-      end)
-      minusBtn:SetPoint("TOPLEFT", row, "TOPLEFT", 0, -20)
+      end, 18)
+      minusBtn:SetPoint("TOPLEFT", row, "TOPLEFT", 0, -26)
 
-      local plusBtn = makePillBtn(idPrefix .. "PlusBtn", row, 24, 22, "+", function()
+      local plusBtn = makePillBtn(idPrefix .. "PlusBtn", row, 38, 34, "+", function()
         local raw = (tonumber(getFn()) or minV) + stepV
         local snapped = minV + math.floor((raw - minV) / stepV + 0.5) * stepV
         local nv = clampNum(snapped, minV, maxV)
         setFn(nv)
         if refresh then refresh(nv) end
         if onChanged then onChanged(nv) end
-      end)
-      plusBtn:SetPoint("TOPRIGHT", row, "TOPRIGHT", 0, -20)
+      end, 18)
+      plusBtn:SetPoint("TOPRIGHT", row, "TOPRIGHT", 0, -26)
 
-      local trackW = width - 60
+      local trackW = width - 92
       local trackBg = CreateFrame("Frame", idPrefix .. "TrackBg", row)
       trackBg:SetWidth(trackW)
-      trackBg:SetHeight(12)
-      trackBg:SetPoint("LEFT", minusBtn, "RIGHT", 6, 0)
+      trackBg:SetHeight(18)
+      trackBg:SetPoint("LEFT", minusBtn, "RIGHT", 8, 0)
       if trackBg.SetBackdrop then
         pcall(function()
           trackBg:SetBackdrop({
             bgFile = "Interface\\Tooltips\\UI-Tooltip-Background",
             edgeFile = "Interface\\Tooltips\\UI-Tooltip-Border",
-            tile = true, tileSize = 16, edgeSize = 8,
-            insets = { left = 2, right = 2, top = 2, bottom = 2 },
+            tile = true, tileSize = 16, edgeSize = 10,
+            insets = { left = 3, right = 3, top = 3, bottom = 3 },
           })
           trackBg:SetBackdropColor(0.05, 0.06, 0.09, 0.94)
           trackBg:SetBackdropBorderColor(0.55, 0.46, 0.30, 0.90)
@@ -1802,11 +1896,11 @@ if not ANILLA_MOBILE_BOOTED then
       fill:SetVertexColor(0.88, 0.70, 0.28, 0.96)
       fill:SetPoint("TOPLEFT", trackBg, "TOPLEFT", 3, -3)
       fill:SetPoint("BOTTOMLEFT", trackBg, "BOTTOMLEFT", 3, 3)
-      fill:SetWidth(2)
+      fill:SetWidth(3)
 
       local sld = CreateFrame("Slider", idPrefix .. "Slider", row)
       sld:SetWidth(trackW)
-      sld:SetHeight(24)
+      sld:SetHeight(36)
       sld:SetPoint("CENTER", trackBg, "CENTER", 0, 0)
       if sld.EnableMouse then sld:EnableMouse(true) end
       if sld.SetOrientation then sld:SetOrientation("HORIZONTAL") end
@@ -1818,8 +1912,8 @@ if not ANILLA_MOBILE_BOOTED then
       if sld.GetThumbTexture then
         local thumb = sld:GetThumbTexture()
         if thumb and thumb.SetWidth and thumb.SetHeight then
-          thumb:SetWidth(24)
-          thumb:SetHeight(24)
+          thumb:SetWidth(32)
+          thumb:SetHeight(32)
         end
       end
 
@@ -1827,12 +1921,12 @@ if not ANILLA_MOBILE_BOOTED then
         local c = clampNum(v, minV, maxV)
         valFs:SetText(fmtFn(c))
         local ratio = (c - minV) / math.max(0.0001, maxV - minV)
-        local innerW = math.max(4, trackW - 6)
+        local innerW = math.max(6, trackW - 6)
         if ratio <= 0.001 then
           fill:Hide()
         else
           fill:Show()
-          fill:SetWidth(math.max(3, innerW * ratio))
+          fill:SetWidth(math.max(4, innerW * ratio))
         end
       end
 
@@ -1868,9 +1962,9 @@ if not ANILLA_MOBILE_BOOTED then
 
     -- ===================== Tab 1：画面增强 =====================
     local tab1Pane = CreateFrame("Frame", "AnillaGfxTab1Pane", dlg)
-    tab1Pane:SetWidth(604)
-    tab1Pane:SetHeight(352)
-    tab1Pane:SetPoint("TOP", dlg, "TOP", 0, -82)
+    tab1Pane:SetWidth(964)
+    tab1Pane:SetHeight(484)
+    tab1Pane:SetPoint("TOP", dlg, "TOP", 0, -108)
     gfxWidgets.tab1Pane = tab1Pane
 
     local function applyEnhPreset(idx)
@@ -1890,59 +1984,59 @@ if not ANILLA_MOBILE_BOOTED then
     end
 
     local enhPresetBar = CreateFrame("Frame", "AnillaGfxEnhPresetBar", tab1Pane)
-    enhPresetBar:SetWidth(600)
-    enhPresetBar:SetHeight(30)
+    enhPresetBar:SetWidth(964)
+    enhPresetBar:SetHeight(40)
     enhPresetBar:SetPoint("TOP", tab1Pane, "TOP", 0, 0)
     table.insert(gfxWidgets.chromeParts, enhPresetBar)
 
     gfxWidgets.enhPresetBtns = {}
     local enhPresetDefs = {
       { idx = 0, name = "AnillaGfxEnhPreset0", label = "原版复古", x = 0 },
-      { idx = 1, name = "AnillaGfxEnhPreset1", label = "均衡增强", x = 132 },
-      { idx = 2, name = "AnillaGfxEnhPreset2", label = "电影光影", x = 264 },
+      { idx = 1, name = "AnillaGfxEnhPreset1", label = "均衡增强", x = 224 },
+      { idx = 2, name = "AnillaGfxEnhPreset2", label = "电影光影", x = 448 },
     }
     for _, p in ipairs(enhPresetDefs) do
-      local pb = makePillBtn(p.name, enhPresetBar, 122, 26, p.label, function()
+      local pb = makePillBtn(p.name, enhPresetBar, 210, 36, p.label, function()
         applyEnhPreset(p.idx)
-      end)
+      end, 15)
       pb:SetPoint("LEFT", enhPresetBar, "LEFT", p.x, 0)
       gfxWidgets.enhPresetBtns[p.idx] = pb
     end
 
     local badge = CreateFrame("Frame", "AnillaGfxEnhBadge", enhPresetBar)
-    badge:SetWidth(140)
-    badge:SetHeight(24)
+    badge:SetWidth(224)
+    badge:SetHeight(34)
     badge:SetPoint("RIGHT", enhPresetBar, "RIGHT", 0, 0)
     if badge.SetBackdrop then
       pcall(function()
         badge:SetBackdrop({
           bgFile = "Interface\\Tooltips\\UI-Tooltip-Background",
           edgeFile = "Interface\\Tooltips\\UI-Tooltip-Border",
-          tile = true, tileSize = 16, edgeSize = 8,
-          insets = { left = 2, right = 2, top = 2, bottom = 2 },
+          tile = true, tileSize = 16, edgeSize = 10,
+          insets = { left = 3, right = 3, top = 3, bottom = 3 },
         })
         badge:SetBackdropColor(0.28, 0.21, 0.08, 0.88)
         badge:SetBackdropBorderColor(0.92, 0.76, 0.34, 0.90)
       end)
     end
     local badgeFs = badge:CreateFontString(nil, "OVERLAY")
-    pcall(function() badgeFs:SetFont(fontPath, 11, fontFlags) end)
+    pcall(function() badgeFs:SetFont(fontPath, 14, fontFlags) end)
     badgeFs:SetTextColor(1.0, 0.90, 0.50, 1.0)
     badgeFs:SetPoint("CENTER", badge, "CENTER", 0, 0)
     gfxWidgets.enhBadgeFs = badgeFs
 
     -- 分组小标题：水体与大气 / 光影与色彩
     local leftHdr = tab1Pane:CreateFontString(nil, "OVERLAY")
-    pcall(function() leftHdr:SetFont(fontPath, 11, fontFlags) end)
+    pcall(function() leftHdr:SetFont(fontPath, 14, fontFlags) end)
     leftHdr:SetTextColor(0.86, 0.74, 0.42, 0.96)
-    leftHdr:SetPoint("TOPLEFT", tab1Pane, "TOPLEFT", 4, -38)
+    leftHdr:SetPoint("TOPLEFT", tab1Pane, "TOPLEFT", 2, -50)
     leftHdr:SetText("水体与大气")
     table.insert(gfxWidgets.chromeParts, leftHdr)
 
     local rightHdr = tab1Pane:CreateFontString(nil, "OVERLAY")
-    pcall(function() rightHdr:SetFont(fontPath, 11, fontFlags) end)
+    pcall(function() rightHdr:SetFont(fontPath, 14, fontFlags) end)
     rightHdr:SetTextColor(0.86, 0.74, 0.42, 0.96)
-    rightHdr:SetPoint("TOPLEFT", tab1Pane, "TOPLEFT", 316, -38)
+    rightHdr:SetPoint("TOPLEFT", tab1Pane, "TOPLEFT", 500, -50)
     rightHdr:SetText("光影与色彩")
     table.insert(gfxWidgets.chromeParts, rightHdr)
 
@@ -1968,35 +2062,35 @@ if not ANILLA_MOBILE_BOOTED then
     end
 
     gfxWidgets.enhWater = makeTouchSlider(
-      tab1Pane, "AnillaEnhWater", 2, -56, 288, "清澈活水增强",
+      tab1Pane, "AnillaEnhWater", 0, -74, 466, "清澈活水增强",
       0.0, 1.0, 0.05, fmtPct,
       function() return ANILLA_GFX_ENH_WATER end,
       function(v) ANILLA_GFX_ENH_WATER = snap05(v) end,
       onEnhSliderMoved
     )
     gfxWidgets.enhWaterRefl = makeTouchSlider(
-      tab1Pane, "AnillaEnhWaterRefl", 2, -112, 288, "水面写实倒影",
+      tab1Pane, "AnillaEnhWaterRefl", 0, -152, 466, "水面写实倒影",
       0.0, 1.0, 0.05, fmtPct,
       function() return ANILLA_GFX_ENH_WATER_REFL end,
       function(v) ANILLA_GFX_ENH_WATER_REFL = snap05(v) end,
       onEnhSliderMoved
     )
     gfxWidgets.enhFog = makeTouchSlider(
-      tab1Pane, "AnillaEnhFog", 2, -168, 288, "山谷高度雾",
+      tab1Pane, "AnillaEnhFog", 0, -230, 466, "山谷高度雾",
       0.0, 1.0, 0.05, fmtPct,
       function() return ANILLA_GFX_ENH_FOG end,
       function(v) ANILLA_GFX_ENH_FOG = snap05(v) end,
       onEnhSliderMoved
     )
     gfxWidgets.enhScatter = makeTouchSlider(
-      tab1Pane, "AnillaEnhScatter", 2, -224, 288, "天体散射光晕",
+      tab1Pane, "AnillaEnhScatter", 0, -308, 466, "天体散射光晕",
       0.0, 1.0, 0.05, fmtPct,
       function() return ANILLA_GFX_ENH_SCATTER end,
       function(v) ANILLA_GFX_ENH_SCATTER = snap05(v) end,
       onEnhSliderMoved
     )
     gfxWidgets.enhWet = makeTouchSlider(
-      tab1Pane, "AnillaEnhWet", 2, -280, 288, "雨天湿润反光",
+      tab1Pane, "AnillaEnhWet", 0, -386, 466, "雨天湿润反光",
       0.0, 1.0, 0.05, fmtPct,
       function() return ANILLA_GFX_ENH_WET end,
       function(v) ANILLA_GFX_ENH_WET = snap05(v) end,
@@ -2004,28 +2098,28 @@ if not ANILLA_MOBILE_BOOTED then
     )
 
     gfxWidgets.enhNight = makeTouchSlider(
-      tab1Pane, "AnillaEnhNight", 314, -56, 288, "深邃夜晚",
+      tab1Pane, "AnillaEnhNight", 498, -74, 466, "深邃夜晚",
       0.0, 1.0, 0.05, fmtPct,
       function() return ANILLA_GFX_ENH_NIGHT end,
       function(v) ANILLA_GFX_ENH_NIGHT = snap05(v) end,
       onEnhSliderMoved
     )
     gfxWidgets.enhLights = makeTouchSlider(
-      tab1Pane, "AnillaEnhLights", 314, -112, 288, "动态点光强度",
+      tab1Pane, "AnillaEnhLights", 498, -152, 466, "动态点光强度",
       0.0, 1.5, 0.05, fmtPct,
       function() return ANILLA_GFX_ENH_LIGHTS end,
       function(v) ANILLA_GFX_ENH_LIGHTS = snap05(v) end,
       onEnhSliderMoved
     )
     gfxWidgets.enhTonemap = makeTouchSlider(
-      tab1Pane, "AnillaEnhTonemap", 314, -168, 288, "电影色调 ACES",
+      tab1Pane, "AnillaEnhTonemap", 498, -230, 466, "电影色调 ACES",
       0.0, 1.0, 0.05, fmtPct,
       function() return ANILLA_GFX_ENH_TONEMAP end,
       function(v) ANILLA_GFX_ENH_TONEMAP = snap05(v) end,
       onEnhSliderMoved
     )
     gfxWidgets.enhVibrance = makeTouchSlider(
-      tab1Pane, "AnillaEnhVibrance", 314, -224, 288, "色彩鲜活度",
+      tab1Pane, "AnillaEnhVibrance", 498, -308, 466, "色彩鲜活度",
       0.0, 1.0, 0.05, fmtPct,
       function() return ANILLA_GFX_ENH_VIBRANCE end,
       function(v) ANILLA_GFX_ENH_VIBRANCE = snap05(v) end,
@@ -2033,9 +2127,9 @@ if not ANILLA_MOBILE_BOOTED then
     )
 
     local reflTip = CreateFrame("Frame", "AnillaEnhReflTip", tab1Pane)
-    reflTip:SetWidth(288)
-    reflTip:SetHeight(48)
-    reflTip:SetPoint("TOPLEFT", tab1Pane, "TOPLEFT", 314, -280)
+    reflTip:SetWidth(466)
+    reflTip:SetHeight(68)
+    reflTip:SetPoint("TOPLEFT", tab1Pane, "TOPLEFT", 498, -386)
     if reflTip.SetBackdrop then
       pcall(function()
         reflTip:SetBackdrop({
@@ -2049,10 +2143,10 @@ if not ANILLA_MOBILE_BOOTED then
       end)
     end
     local reflTipFs = reflTip:CreateFontString(nil, "OVERLAY")
-    pcall(function() reflTipFs:SetFont(fontPath, 10, fontFlags) end)
-    reflTipFs:SetTextColor(0.80, 0.78, 0.72, 0.92)
-    reflTipFs:SetPoint("TOPLEFT", reflTip, "TOPLEFT", 8, -7)
-    reflTipFs:SetPoint("BOTTOMRIGHT", reflTip, "BOTTOMRIGHT", -8, 6)
+    pcall(function() reflTipFs:SetFont(fontPath, 13, fontFlags) end)
+    reflTipFs:SetTextColor(0.84, 0.82, 0.76, 0.94)
+    reflTipFs:SetPoint("TOPLEFT", reflTip, "TOPLEFT", 12, -10)
+    reflTipFs:SetPoint("BOTTOMRIGHT", reflTip, "BOTTOMRIGHT", -12, 8)
     if reflTipFs.SetJustifyH then reflTipFs:SetJustifyH("LEFT") end
     if reflTipFs.SetJustifyV then reflTipFs:SetJustifyV("MIDDLE") end
     reflTipFs:SetText("写实倒影含对岸实体倒影、水下折射与石块入水软边；仅画面有水时启用，关则零开销。")
@@ -2060,9 +2154,9 @@ if not ANILLA_MOBILE_BOOTED then
 
     -- ===================== Tab 2：性能与基础 =====================
     local tab2Pane = CreateFrame("Frame", "AnillaGfxTab2Pane", dlg)
-    tab2Pane:SetWidth(604)
-    tab2Pane:SetHeight(352)
-    tab2Pane:SetPoint("TOP", dlg, "TOP", 0, -82)
+    tab2Pane:SetWidth(964)
+    tab2Pane:SetHeight(484)
+    tab2Pane:SetPoint("TOP", dlg, "TOP", 0, -108)
     gfxWidgets.tab2Pane = tab2Pane
 
     local function applyPerfPreset(rs, fc, fps, pt, cl, sh, mip, fl, td, gl, vm, drs)
@@ -2082,19 +2176,19 @@ if not ANILLA_MOBILE_BOOTED then
     end
 
     local perfPresetBar = CreateFrame("Frame", "AnillaGfxPerfPresetBar", tab2Pane)
-    perfPresetBar:SetWidth(600)
-    perfPresetBar:SetHeight(30)
+    perfPresetBar:SetWidth(964)
+    perfPresetBar:SetHeight(40)
     perfPresetBar:SetPoint("TOP", tab2Pane, "TOP", 0, 0)
     table.insert(gfxWidgets.chromeParts, perfPresetBar)
 
     gfxWidgets.perfPresetBtns = {}
     local perfDefs = {
       { idx = 0, name = "AnillaGfxPresetLow", label = "省电流畅", x = 0, fn = function() applyPerfPreset(0.60, 250, 45, 0.4, 0, 0, 1, 0, 512, false, 0, true) end },
-      { idx = 1, name = "AnillaGfxPresetMid", label = "均衡高帧", x = 204, fn = function() applyPerfPreset(0.75, 350, 60, 0.7, 0, 0, 0, 0, 512, false, 0, false) end },
-      { idx = 2, name = "AnillaGfxPresetHigh", label = "旗舰高清", x = 408, fn = function() applyPerfPreset(0.85, 500, 60, 1.0, 1, 0, 0, 2, 0, false, 1, false) end },
+      { idx = 1, name = "AnillaGfxPresetMid", label = "均衡高帧", x = 327, fn = function() applyPerfPreset(0.75, 350, 60, 0.7, 0, 0, 0, 0, 512, false, 0, false) end },
+      { idx = 2, name = "AnillaGfxPresetHigh", label = "旗舰高清", x = 654, fn = function() applyPerfPreset(0.85, 500, 60, 1.0, 1, 0, 0, 2, 0, false, 1, false) end },
     }
     for _, p in ipairs(perfDefs) do
-      local pb = makePillBtn(p.name, perfPresetBar, 192, 26, p.label, p.fn)
+      local pb = makePillBtn(p.name, perfPresetBar, 310, 36, p.label, p.fn, 15)
       pb:SetPoint("LEFT", perfPresetBar, "LEFT", p.x, 0)
       gfxWidgets.perfPresetBtns[p.idx] = pb
     end
@@ -2109,14 +2203,14 @@ if not ANILLA_MOBILE_BOOTED then
     end
 
     gfxWidgets.renderScale = makeTouchSlider(
-      tab2Pane, "AnillaGfxScale", 2, -42, 288, "3D 渲染分辨率",
+      tab2Pane, "AnillaGfxScale", 0, -58, 466, "3D 渲染分辨率",
       0.50, 1.00, 0.05, fmtPct,
       function() return ANILLA_GFX_RENDER_SCALE end,
       function(v) ANILLA_GFX_RENDER_SCALE = snap05(v) end,
       onPerfSliderMoved
     )
     gfxWidgets.farclip = makeTouchSlider(
-      tab2Pane, "AnillaGfxFarclip", 314, -42, 288, "视野距离",
+      tab2Pane, "AnillaGfxFarclip", 498, -58, 466, "视野距离",
       200, 800, 25,
       function(v) return string.format("%d 码", math.floor(v + 0.5)) end,
       function() return ANILLA_GFX_FARCLIP end,
@@ -2124,14 +2218,14 @@ if not ANILLA_MOBILE_BOOTED then
       onPerfSliderMoved
     )
     gfxWidgets.particle = makeTouchSlider(
-      tab2Pane, "AnillaGfxParticle", 2, -106, 288, "粒子特效密度",
+      tab2Pane, "AnillaGfxParticle", 0, -146, 466, "粒子特效密度",
       0.2, 1.0, 0.1, fmtPct,
       function() return ANILLA_GFX_PARTICLE end,
       function(v) ANILLA_GFX_PARTICLE = math.floor(v * 10 + 0.5) / 10 end,
       onPerfSliderMoved
     )
     gfxWidgets.fpsSlider = makeTouchSlider(
-      tab2Pane, "AnillaGfxFps", 314, -106, 288, "帧率上限",
+      tab2Pane, "AnillaGfxFps", 498, -146, 466, "帧率上限",
       0, 3, 1,
       function(v)
         local cap = idxToFpsCap(v)
@@ -2145,10 +2239,10 @@ if not ANILLA_MOBILE_BOOTED then
     -- 2×4 双行触屏开关格（每格上行柔和标题、下行亮金当前值）
     local function makeTileToggle(name, col, row, titleText, onClick)
       local btn = CreateFrame("Button", name, tab2Pane)
-      btn:SetWidth(143)
-      btn:SetHeight(46)
-      local x = 2 + (col - 1) * 152
-      local y = -180 - (row - 1) * 56
+      btn:SetWidth(230)
+      btn:SetHeight(74)
+      local x = 1 + (col - 1) * 244
+      local y = -250 - (row - 1) * 90
       btn:SetPoint("TOPLEFT", tab2Pane, "TOPLEFT", x, y)
       if btn.EnableMouse then btn:EnableMouse(true) end
       if btn.SetBackdrop then
@@ -2164,14 +2258,14 @@ if not ANILLA_MOBILE_BOOTED then
         end)
       end
       local topFs = btn:CreateFontString(nil, "OVERLAY")
-      pcall(function() topFs:SetFont(fontPath, 11, fontFlags) end)
-      topFs:SetTextColor(0.76, 0.76, 0.78, 0.92)
-      topFs:SetPoint("TOP", btn, "TOP", 0, -7)
+      pcall(function() topFs:SetFont(fontPath, 14, fontFlags) end)
+      topFs:SetTextColor(0.78, 0.78, 0.80, 0.94)
+      topFs:SetPoint("TOP", btn, "TOP", 0, -11)
       topFs:SetText(titleText)
 
       local valFs = btn:CreateFontString(nil, "OVERLAY")
-      pcall(function() valFs:SetFont(fontPath, 12, fontFlags) end)
-      valFs:SetPoint("BOTTOM", btn, "BOTTOM", 0, 7)
+      pcall(function() valFs:SetFont(fontPath, 16, fontFlags) end)
+      valFs:SetPoint("BOTTOM", btn, "BOTTOM", 0, 11)
 
       btn:SetScript("OnClick", function()
         onClick()
@@ -2224,26 +2318,28 @@ if not ANILLA_MOBILE_BOOTED then
 
     -- 底部操作栏（左侧说明 + 右侧「只重置当前页」与「完成」）
     local hintFs = dlg:CreateFontString(nil, "OVERLAY")
-    pcall(function() hintFs:SetFont(fontPath, 11, fontFlags) end)
-    hintFs:SetPoint("BOTTOMLEFT", dlg, "BOTTOMLEFT", 22, 20)
+    pcall(function() hintFs:SetFont(fontPath, 14, fontFlags) end)
+    hintFs:SetPoint("BOTTOMLEFT", dlg, "BOTTOMLEFT", 30, 26)
     gfxWidgets.hintFs = hintFs
     table.insert(gfxWidgets.chromeParts, hintFs)
 
     local doneBtn = CreateFrame("Button", "AnillaGfxDoneBtn", dlg, "UIPanelButtonTemplate")
-    doneBtn:SetWidth(94)
-    doneBtn:SetHeight(26)
-    doneBtn:SetPoint("BOTTOMRIGHT", dlg, "BOTTOMRIGHT", -18, 14)
-    doneBtn:SetText("完成")
+    doneBtn:SetWidth(140)
+    doneBtn:SetHeight(42)
+    doneBtn:SetPoint("BOTTOMRIGHT", dlg, "BOTTOMRIGHT", -30, 16)
+    doneBtn:SetText("完 成")
+    styleGfxStdBtn(doneBtn, 16)
     doneBtn:SetScript("OnClick", function()
       ANILLA_GFX_PEEK_LOCKED = false
       dlg:Hide()
     end)
 
     local resetBtn = CreateFrame("Button", "AnillaGfxResetBtn", dlg, "UIPanelButtonTemplate")
-    resetBtn:SetWidth(112)
-    resetBtn:SetHeight(26)
-    resetBtn:SetPoint("RIGHT", doneBtn, "LEFT", -10, 0)
+    resetBtn:SetWidth(176)
+    resetBtn:SetHeight(42)
+    resetBtn:SetPoint("RIGHT", doneBtn, "LEFT", -14, 0)
     resetBtn:SetText("重置画面增强")
+    styleGfxStdBtn(resetBtn, 15)
     resetBtn:SetScript("OnClick", function()
       if tonumber(ANILLA_GFX_ACTIVE_TAB) == 2 then
         applyPerfPreset(0.75, 350, 60, 0.7, 0, 0, 0, 0, 512, false, 0, false)
@@ -2259,9 +2355,37 @@ if not ANILLA_MOBILE_BOOTED then
     end)
 
     refreshGraphicsDialog()
+    if UISpecialFrames then table.insert(UISpecialFrames, "AnillaGraphicsSettingsFrame") end
     dlg:Hide()
     AnillaGraphicsSettingsFrame = dlg
     return dlg
+  end
+
+  function ANILLA_OPEN_CAMERA_SETTINGS()
+    pcall(function()
+      if AnillaGraphicsSettingsFrame then AnillaGraphicsSettingsFrame:Hide() end
+      local dlg = ensureCameraSettingsDialog()
+      if dlg then
+        refreshCameraDialog()
+        dlg:Show()
+      end
+    end)
+  end
+
+  function ANILLA_OPEN_GRAPHICS_SETTINGS()
+    pcall(function()
+      if AnillaCameraSettingsFrame then AnillaCameraSettingsFrame:Hide() end
+      local dlg = ensureGraphicsSettingsDialog()
+      if dlg then
+        refreshGraphicsDialog()
+        dlg:Show()
+      end
+    end)
+  end
+
+  function ANILLA_TOGGLE_PERF_MONITOR()
+    ANILLA_PERF_ENABLED = not ANILLA_PERF_ENABLED
+    refreshPerfUi()
   end
 
   function ANILLA_SYNC_SETTINGS(sx, sy, slop, inv, perf, rs, fc, fps, pt, cl, sh, mip, fl, td, gl, vm, drs, bm, lx, ly, nlos, ep, ew, ef, es, ewet, en, el, etm, evib, ewrefl)
@@ -3430,7 +3554,9 @@ if not ANILLA_MOBILE_BOOTED then
           ToggleLFGParentFrame()
         end
       elseif idx == 9 then
-        if ToggleGameMenu then
+        if AnillaUI and AnillaUI.ToggleGameMenu then
+          AnillaUI.ToggleGameMenu()
+        elseif ToggleGameMenu then
           ToggleGameMenu()
         elseif ToggleFrame and GameMenuFrame then
           ToggleFrame(GameMenuFrame)

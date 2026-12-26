@@ -450,8 +450,8 @@ local function refreshMacro()
   end
 
   local sc = macf.gridScroll.content
-  local aw = (macf.gridScroll:GetWidth() or 380) - 12
-  local cell, gap = 56, 6
+  local aw = (macf.gridScroll:GetWidth() or 420) - 12
+  local cell, gap = 66, 8
   local cols = math.max(5, math.floor((aw + gap) / (cell + gap)))
   for k = 1, count do
     local idx = base + k
@@ -460,8 +460,8 @@ local function refreshMacro()
     if not btn then
       btn = UI.CreateItemSlot(sc, cell)
       local nm = btn:CreateFontString(nil, "OVERLAY")
-      UI.SetFont(nm, 10, "OUTLINE"); nm:SetTextColor(1, 1, 1)
-      nm:SetPoint("BOTTOM", btn, "BOTTOM", 0, 2); nm:SetWidth(cell - 4)
+      UI.SetFont(nm, 12, "OUTLINE"); nm:SetTextColor(1, 0.98, 0.90)
+      nm:SetPoint("BOTTOM", btn, "BOTTOM", 0, 3); nm:SetWidth(cell - 4)
       btn.nameLbl = nm
       macf.gridPool[k] = btn
     end
@@ -480,6 +480,18 @@ local function refreshMacro()
       btn:SetBorderColor(0.45, 0.40, 0.34, 1, 2)
     end
     btn:SetScript("OnClick", function() macState.selIdx = idx; refreshMacro() end)
+    btn:SetScript("OnDragStart", function()
+      if InCombatLockdown and InCombatLockdown() then UI.Toast("战斗中无法修改动作条", 1, 0.35, 0.25); return end
+      if PickupMacro then
+        macState.selIdx = idx
+        pcall(PickupMacro, idx)
+        if UI.BeginSpellDragHide then
+          pcall(UI.BeginSpellDragHide, name or ("宏 #" .. idx))
+        else
+          macf:Hide()
+        end
+      end
+    end)
     btn:Show()
   end
   for k = count + 1, #macf.gridPool do macf.gridPool[k]:Hide() end
@@ -558,17 +570,17 @@ end
 
 local function ensureMacroFrame()
   if macf then return macf end
-  local W, H = UI.SafeSize(1140, 666)
+  local W, H = UI.SafeSize(1260, 700)
   local f = CreateFrame("Frame", "AnillaMacroFrame", UIParent)
   f:SetSize(W, H)
-  f:SetPoint("CENTER", UIParent, "CENTER", 0, 10)
+  f:SetPoint("CENTER", UIParent, "CENTER", 0, 4)
   UI.ApplyWindowStyle(f, {
     title = "宏命令编辑器",
     portraitTex = "Interface\\Icons\\INV_Misc_Book_06",
     onClose = function(self) self:Hide() end,
   })
 
-  local bNew = UI.CreateButton(f.header, "新建宏", 104, 34, function()
+  local bNew = UI.CreateButton(f.header, "新 建 宏", 124, 38, function()
     if InCombatLockdown and InCombatLockdown() then UI.Toast("战斗中无法新建宏", 1, 0.35, 0.25); return end
     if CreateMacro then
       local ok, idx = pcall(CreateMacro, "新宏", 1, "#showtooltip\n/cast ", macState.perChar and 1 or nil)
@@ -580,47 +592,49 @@ local function ensureMacroFrame()
         UI.Toast("宏数量已达上限或创建失败", 1.0, 0.45, 0.30)
       end
     end
-  end, { fontSize = 14 })
-  bNew:SetPoint("RIGHT", f.closeBtn, "LEFT", -10, 0)
+  end, { fontSize = 16 })
+  bNew:SetPoint("RIGHT", f.closeBtn, "LEFT", -12, 0)
 
-  local leftW = math.floor((W - 34) * 0.38)
-  local rightW = W - 34 - leftW
+  local leftW = math.floor((W - 36) * 0.38)
+  local rightW = W - 36 - leftW
 
-  f.tabGlobal = UI.CreateTab(f, "通用宏", math.floor((leftW - 6) / 2), 34, function() macState.perChar = false; refreshMacro() end)
+  f.tabGlobal = UI.CreateTab(f, "通用宏", math.floor((leftW - 6) / 2), 40, function() macState.perChar = false; refreshMacro() end)
   f.tabGlobal:SetPoint("TOPLEFT", f, "TOPLEFT", 12, -66)
-  f.tabChar = UI.CreateTab(f, "角色宏", math.floor((leftW - 6) / 2), 34, function() macState.perChar = true; refreshMacro() end)
+  UI.SetFont(f.tabGlobal.label, 15, "OUTLINE")
+  f.tabChar = UI.CreateTab(f, "角色宏", math.floor((leftW - 6) / 2), 40, function() macState.perChar = true; refreshMacro() end)
   f.tabChar:SetPoint("LEFT", f.tabGlobal, "RIGHT", 6, 0)
+  UI.SetFont(f.tabChar.label, 15, "OUTLINE")
 
   local lBox = UI.CreateInsetBox(f, false)
-  lBox:SetPoint("TOPLEFT", f, "TOPLEFT", 12, -102)
+  lBox:SetPoint("TOPLEFT", f, "TOPLEFT", 12, -108)
   lBox:SetPoint("BOTTOMLEFT", f, "BOTTOMLEFT", 12, 14)
   lBox:SetWidth(leftW)
-  f.gridScroll = UI.CreateScrollBox(lBox, leftW - 14, H - 130)
+  f.gridScroll = UI.CreateScrollBox(lBox, leftW - 14, H - 136)
   f.gridScroll:SetPoint("TOPLEFT", lBox, "TOPLEFT", 7, -7)
   f.gridScroll:SetPoint("BOTTOMRIGHT", lBox, "BOTTOMRIGHT", -7, 7)
   f.gridPool = {}
 
-  -- 右栏：编辑区全部置于上半屏防安卓软键盘遮挡！
+  -- 右栏：大幅放大所有输入框、图标与按钮，编辑区置于上半屏防软键盘遮挡！
   local rBox = UI.CreateInsetBox(f, false)
-  rBox:SetPoint("TOPLEFT", lBox, "TOPRIGHT", 10, 36)
+  rBox:SetPoint("TOPLEFT", lBox, "TOPRIGHT", 12, 42)
   rBox:SetPoint("BOTTOMRIGHT", f, "BOTTOMRIGHT", -12, 14)
 
-  f.iconBtn = UI.CreateItemSlot(rBox, 52)
-  f.iconBtn:SetPoint("TOPLEFT", rBox, "TOPLEFT", 12, -12)
+  f.iconBtn = UI.CreateItemSlot(rBox, 64)
+  f.iconBtn:SetPoint("TOPLEFT", rBox, "TOPLEFT", 14, -14)
   f.iconBtn:SetScript("OnClick", openMacroIconPicker)
 
   local nb = CreateFrame("EditBox", "AnillaMacroNameBox", rBox)
-  nb:SetSize(rightW - 266, 36)
-  nb:SetPoint("LEFT", f.iconBtn, "RIGHT", 10, 0)
+  nb:SetSize(math.max(200, rightW - 324), 44)
+  nb:SetPoint("LEFT", f.iconBtn, "RIGHT", 12, 0)
   nb:SetAutoFocus(false); nb:SetMaxLetters(16)
   nb:SetBackdrop(UI.BACKDROP_INSET)
   nb:SetBackdropColor(0.05, 0.045, 0.04, 0.96)
-  nb:SetTextInsets(8, 8, 0, 0)
-  UI.SetFont(nb, 15, ""); nb:SetTextColor(1, 1, 1)
+  nb:SetTextInsets(10, 10, 0, 0)
+  UI.SetFont(nb, 17, ""); nb:SetTextColor(1, 1, 1)
   nb:SetScript("OnEscapePressed", function(self) self:ClearFocus() end)
   f.nameBox = nb
 
-  f.btnSave = UI.CreateButton(rBox, "保 存", 86, 36, function()
+  f.btnSave = UI.CreateButton(rBox, "保 存", 104, 44, function()
     if not macState.selIdx or (InCombatLockdown and InCombatLockdown()) then return end
     nb:ClearFocus(); f.bodyBox:ClearFocus()
     if EditMacro then
@@ -628,27 +642,27 @@ local function ensureMacroFrame()
       UI.Toast("宏已保存！", 0.35, 1.0, 0.35)
       refreshMacro()
     end
-  end, { fontSize = 14 })
-  f.btnSave:SetPoint("LEFT", nb, "RIGHT", 8, 0)
+  end, { fontSize = 16 })
+  f.btnSave:SetPoint("LEFT", nb, "RIGHT", 10, 0)
 
-  f.btnDel = UI.CreateButton(rBox, "删 除", 78, 36, function()
+  f.btnDel = UI.CreateButton(rBox, "删 除", 96, 44, function()
     if not macState.selIdx then return end
     local mName = GetMacroInfo and GetMacroInfo(macState.selIdx) or "宏"
     if StaticPopup_Show then StaticPopup_Show("ANILLA_CONFIRM_DEL_MACRO", mName, nil, macState.selIdx) end
-  end, { fontSize = 14, danger = true })
-  f.btnDel:SetPoint("LEFT", f.btnSave, "RIGHT", 6, 0)
+  end, { fontSize = 16, danger = true })
+  f.btnDel:SetPoint("LEFT", f.btnSave, "RIGHT", 8, 0)
 
-  -- 多行宏正文输入框（置顶上半区）
+  -- 多行宏正文输入框（置顶上半区，大字体清晰可读）
   local bFrame = UI.CreateInsetBox(rBox, false)
-  bFrame:SetPoint("TOPLEFT", rBox, "TOPLEFT", 12, -74)
-  bFrame:SetPoint("TOPRIGHT", rBox, "TOPRIGHT", -12, -74)
-  bFrame:SetHeight(230)
+  bFrame:SetPoint("TOPLEFT", rBox, "TOPLEFT", 14, -88)
+  bFrame:SetPoint("TOPRIGHT", rBox, "TOPRIGHT", -14, -88)
+  bFrame:SetHeight(236)
 
   local bodyEb = CreateFrame("EditBox", "AnillaMacroBodyBox", bFrame)
   bodyEb:SetMultiLine(true); bodyEb:SetAutoFocus(false); bodyEb:SetMaxLetters(255)
-  bodyEb:SetPoint("TOPLEFT", bFrame, "TOPLEFT", 10, -10)
-  bodyEb:SetPoint("BOTTOMRIGHT", bFrame, "BOTTOMRIGHT", -10, 26)
-  UI.SetFont(bodyEb, 15, ""); bodyEb:SetTextColor(1, 0.96, 0.86)
+  bodyEb:SetPoint("TOPLEFT", bFrame, "TOPLEFT", 12, -10)
+  bodyEb:SetPoint("BOTTOMRIGHT", bFrame, "BOTTOMRIGHT", -12, 28)
+  UI.SetFont(bodyEb, 17, ""); bodyEb:SetTextColor(1, 0.96, 0.86)
   bodyEb:SetScript("OnEscapePressed", function(self) self:ClearFocus() end)
   bodyEb:SetScript("OnTextChanged", function(self)
     f.lenText:SetText(tostring(#(self:GetText() or "")) .. " / 255")
@@ -656,39 +670,52 @@ local function ensureMacroFrame()
   f.bodyBox = bodyEb
 
   f.lenText = bFrame:CreateFontString(nil, "OVERLAY")
-  UI.SetFont(f.lenText, 12, ""); f.lenText:SetTextColor(0.74, 0.70, 0.62)
-  f.lenText:SetPoint("BOTTOMRIGHT", bFrame, "BOTTOMRIGHT", -10, 6)
+  UI.SetFont(f.lenText, 14, ""); f.lenText:SetTextColor(0.76, 0.72, 0.64)
+  f.lenText:SetPoint("BOTTOMRIGHT", bFrame, "BOTTOMRIGHT", -12, 6)
 
-  -- 常用宏语句一键插入胶囊
+  -- 常用宏语句一键插入（2行×3列大按钮 + 16pt 清晰中英标注，彻底消除小号英文糊字）
   local snips = {
-    { "#showtooltip", "#showtooltip\n" },
-    { "/cast ", "/cast " },
-    { "/use ", "/use " },
-    { "/target ", "/target " },
-    { "[@focus]", "[@focus] " },
-    { "/stopcasting", "/stopcasting\n" },
+    { "显示图标 #showtooltip", "#showtooltip\n" },
+    { "施放技能 /cast",        "/cast " },
+    { "使用物品 /use",         "/use " },
+    { "切换目标 /target",      "/target " },
+    { "焦点目标 [@focus]",     "[@focus] " },
+    { "停止施法 /stopcasting", "/stopcasting\n" },
   }
-  local sw = math.floor((rightW - 24 - 5 * 6) / 6)
+  local gapX, gapY = 10, 10
+  local sw = math.floor((rightW - 28 - gapX * 2) / 3)
   for i, sn in ipairs(snips) do
-    local sb = UI.CreateButton(rBox, sn[1], sw, 36, function()
+    local col = (i - 1) % 3
+    local row = math.floor((i - 1) / 3)
+    local sb = UI.CreateButton(rBox, sn[1], sw, 44, function()
       bodyEb:Insert(sn[2])
-    end, { fontSize = 12 })
-    sb:SetPoint("TOPLEFT", bFrame, "BOTTOMLEFT", (i - 1) * (sw + 6), -12)
+    end, { fontSize = 16 })
+    sb:SetPoint("TOPLEFT", bFrame, "BOTTOMLEFT", col * (sw + gapX), -14 - row * (44 + gapY))
   end
 
   local hint = rBox:CreateFontString(nil, "OVERLAY")
-  UI.SetFont(hint, 13, ""); hint:SetTextColor(0.76, 0.72, 0.62)
-  hint:SetPoint("BOTTOM", rBox, "BOTTOM", 0, 74)
-  hint:SetText("提示：点击左侧宏图标可更换图标；点击下方按钮抓起宏后面板自动收起，落槽后自动恢复")
+  UI.SetFont(hint, 14, ""); hint:SetTextColor(0.80, 0.76, 0.66)
+  hint:SetPoint("BOTTOM", rBox, "BOTTOM", 0, 82)
+  hint:SetText("提示：点左上图标可换图；点下方「放入技能栏」会自动收起面板，落槽后自动恢复")
 
-  f.btnPutBar = UI.CreateButton(rBox, "放 入 技 能 栏", math.min(340, rightW - 40), 48, function()
+  f.btnPutBar = UI.CreateButton(rBox, "放 入 技 能 栏", math.min(400, rightW - 40), 52, function()
     if not macState.selIdx then return end
     if InCombatLockdown and InCombatLockdown() then UI.Toast("战斗中无法修改动作条", 1, 0.35, 0.25); return end
+    nb:ClearFocus(); bodyEb:ClearFocus()
+    local mName = (GetMacroInfo and GetMacroInfo(macState.selIdx)) or ("宏 #" .. tostring(macState.selIdx))
     if PickupMacro then
-      pcall(PickupMacro, macState.selIdx)
+      local ok = pcall(PickupMacro, macState.selIdx)
+      if ok then
+        -- 立即主动触发拖放收起（不再被动依赖引擎是否发射 CURSOR_UPDATE），放好或取消后自动恢复宏面板
+        if UI.BeginSpellDragHide then
+          pcall(UI.BeginSpellDragHide, mName)
+        else
+          f:Hide()
+        end
+      end
     end
-  end, { fontSize = 16 })
-  f.btnPutBar:SetPoint("BOTTOM", rBox, "BOTTOM", 0, 16)
+  end, { fontSize = 18 })
+  f.btnPutBar:SetPoint("BOTTOM", rBox, "BOTTOM", 0, 18)
 
   f:Hide()
   UI.RegisterModal(f, { exclusive = true, combatClose = true })
@@ -707,7 +734,218 @@ function UI.ToggleMacros()
   end
 end
 
-_G.ShowMacroFrame = function() UI.ToggleMacros() end
+local function installMacroOverrides()
+  _G.ShowMacroFrame = function() UI.ToggleMacros() end
+  if MacroFrame and MacroFrame.HookScript and not MacroFrame.__anillaMacroRedirect then
+    MacroFrame.__anillaMacroRedirect = true
+    MacroFrame:HookScript("OnShow", function(self)
+      self:Hide()
+      UI.ToggleMacros()
+    end)
+  end
+end
+installMacroOverrides()
+
+--------------------------------------------------------------------------------
+-- PART B2: 手游化 ESC 系统菜单（AnillaGameMenuFrame，双栏大触控网格取代原版窄长菜单）
+--------------------------------------------------------------------------------
+local gmFrame = nil
+
+local function refreshGameMenuState()
+  if not gmFrame then return end
+  if gmFrame.btnPerf then
+    gmFrame.btnPerf:SetText(ANILLA_PERF_ENABLED and "性能监控：开" or "性能监控：关")
+  end
+  if gmFrame.btnDui then
+    if _G.DragonUI and _G.DragonUI.ToggleOptionsUI then
+      gmFrame.btnDui:Show()
+    else
+      gmFrame.btnDui:Hide()
+    end
+  end
+end
+UI.RefreshGameMenu = refreshGameMenuState
+
+local function ensureGameMenuFrame()
+  if gmFrame then
+    refreshGameMenuState()
+    return gmFrame
+  end
+  local W, H = UI.SafeSize(840, 560)
+  local f = CreateFrame("Frame", "AnillaGameMenuFrame", UIParent)
+  f:SetSize(W, H)
+  f:SetPoint("CENTER", UIParent, "CENTER", 0, 8)
+  UI.ApplyWindowStyle(f, {
+    title = "系统菜单",
+    portraitTex = "Interface\\Icons\\Trade_Engineering",
+    headerH = 54,
+    strata = "DIALOG",
+    onClose = function(self) self:Hide() end,
+  })
+  f:SetFrameLevel(70)
+
+  local function closeSelf()
+    f:Hide()
+  end
+
+  local colW = math.floor((W - 44) / 2)
+  local btnH = 50
+  local gapY = 10
+  local startY = -74
+
+  local leftItems = {
+    { "画 面 选 项", function()
+      closeSelf()
+      if VideoOptionsFrame then VideoOptionsFrame:Show()
+      elseif GameMenuButtonOptions and GameMenuButtonOptions.Click then pcall(GameMenuButtonOptions.Click, GameMenuButtonOptions) end
+    end },
+    { "声 音 设 置", function()
+      closeSelf()
+      if AudioOptionsFrame then AudioOptionsFrame:Show()
+      elseif GameMenuButtonSoundOptions and GameMenuButtonSoundOptions.Click then pcall(GameMenuButtonSoundOptions.Click, GameMenuButtonSoundOptions) end
+    end },
+    { "界 面 设 置", function()
+      closeSelf()
+      if InterfaceOptionsFrame_Show then pcall(InterfaceOptionsFrame_Show)
+      elseif InterfaceOptionsFrame then InterfaceOptionsFrame:Show()
+      elseif GameMenuButtonUIOptions and GameMenuButtonUIOptions.Click then pcall(GameMenuButtonUIOptions.Click, GameMenuButtonUIOptions) end
+    end },
+    { "宏 命 令 设 置", function()
+      closeSelf()
+      UI.ToggleMacros()
+    end },
+    { "按 键 设 置", function()
+      closeSelf()
+      if KeyBindingFrame_LoadUI then pcall(KeyBindingFrame_LoadUI) end
+      if KeyBindingFrame then KeyBindingFrame:Show()
+      elseif GameMenuButtonKeybindings and GameMenuButtonKeybindings.Click then pcall(GameMenuButtonKeybindings.Click, GameMenuButtonKeybindings) end
+    end },
+    { "帮 助 与 客 服", function()
+      closeSelf()
+      if ToggleHelpFrame then pcall(ToggleHelpFrame)
+      elseif HelpFrame then HelpFrame:Show() end
+    end },
+  }
+
+  local rightItems = {
+    { "编 辑 HUD 布 局", function()
+      closeSelf()
+      ANILLA_EDIT_HUD_REQUESTED = true
+    end },
+    { "视 角 与 显 示 设 置", function()
+      closeSelf()
+      if ANILLA_OPEN_CAMERA_SETTINGS then pcall(ANILLA_OPEN_CAMERA_SETTINGS) end
+    end },
+    { "画 质 与 性 能 设 置", function()
+      closeSelf()
+      if ANILLA_OPEN_GRAPHICS_SETTINGS then pcall(ANILLA_OPEN_GRAPHICS_SETTINGS) end
+    end },
+    { "性能监控：关", function()
+      if ANILLA_TOGGLE_PERF_MONITOR then
+        pcall(ANILLA_TOGGLE_PERF_MONITOR)
+      else
+        ANILLA_PERF_ENABLED = not ANILLA_PERF_ENABLED
+      end
+      refreshGameMenuState()
+    end, "btnPerf" },
+    { "重 载 界 面 (/reload)", function()
+      closeSelf()
+      if ReloadUI then pcall(ReloadUI) end
+    end },
+    { "DragonUI 设 置", function()
+      closeSelf()
+      if _G.DragonUI and _G.DragonUI.ToggleOptionsUI then
+        pcall(_G.DragonUI.ToggleOptionsUI, _G.DragonUI)
+      end
+    end, "btnDui" },
+  }
+
+  for i, it in ipairs(leftItems) do
+    local b = UI.CreateButton(f, it[1], colW, btnH, it[2], { fontSize = 17 })
+    b:SetPoint("TOPLEFT", f, "TOPLEFT", 16, startY - (i - 1) * (btnH + gapY))
+  end
+
+  for i, it in ipairs(rightItems) do
+    local b = UI.CreateButton(f, it[1], colW, btnH, it[2], { fontSize = 17 })
+    b:SetPoint("TOPRIGHT", f, "TOPRIGHT", -16, startY - (i - 1) * (btnH + gapY))
+    if it[3] then f[it[3]] = b end
+  end
+
+  -- 底部分割线 + 三颗大操作按钮（返回人物选择 / 退出游戏 / 返回游戏）
+  local sep = f:CreateTexture(nil, "BORDER")
+  sep:SetTexture("Interface\\Buttons\\WHITE8X8")
+  sep:SetVertexColor(0.45, 0.40, 0.34, 0.9)
+  sep:SetHeight(2)
+  sep:SetPoint("BOTTOMLEFT", f, "BOTTOMLEFT", 16, 80)
+  sep:SetPoint("BOTTOMRIGHT", f, "BOTTOMRIGHT", -16, 80)
+
+  local botGap = 14
+  local innerW = W - 32
+  local wLogout = math.floor(innerW * 0.31)
+  local wQuit = math.floor(innerW * 0.29)
+  local wReturn = innerW - wLogout - wQuit - botGap * 2
+
+  local bLogout = UI.CreateButton(f, "返回人物选择", wLogout, 52, function()
+    closeSelf()
+    if Logout then pcall(Logout) end
+  end, { fontSize = 17 })
+  bLogout:SetPoint("BOTTOMLEFT", f, "BOTTOMLEFT", 16, 16)
+
+  local bQuit = UI.CreateButton(f, "退 出 游 戏", wQuit, 52, function()
+    closeSelf()
+    if Quit then pcall(Quit) end
+  end, { fontSize = 17, danger = true })
+  bQuit:SetPoint("LEFT", bLogout, "RIGHT", botGap, 0)
+
+  local bReturn = UI.CreateButton(f, "返 回 游 戏", wReturn, 52, closeSelf, { fontSize = 18 })
+  bReturn:SetPoint("LEFT", bQuit, "RIGHT", botGap, 0)
+
+  f:Hide()
+  UI.RegisterModal(f, { exclusive = true, combatClose = false })
+  gmFrame = f
+  refreshGameMenuState()
+  return f
+end
+
+function UI.ToggleGameMenu()
+  local f = ensureGameMenuFrame()
+  if GameMenuFrame and GameMenuFrame:IsShown() then
+    GameMenuFrame:Hide()
+  end
+  if f:IsShown() then
+    f:Hide()
+  else
+    refreshGameMenuState()
+    f:Show()
+  end
+end
+
+if GameMenuFrame and GameMenuFrame.HookScript and not GameMenuFrame.__anillaMobileMenuHook then
+  GameMenuFrame.__anillaMobileMenuHook = true
+  GameMenuFrame:HookScript("OnShow", function(self)
+    self:Hide()
+    local f = ensureGameMenuFrame()
+    refreshGameMenuState()
+    f:Show()
+  end)
+end
+
+if ToggleGameMenu and not ANILLA_TOGGLE_GAMEMENU_HOOKED then
+  ANILLA_TOGGLE_GAMEMENU_HOOKED = true
+  local origToggleMenu = ToggleGameMenu
+  _G.ToggleGameMenu = function(...)
+    -- 若已有打开的移动端大窗，先执行原版 ESC 关闭逻辑；若准备打开主菜单则改开手游大系统菜单
+    if gmFrame and gmFrame:IsShown() then
+      gmFrame:Hide()
+      return
+    end
+    local hadModal = (ANILLA_HAS_MODAL_PANEL and ANILLA_HAS_MODAL_PANEL())
+    if hadModal then
+      return origToggleMenu(...)
+    end
+    UI.ToggleGameMenu()
+  end
+end
 
 --------------------------------------------------------------------------------
 -- PART C: 系统设置面板（Interface / Video / Audio）零侵入原位触控放大
@@ -751,10 +989,14 @@ p3evt:RegisterEvent("ACHIEVEMENT_EARNED")
 p3evt:RegisterEvent("CRITERIA_UPDATE")
 p3evt:RegisterEvent("TRACKED_ACHIEVEMENT_UPDATE")
 p3evt:RegisterEvent("UPDATE_MACROS")
+p3evt:RegisterEvent("ADDON_LOADED")
 p3evt:RegisterEvent("PLAYER_ENTERING_WORLD")
-p3evt:SetScript("OnEvent", function(_, event)
+p3evt:SetScript("OnEvent", function(_, event, arg1)
   if event == "PLAYER_ENTERING_WORLD" then
     applyAllOptionsEnhancements()
+    installMacroOverrides()
+  elseif event == "ADDON_LOADED" and arg1 == "Blizzard_MacroUI" then
+    installMacroOverrides()
   end
   if achf and achf:IsShown() then refreshAchievements() end
   if macf and macf:IsShown() then refreshMacro() end

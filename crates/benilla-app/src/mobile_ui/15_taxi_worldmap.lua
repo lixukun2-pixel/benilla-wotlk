@@ -387,16 +387,74 @@ end
 
 if WorldMapFrame and WorldMapFrame.HookScript and not WorldMapFrame.__anillaP3BarHook then
   WorldMapFrame.__anillaP3BarHook = true
+
+  local function applyMobileWorldMapScale()
+    if not WorldMapFrame or not WorldMapFrame:IsShown() then return end
+    if InCombatLockdown and InCombatLockdown() then return end
+    pcall(function()
+      local uiW = (UIParent and UIParent.GetWidth and UIParent:GetWidth()) or 1365
+      local uiH = (UIParent and UIParent.GetHeight and UIParent:GetHeight()) or 768
+      local w = (WorldMapFrame.GetWidth and WorldMapFrame:GetWidth()) or 0
+      local h = (WorldMapFrame.GetHeight and WorldMapFrame:GetHeight()) or 0
+      if w < 100 or h < 100 then return end
+      if isDragonWorldMapEnabled() then
+        -- 巨龙 UI 现代大地图窗口态默认仅 ~702×534，在手机屏显小；动态等比放大至铺满约 88% 安全屏高（最大化态不二次放大）
+        local isMax = _G.DragonUI and _G.DragonUI.WorldMap
+          and type(_G.DragonUI.WorldMap.Config) == "function"
+          and _G.DragonUI.WorldMap:Config().maximized
+        local targetScale = 1.0
+        if not isMax and h < uiH * 0.80 then
+          local maxH = uiH - 46
+          local maxW = uiW - 76
+          targetScale = math.min(1.34, maxH / h, maxW / w)
+          if targetScale < 1.04 then targetScale = 1.0 end
+        end
+        if WorldMapFrame.SetScale then
+          local cur = WorldMapFrame.GetScale and WorldMapFrame:GetScale() or 1.0
+          if math.abs(cur - targetScale) > 0.015 then
+            WorldMapFrame:SetScale(targetScale)
+          end
+        end
+        if targetScale > 1.01 and WorldMapFrame.ClearAllPoints then
+          WorldMapFrame:ClearAllPoints()
+          WorldMapFrame:SetPoint("CENTER", UIParent, "CENTER", 0, 4)
+        end
+      else
+        -- 纯原生窗口化大地图：从 1.30 放大至动态铺满约 84% 安全屏高（下方留足 48px 给底部触控条）
+        local maxH = uiH - 94
+        local maxW = uiW - 76
+        local targetScale = math.min(1.62, math.max(1.42, math.min(maxH / h, maxW / w)))
+        if WorldMapFrame.SetScale then
+          WorldMapFrame:SetScale(targetScale)
+        end
+        if not (WorldMapFrame.IsUserPlaced and WorldMapFrame:IsUserPlaced()) then
+          WorldMapFrame:ClearAllPoints()
+          WorldMapFrame:SetPoint("CENTER", UIParent, "CENTER", 0, 18)
+        end
+      end
+    end)
+  end
+
   WorldMapFrame:HookScript("OnShow", function()
     local bar = ensureWorldMapBar()
-    if not bar then return end
-    if isDragonWorldMapEnabled() then
-      -- 严格尊重 ec4715c：启用巨龙 UI 现代大地图时彻底退让不挂载原生底条
-      bar:Hide()
-    else
-      local poiOn = (not GetCVarBool) or GetCVarBool("questPOI")
-      bar.btnPoi:SetText(poiOn and "任务点: 开" or "任务点: 关")
-      bar:Show()
+    if bar then
+      if isDragonWorldMapEnabled() then
+        -- 严格尊重 ec4715c：启用巨龙 UI 现代大地图时彻底退让不挂载原生底条
+        bar:Hide()
+      else
+        local poiOn = (not GetCVarBool) or GetCVarBool("questPOI")
+        bar.btnPoi:SetText(poiOn and "任务点: 开" or "任务点: 关")
+        bar:Show()
+      end
     end
+    applyMobileWorldMapScale()
   end)
+
+  if hooksecurefunc then
+    pcall(hooksecurefunc, "WorldMapFrame_UpdateMap", function()
+      if WorldMapFrame and WorldMapFrame:IsShown() then
+        applyMobileWorldMapScale()
+      end
+    end)
+  end
 end

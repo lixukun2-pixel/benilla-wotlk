@@ -115,7 +115,7 @@
 | `03` | `03-CHARACTER-AND-INSPECT.md` | `CharacterFrame`（装备/属性/宠物/声望/技能/货币）/ `InspectFrame` / `DressUpFrame` | **P0** | **极高** | `characterpanel`、`inspectframe.lua`、`dressupframe.lua`、`itemquality.lua`、`itemlevel.lua` | **策略 B** |
 | `04` | `04-MERCHANT.md` | `MerchantFrame` | **P0** | **高** | `merchant` 模块 | **策略 B** |
 | `05` | `05-LOOT-AND-ROLL.md` | `LootFrame` / `GroupLootFrame1~4` | **P0** | **高** | `loot_skin.lua`、`lootroll.lua` | **策略 B** |
-| `06` | `06-QUEST-AND-GOSSIP.md` | `GossipFrame` / `QuestFrame` / `QuestLogFrame` / `WatchFrame` | **P0** | **高** | `questdialog.lua`、`objectivetracker.lua` | **策略 B**（追踪框双轨） |
+| `06` | `06-QUEST-AND-GOSSIP.md` | `GossipFrame` / `QuestFrame` / `QuestLogFrame` / `WatchFrame` | **P0** | **高** | `worldmap`（任务侧栏）、`questdialog.lua`、`objectivetracker.lua` | **策略 A（任务日志：有巨龙统一弹巨龙任务面板，无巨龙弹原生）+ 策略 B（NPC对话/接交）** |
 | `07` | [07-TALENTS-AND-GLYPHS.md](./07-TALENTS-AND-GLYPHS.md) | `PlayerTalentFrame` / `GlyphFrame` | **P1** | **极高** | `talents` 模块（精简版保留不裁） | **策略 A（有巨龙显巨龙，无巨龙用原生）** |
 | `08` | [08-SPELLBOOK-AND-COLLECTIONS.md](./08-SPELLBOOK-AND-COLLECTIONS.md) | `SpellBookFrame` / `PetPaperDollFrameCompanionFrame` | **P1** | **极高** | `spellbook`（`book_secure_mobile.lua`）、`collections`（精简版保留不裁） | **策略 A（有巨龙显巨龙，无巨龙用原生）** |
 | `09` | [09-PROFESSIONS-AND-TRAINER.md](./09-PROFESSIONS-AND-TRAINER.md) | `TradeSkillFrame` / `ClassTrainerFrame` | **P1** | 高（专业） / 极低（训练师） | `professions` 模块（精简版保留不裁） | **策略 A（专业有巨龙显巨龙）/ 策略 C（训练师）** |

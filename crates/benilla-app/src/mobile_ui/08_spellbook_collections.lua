@@ -214,8 +214,18 @@ local function beginSpellDragHide(label)
 
   local bar = ensureBindHelperBar()
   local txt = label or readCursorSpellLabel()
-  bar.text:SetText("已抓起 [" .. tostring(txt) .. "] · 拖放到动作条或快捷栏（点此取消并返回法术书）")
+  local isMacro = (panel.frame and panel.frame == _G.AnillaMacroFrame)
+  if isMacro then
+    bar.text:SetText("已抓起宏 [" .. tostring(txt) .. "] · 点击动作条或快捷栏放入（点此取消并返回宏界面）")
+  else
+    bar.text:SetText("已抓起 [" .. tostring(txt) .. "] · 拖放到动作条或快捷栏（点此取消并返回法术书）")
+  end
   bar:Show()
+end
+
+-- 对外暴露统一拖放隐藏接口（供宏编辑器「放入技能栏」直接调用，不依赖底层是否触发 CURSOR_UPDATE）
+function UI.BeginSpellDragHide(label)
+  beginSpellDragHide(label)
 end
 
 --------------------------------------------------------------------------------

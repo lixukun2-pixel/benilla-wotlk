@@ -1157,12 +1157,94 @@ local function ensureQuestLogFrame()
   return f
 end
 
+-- 任务日志策略 A 仲裁：启用巨龙 UI（worldmap 现代任务日志侧栏）时，圆形菜单/快捷键/追踪栏统一弹出巨龙任务面板；
+-- 未启用巨龙 UI 时，所有入口统一弹出原生手游任务面板 AnillaQuestLogFrame。
+local function isDragonQuestPanelActive()
+  local dui = _G.DragonUI
+  if not dui then return false end
+  if dui.WorldMap and type(dui.WorldMap.IsApplied) == "function" then
+    local ok, applied = pcall(dui.WorldMap.IsApplied)
+    if ok and applied then return true end
+  end
+  return UI.YieldIfDuiActive("worldmap", "DragonUIWorldMapBorder")
+end
+
+local function openDragonQuestPanel(logIndex)
+  local dui = _G.DragonUI
+  local wm = dui and dui.WorldMap
+  if InCombatLockdown and InCombatLockdown() and WorldMapFrame and not WorldMapFrame:IsShown() then
+    UI.Toast("战斗中无法打开巨龙任务地图面板", 1.0, 0.36, 0.30)
+    return
+  end
+  if wm and type(wm.SetPanelShown) == "function" then
+    pcall(wm.SetPanelShown, true)
+  end
+  local questID = nil
+  if logIndex and logIndex > 0 and GetQuestLogTitle then
+    questID = select(9, GetQuestLogTitle(logIndex))
+  end
+  if questID and questID > 0 and wm and type(wm.OpenToQuest) == "function" then
+    pcall(wm.OpenToQuest, questID)
+    if wm.ShowQuestDetail then
+      pcall(wm.ShowQuestDetail, logIndex)
+    end
+    return
+  end
+  if WorldMapFrame then
+    if ShowUIPanel then
+      pcall(ShowUIPanel, WorldMapFrame)
+    else
+      WorldMapFrame:Show()
+    end
+  end
+  if logIndex and logIndex > 0 and wm and type(wm.ShowQuestDetail) == "function" then
+    pcall(wm.ShowQuestDetail, logIndex)
+  end
+end
+
 function UI.ToggleQuestLog()
+  if isDragonQuestPanelActive() then
+    if qlf and qlf:IsShown() then qlf:Hide() end
+    local dui = _G.DragonUI
+    local wm = dui and dui.WorldMap
+    local panelShown = wm and type(wm.PanelShown) == "function" and wm.PanelShown()
+    if WorldMapFrame and WorldMapFrame:IsShown() and panelShown then
+      if HideUIPanel then pcall(HideUIPanel, WorldMapFrame) else WorldMapFrame:Hide() end
+      return
+    end
+    openDragonQuestPanel(nil)
+    return
+  end
   local f = ensureQuestLogFrame()
   if f:IsShown() then f:Hide() else f:Show() end
 end
 
 _G.ToggleQuestLog = function() UI.ToggleQuestLog() end
+
+-- 统一收口任务追踪栏标题点击（DragonUI objectivetracker 与原版 WatchFrame 均会 ShowUIPanel(QuestLogFrame)）：
+-- · 启用巨龙 UI 时：静默拦截原版旧任务窗，统一跳转至巨龙任务面板并自动展开该任务详情；
+-- · 未启用巨龙 UI 时：静默拦截原版旧任务窗，统一弹出原生手游任务面板 AnillaQuestLogFrame。
+if QuestLogFrame and QuestLogFrame.HookScript and not QuestLogFrame.__anillaQuestRouteHook then
+  QuestLogFrame.__anillaQuestRouteHook = true
+  QuestLogFrame:HookScript("OnShow", function(self)
+    local sel = GetQuestLogSelection and GetQuestLogSelection() or 0
+    if InCombatLockdown and InCombatLockdown() then
+      self:SetAlpha(0)
+    else
+      if HideUIPanel then pcall(HideUIPanel, self) else self:Hide() end
+    end
+    if isDragonQuestPanelActive() then
+      openDragonQuestPanel(sel > 0 and sel or nil)
+    else
+      local f = ensureQuestLogFrame()
+      if not f:IsShown() then
+        f:Show()
+      else
+        refreshQuestLog()
+      end
+    end
+  end)
+end
 
 local qlevt = CreateFrame("Frame")
 qlevt:RegisterEvent("QUEST_LOG_UPDATE")

@@ -1,9 +1,12 @@
 package com.anilla.wotlk;
 
 import android.Manifest;
+import android.content.ComponentName;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.pm.PackageManager;
+import android.content.pm.ResolveInfo;
+import android.provider.Settings;
 import android.os.BatteryManager;
 import android.os.Build;
 import android.os.Bundle;
@@ -58,6 +61,7 @@ public class MainActivity extends GameActivity {
     private boolean voiceReadyFired = false;
     private boolean voiceIntentInFlight = false;
     private boolean inlineRecognizerBroken = false;
+    private int lastInlineVoiceError = 0;
     private long voiceIntentStartedAtMs = 0L;
     private String lastPartialVoiceText = "";
     private Runnable voiceWatchdogRunnable = null;
@@ -161,6 +165,11 @@ public class MainActivity extends GameActivity {
         super.onResume();
         stopKeepAliveService();
         hideSystemUi();
+        // 玩家从系统设置开启「小爱语音引擎」麦克风权限后切回游戏时，自动解除熔断以便无需重启即可重试
+        if (!voiceIntentInFlight && inlineRecognizerBroken) {
+            inlineRecognizerBroken = false;
+            lastInlineVoiceError = 0;
+        }
     }
 
     @Override
@@ -508,6 +517,21 @@ public class MainActivity extends GameActivity {
                             }
 
                             inlineRecognizerBroken = true;
+                            lastInlineVoiceError = error;
+
+                            // 关键修复：若本应用已拥有麦克风权限但系统 SpeechRecognizer 仍报 ERROR_INSUFFICIENT_PERMISSIONS(9)，
+                            // 说明系统默认语音引擎自身（如小米小爱语音引擎）未开启麦克风权限。
+                            // 若 ACTION_RECOGNIZE_SPEECH 指向同一个包，拉起 Activity 只会再次弹出系统报错框，直接切输入法兜底并给出明确指引！
+                            if (error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS
+                                    && isSpeechActivitySameAsDefaultService()) {
+                                appendVoiceLog("inline error=9 and activity shares same speech pkg -> direct IME fallback");
+                                safeNotifyVoiceStatus(
+                                        VOICE_STATUS_FALLBACK_IME,
+                                        "系统语音引擎未开麦克风权限（请在手机设置开启）；已打开输入框，可点键盘麦克风语音输入"
+                                );
+                                return;
+                            }
+
                             launchVoiceActivityFallback("inline error=" + error);
                         }
 
@@ -594,6 +618,29 @@ public class MainActivity extends GameActivity {
                 VOICE_STATUS_FALLBACK_IME,
                 "系统语音识别不可用，已为您打开输入框（可点键盘麦克风语音输入）"
         );
+    }
+
+    private boolean isSpeechActivitySameAsDefaultService() {
+        try {
+            String defSvc = Settings.Secure.getString(getContentResolver(), "voice_recognition_service");
+            String svcPkg = null;
+            if (defSvc != null && !defSvc.isEmpty()) {
+                ComponentName cn = ComponentName.unflattenFromString(defSvc);
+                if (cn != null) {
+                    svcPkg = cn.getPackageName();
+                }
+            }
+            if (svcPkg == null || svcPkg.isEmpty()) {
+                return false;
+            }
+            Intent actIntent = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
+            ResolveInfo ri = getPackageManager().resolveActivity(actIntent, PackageManager.MATCH_DEFAULT_ONLY);
+            if (ri != null && ri.activityInfo != null) {
+                return svcPkg.equals(ri.activityInfo.packageName);
+            }
+        } catch (Throwable ignored) {
+        }
+        return false;
     }
 
     private static String extractBestSpeechText(Bundle bundle, String key) {
@@ -728,13 +775,17 @@ public class MainActivity extends GameActivity {
                     safeNotifyVoiceStatus(VOICE_STATUS_ERROR, "未识别到有效语音内容");
                 }
             } else {
-                appendVoiceLog("activity result=" + resultCode + " elapsedMs=" + elapsedMs);
-                // 若系统语音 Activity 在 600ms 内瞬退（如小米小爱未授权/服务异常），自动回退弹起输入法供键盘语音输入
-                if (elapsedMs < 600L) {
-                    safeNotifyVoiceStatus(
-                            VOICE_STATUS_FALLBACK_IME,
-                            "系统语音识别未就绪，已为您打开输入框（可点键盘麦克风语音输入）"
-                    );
+                appendVoiceLog("activity result=" + resultCode + " elapsedMs=" + elapsedMs + " lastInlineErr=" + lastInlineVoiceError);
+                // Android RecognizerIntent 正数 resultCode 为显式错误码（1=NO_MATCH, 2=CLIENT_ERROR, 3=SERVER, 4=NETWORK, 5=AUDIO）
+                if (resultCode == RecognizerIntent.RESULT_NO_MATCH) {
+                    safeNotifyVoiceStatus(VOICE_STATUS_ERROR, "未识别到语音，请靠近麦克风重试");
+                } else if (resultCode > 0 || elapsedMs < 600L) {
+                    String hint = (lastInlineVoiceError == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS
+                            || resultCode == RecognizerIntent.RESULT_CLIENT_ERROR
+                            || resultCode == RecognizerIntent.RESULT_AUDIO_ERROR)
+                            ? "系统语音引擎未开麦克风权限（请在手机设置开启）；已打开输入框，可点键盘麦克风语音输入"
+                            : "系统语音识别异常，已为您打开输入框（可点键盘麦克风语音输入）";
+                    safeNotifyVoiceStatus(VOICE_STATUS_FALLBACK_IME, hint);
                 }
             }
         }
