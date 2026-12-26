@@ -21,6 +21,7 @@ pub(crate) use character_ambient::unit_ambient;
 pub use character_ambient::CharacterAmbient;
 pub use enhance::{StormVisualState, VisualEnhancement};
 pub use global_light::{new_shared_light_buffer, LightRooms, SharedLightBuffer, WorldPointLight};
+pub(crate) use global_light::WindowSpillLight;
 pub use overrides::LightOverrides;
 pub use prop_probes::{PropProbeSlot, PropProbes, MAX_PROP_PROBES};
 // The std430 layout stays in the crate: off-world producers state values through `LightBlob`,

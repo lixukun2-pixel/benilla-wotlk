@@ -18,6 +18,8 @@ struct FfxCombine {
     // xy = the GlowWave phases `(t mod 3174)/3174` and `(t mod 2805)/2805`, t in ms;
     // z = 阶段一电影级色调映射强度 (0..1), w = 轻量鲜活度强度 (0..1)。
     wave: vec4<f32>,
+    // x = Phase 3 轻量 FidelityFX CAS 对比度自适应锐化强度 (0..1), yzw 预留给后续体积光束。
+    extra: vec4<f32>,
 }
 @group(0) @binding(3) var<uniform> ffx: FfxCombine;
 // The 128×128 wave LUT and its repeat sampler: bound on every combine, sampled only underwater.
@@ -117,11 +119,37 @@ fn apply_filmic_grade(gamma_rgb: vec3<f32>, strength: f32, vibrance: f32) -> vec
     return out_g;
 }
 
+// 轻量 5-tap 十字邻域 FidelityFX CAS（Contrast Adaptive Sharpening）：
+// 寄生于既有合成 Pass（零额外 Pass / 零额外 RT），高对比锯齿边缘自动降权防白边过冲，
+// 显著恢复移动端 75% 缩放与 DRS 动态分辨率下的 3D 远景、铠甲、石砖与草叶清晰度。
+fn apply_cas_sharpen(uv: vec2<f32>, center_rgb: vec3<f32>, strength: f32) -> vec3<f32> {
+    let texel = 1.0 / vec2<f32>(textureDimensions(in_tex));
+    let one = vec3<f32>(1.0);
+    let zero = vec3<f32>(0.0);
+    let b = clamp(textureSample(in_tex, in_samp, uv + vec2<f32>(0.0, -texel.y)).rgb, zero, one);
+    let d = clamp(textureSample(in_tex, in_samp, uv + vec2<f32>(-texel.x, 0.0)).rgb, zero, one);
+    let f = clamp(textureSample(in_tex, in_samp, uv + vec2<f32>(texel.x, 0.0)).rgb, zero, one);
+    let h = clamp(textureSample(in_tex, in_samp, uv + vec2<f32>(0.0, texel.y)).rgb, zero, one);
+
+    // 用绿色通道近似亮度计算局部对比包络，避免彩边振铃。
+    let mn = min(center_rgb.g, min(min(b.g, d.g), min(f.g, h.g)));
+    let mx = max(center_rgb.g, max(max(b.g, d.g), max(f.g, h.g)));
+    let amp = clamp(min(mn, 1.0 - mx) / max(mx, 1e-4), 0.0, 1.0);
+    let peak = mix(0.0, -0.145, clamp(strength, 0.0, 1.0));
+    let w = sqrt(amp) * peak;
+    let inv_w = 1.0 / (1.0 + 4.0 * w);
+    let sharp = (center_rgb + (b + d + f + h) * w) * inv_w;
+    // 严格夹紧在邻域软包络内，彻底杜绝亮边光环与黑晕。
+    let mn_rgb = min(center_rgb, min(min(b, d), min(f, h)));
+    let mx_rgb = max(center_rgb, max(max(b, d), max(f, h)));
+    return clamp(sharp, max(mn_rgb - vec3<f32>(0.04), zero), min(mx_rgb + vec3<f32>(0.04), one));
+}
+
 // Both combines, at the plain or the warped UV; `frag_coord` stays unwarped for the dither.
 fn combine_body(uv: vec2<f32>, frag_coord: vec2<f32>) -> vec4<f32> {
     let scene = textureSample(in_tex, in_samp, uv);
     // Clamped like the downsample taps: the screen term must saturate before the glow add.
-    let sg = clamp(scene.rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+    var sg = clamp(scene.rgb, vec3<f32>(0.0), vec3<f32>(1.0));
     let bg = max(textureSample(blur_tex, in_samp, uv).rgb, vec3<f32>(0.0));
     // Scene alpha passes through; only the transparent-clear create booth reads it.
     if ffx.lane.y > 0.0 {
@@ -133,6 +161,9 @@ fn combine_body(uv: vec2<f32>, frag_coord: vec2<f32>) -> vec4<f32> {
         let ghost_tint = vec3<f32>(83.0, 147.0, 168.0) / 255.0; //
         let outg = min(vec3<f32>(luma) + ghost_tint * p, vec3<f32>(1.0));
         return combine_out(outg, scene.a, frag_coord);
+    }
+    if ffx.extra.x > 0.001 {
+        sg = apply_cas_sharpen(uv, sg, ffx.extra.x);
     }
     // The haze fades toward the blur before the glow add; z is the larger of the drunk fraction
     // and 84/255 while submerged.

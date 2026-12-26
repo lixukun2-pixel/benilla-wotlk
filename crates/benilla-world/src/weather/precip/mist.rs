@@ -109,6 +109,25 @@ fn accrue(budget: f32, rate: f32, dt: f32) -> f32 {
     (budget + rate * dt).min(MIST_CAP as f32)
 }
 
+/// 计算当前帧降雨/降雪雾气的生成速率：原版严格遵循 `0.5` 门槛；开启大气高度雾增强后
+/// 提前至 `0.30` 柔和起雾，使小雨与微雪同样具备温润的空气雾感。
+pub(super) fn mist_spawn_rate(
+    kind: WeatherKind,
+    effect_density: f32,
+    density_gain: f32,
+    q: f32,
+    early_fog: bool,
+) -> f32 {
+    if kind == WeatherKind::Fine {
+        return 0.0;
+    }
+    if early_fog {
+        (effect_density - 0.30).max(0.0) * 1.45 * density_gain * q
+    } else {
+        2.0 * (effect_density - 0.5).max(0.0) * density_gain * q
+    }
+}
+
 /// The mist's frame: accrue, spawn one node per whole unit, stream, retire. The 0.5 knee sits on
 /// the ramped effect density the drop kinematics read (`effect+0xd0`), not the raw wire grade.
 pub(super) fn run_mist(
@@ -121,6 +140,7 @@ pub(super) fn run_mist(
     rng: &mut u32,
     dt: f32,
     cam_pos: Vec3,
+    early_fog: bool,
 ) {
     // One grid per effect: cast from the drops' spawn plane, since from the camera an indoor ray
     // starts under the ceiling and fills the room, and two planes would thrash the height cache.
@@ -135,11 +155,13 @@ pub(super) fn run_mist(
     };
     // Sand takes the rain law here; the reference's sand mist has no 0.5 knee, no ×2 and a
     // 15/4.5 radius.
-    let rate = if weather.effect_kind != WeatherKind::Fine {
-        2.0 * (weather.effect_density - 0.5).max(0.0) * weather.density_gain() * q
-    } else {
-        0.0
-    };
+    let rate = mist_spawn_rate(
+        weather.effect_kind,
+        weather.effect_density,
+        weather.density_gain(),
+        q,
+        early_fog,
+    );
     mist.budget = accrue(mist.budget, rate, dt);
     let yaw = wind.mist_yaw();
     while mist.budget >= 1.0 && mist.nodes.len() < MIST_CAP {
@@ -325,5 +347,22 @@ mod tests {
         );
         // Gentle rises pass: a sustained slope must stay under ~0.33 yd per cell.
         assert_eq!(first_invalid_group(&[10.0, 10.3, 10.5, 10.7, 10.9]), None);
+    }
+
+    #[test]
+    fn early_fog_softens_light_rain_knee_while_vanilla_keeps_half() {
+        assert_eq!(
+            mist_spawn_rate(WeatherKind::Rain, 0.4, 1.0, MIST_Q_RAIN, false),
+            0.0,
+            "vanilla keeps strict 0.5 knee"
+        );
+        assert!(
+            mist_spawn_rate(WeatherKind::Rain, 0.4, 1.0, MIST_Q_RAIN, true) > 0.0,
+            "enhanced mode begins soft mist at 0.30 density"
+        );
+        assert_eq!(
+            mist_spawn_rate(WeatherKind::Fine, 1.0, 1.0, MIST_Q_RAIN, true),
+            0.0
+        );
     }
 }

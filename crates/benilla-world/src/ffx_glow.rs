@@ -447,7 +447,7 @@ fn init_pipelines(
                 texture_2d(TextureSampleType::Float { filterable: true }),
                 sampler(SamplerBindingType::Filtering),
                 texture_2d(TextureSampleType::Float { filterable: true }),
-                uniform_buffer_sized(false, Some(std::num::NonZero::new(32).unwrap())),
+                uniform_buffer_sized(false, Some(std::num::NonZero::new(48).unwrap())),
                 // In every combine's layout, dry included, so both entries share one bind group.
                 texture_2d(TextureSampleType::Float { filterable: true }),
                 sampler(SamplerBindingType::Filtering),
@@ -545,7 +545,7 @@ fn init_pipelines(
 struct FfxGlowTextures {
     quarter_a: CachedTexture,
     quarter_b: CachedTexture,
-    /// The combine's 32-byte uniform, `(gain, death, haze, dither)` then the wave phases,
+    /// The combine's 48-byte uniform, `(gain, death, haze, dither)`, wave/grade, and CAS/extra,
     /// rewritten each frame by a queue write, which lands before the graph's submit.
     gain_buf: Buffer,
     /// Cached: the Gauss passes bind only the ¼-res pair. The downsample and combine bind the main
@@ -695,7 +695,7 @@ fn prepare_textures(
         );
         let gain_buf = render_device.create_buffer(&BufferDescriptor {
             label: Some("ffx_glow_gain"),
-            size: 32,
+            size: 48,
             usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -731,7 +731,7 @@ fn combine_uniform(
     glue: FfxPassState,
     glow: &FfxGlow,
     wave: FfxWave,
-) -> [f32; 8] {
+) -> [f32; 12] {
     let feed = match glow.state {
         FfxState::Player => world,
         FfxState::Glue => glue,
@@ -749,6 +749,10 @@ fn combine_uniform(
         dither_armed(),
         wave.phase1,
         wave.phase2,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
         0.0,
         0.0,
     ]
@@ -948,14 +952,20 @@ impl ViewNode for FfxGlowNode {
 
 /// Whether a combine reads the blur: only through `w` (`x`) and the haze (`z`), so with both zero
 /// the three filter passes (Box4, Gauss4 H and V) do not run.
-fn blur_read(uniform: &[f32; 8]) -> bool {
+fn blur_read(uniform: &[f32; 12]) -> bool {
     uniform[0] != 0.0 || uniform[2] != 0.0
 }
 
-/// 将阶段一电影级色调映射与独立鲜活度写入 `FfxCombine` 的空闲槽位（`wave.z` = tonemap，
-/// `wave.w` = vibrance）。仅作用于 `FfxState::Player` 与 `FfxState::Glue` 3D 世界底图；
-/// `FfxState::None`（头像烘培、试衣间与 UI 模型控件）强制清零，且所有 2D FrameXML/HUD 在底图之上绘制。
-fn apply_tonemap_uniform(uniform: &mut [f32; 8], state: FfxState, tonemap: f32, vibrance: f32) {
+/// 将电影级色调映射、独立鲜活度与 Phase 3 轻量 CAS 锐化写入 `FfxCombine`（`wave.z` = tonemap，
+/// `wave.w` = vibrance，`extra.x` = sharpen）。仅作用于 3D 世界底图；`FfxState::None`
+/// （头像烘培、试衣间与 UI 模型控件）强制清零，且所有 2D FrameXML/HUD 在底图之上绘制。
+fn apply_tonemap_uniform(
+    uniform: &mut [f32; 12],
+    state: FfxState,
+    tonemap: f32,
+    vibrance: f32,
+    sharpen: f32,
+) {
     if matches!(state, FfxState::None) {
         return;
     }
@@ -969,15 +979,23 @@ fn apply_tonemap_uniform(uniform: &mut [f32; 8], state: FfxState, tonemap: f32, 
     } else {
         0.0
     };
+    let cas = if matches!(state, FfxState::Player) && sharpen.is_finite() {
+        sharpen.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
     if tm > 0.001 || vib > 0.001 {
         uniform[3] = 1.0; // 自动开启 8-bit 屏幕防色带抖动
         uniform[6] = tm;
         uniform[7] = vib;
     }
+    if cas > 0.001 {
+        uniform[8] = cas;
+    }
 }
 
 /// One view's combine uniform and whether its underwater entry is armed, for both combine nodes.
-fn live_combine(world: &World, glow: &FfxGlow) -> ([f32; 8], bool) {
+fn live_combine(world: &World, glow: &FfxGlow) -> ([f32; 12], bool) {
     let switches = *world.resource::<FfxSwitches>();
     let wave = *world.resource::<FfxWave>();
     let player = FfxPassState::world(
@@ -993,7 +1011,13 @@ fn live_combine(world: &World, glow: &FfxGlow) -> ([f32; 8], bool) {
         wave,
     );
     if let Some(enh) = world.get_resource::<crate::lighting::VisualEnhancement>() {
-        apply_tonemap_uniform(&mut uniform, glow.state, enh.tonemap, enh.vibrance);
+        apply_tonemap_uniform(
+            &mut uniform,
+            glow.state,
+            enh.tonemap,
+            enh.vibrance,
+            enh.sharpen,
+        );
     }
     (uniform, wave_armed(glow.state, wave, player))
 }
@@ -1363,7 +1387,7 @@ mod tests {
                 &FfxGlow::WORLD,
                 FfxWave::default()
             ),
-            [0.5, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+            [0.5, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
         );
         assert_eq!(
             combine_uniform(
@@ -1373,7 +1397,7 @@ mod tests {
                 &FfxGlow::BOOTH,
                 FfxWave::default()
             ),
-            [0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            [0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
             "the booth keeps the zone glow and drops the death gate"
         );
         assert_eq!(
@@ -1384,7 +1408,7 @@ mod tests {
                 &FfxGlow::UI_PANE,
                 FfxWave::default()
             ),
-            [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+            [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
         );
     }
 
@@ -1399,7 +1423,7 @@ mod tests {
                 &FfxGlow::WORLD,
                 FfxWave::default()
             ),
-            [0.5, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+            [0.5, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
         );
         assert_eq!(
             combine_uniform(
@@ -1409,7 +1433,7 @@ mod tests {
                 &FfxGlow::BOOTH,
                 FfxWave::default()
             ),
-            [0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+            [0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
         );
     }
 
@@ -1426,7 +1450,7 @@ mod tests {
                 &FfxGlow::GLUE_SCENE,
                 FfxWave::default()
             ),
-            [0.5, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            [0.5, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
             "a ghost roster row death-combines the glue scene"
         );
         assert_eq!(
@@ -1437,7 +1461,7 @@ mod tests {
                 &FfxGlow::WORLD,
                 FfxWave::default()
             ),
-            [0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            [0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
             "…and never the world view, whose own player is alive"
         );
         assert_eq!(
@@ -1448,7 +1472,7 @@ mod tests {
                 &FfxGlow::GLUE_SCENE,
                 FfxWave::default()
             ),
-            [0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            [0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
             "and a world ghost never reaches the glue view"
         );
     }
@@ -1465,7 +1489,7 @@ mod tests {
                 &FfxGlow::GLUE_SCENE,
                 FfxWave::default()
             ),
-            [0.5, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            [0.5, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
             "the glue view death-combines on its own gate and never hazes"
         );
     }
@@ -1747,25 +1771,34 @@ mod tests {
 
     #[test]
     fn tonemap_uniform_targets_world_only_and_never_ui_panes() {
-        let mut world_u = [0.0; 8];
-        apply_tonemap_uniform(&mut world_u, FfxState::Player, 0.8, 0.5);
+        let mut world_u = [0.0; 12];
+        apply_tonemap_uniform(&mut world_u, FfxState::Player, 0.8, 0.5, 0.65);
         assert_eq!(world_u[3], 1.0, "dither arms with tonemap");
         assert!((world_u[6] - 0.8).abs() < 1e-6);
         assert!((world_u[7] - 0.175).abs() < 1e-6);
         assert!(
+            (world_u[8] - 0.65).abs() < 1e-6,
+            "CAS sharpen arms on player world"
+        );
+        assert!(
             !blur_read(&world_u),
-            "tonemap never forces the 3 glow blur passes"
+            "tonemap and CAS never force the 3 glow blur passes"
         );
 
-        let mut vib_only = [0.0; 8];
-        apply_tonemap_uniform(&mut vib_only, FfxState::Player, 0.0, 0.6);
+        let mut vib_only = [0.0; 12];
+        apply_tonemap_uniform(&mut vib_only, FfxState::Player, 0.0, 0.6, 0.0);
         assert_eq!(vib_only[6], 0.0);
         assert!((vib_only[7] - 0.21).abs() < 1e-6);
+        assert_eq!(vib_only[8], 0.0);
 
-        let mut pane_u = [0.0; 8];
-        apply_tonemap_uniform(&mut pane_u, FfxState::None, 1.0, 1.0);
+        let mut glue_u = [0.0; 12];
+        apply_tonemap_uniform(&mut glue_u, FfxState::Glue, 0.7, 0.4, 0.8);
+        assert_eq!(glue_u[8], 0.0, "CAS stays off on glue screens");
+
+        let mut pane_u = [0.0; 12];
+        apply_tonemap_uniform(&mut pane_u, FfxState::None, 1.0, 1.0, 1.0);
         assert_eq!(
-            pane_u, [0.0; 8],
+            pane_u, [0.0; 12],
             "portrait and UI model panes stay untouched"
         );
     }

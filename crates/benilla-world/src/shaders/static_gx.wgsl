@@ -43,6 +43,8 @@ struct WowLight {
     enh_trample1: vec4<f32>,
     enh_trample2: vec4<f32>,
     enh_trample3: vec4<f32>,
+    enh_atmo2: vec4<f32>,
+    enh_underwater: vec4<f32>,
     points: array<vec4<f32>, 512>,
     // lighting::prop_probes: 8192 slots of 7 rows; the buffer's later regions are not mirrored.
     prop_probes: array<vec4<f32>, 57344>,
@@ -495,14 +497,15 @@ fn apply_wet_static(rgb: vec3<f32>, P: vec3<f32>, N: vec3<f32>, eye_z: f32) -> v
     return clamp(out_rgb, vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
-// 阶段一解析高度雾与天体前向散射（仅室外场景雾调用，高度雾与散射各自独立可调）。
+// 阶段一解析高度雾与天体前向散射（叠加 Phase 3 两层世界空间动态山谷流雾与雨天动态积雾）。
 fn apply_atmo_fog_gx(rgb: vec3<f32>, P: vec3<f32>, base_fog: vec3<f32>, base_factor: f32) -> vec3<f32> {
-    if (wow_light.enh_flags.y <= 0.001) {
+    if (wow_light.enh_flags.y <= 0.001 || wow_light.enh_atmo2.z > 0.001) {
         return mix(base_fog, rgb, base_factor);
     }
     let to_pos = P - view.world_position.xyz;
     let dist = length(to_pos);
     var factor = base_factor;
+    var fog_rgb = base_fog;
     if (wow_light.enh_fog.x > 0.00001) {
         let h_falloff = wow_light.enh_fog.y;
         let h0 = clamp(view.world_position.y - wow_light.enh_fog.z, -40.0, 120.0);
@@ -514,11 +517,23 @@ fn apply_atmo_fog_gx(rgb: vec3<f32>, P: vec3<f32>, base_fog: vec3<f32>, base_fac
             base_exp,
             abs(kd) < 1e-3,
         );
-        let near_gate = smoothstep(18.0, 65.0, dist);
-        let h_fog = clamp(1.0 - exp(-wow_light.enh_fog.x * dist * height_int), 0.0, 0.68) * near_gate;
+        let rain_mist = wow_light.enh_atmo2.x;
+        let fog_t = wow_light.enh_celestial_tint.w;
+        let fog_p = P.xz * 0.013 + vec2<f32>(0.022, 0.014) * fog_t;
+        let flow_n = cloud_shadow_noise(fog_p) * 0.62
+            + cloud_shadow_noise(fog_p * 2.1 - vec2<f32>(0.018, -0.015) * fog_t + vec2<f32>(7.3, 13.1)) * 0.38;
+        let flow_mod = mix(0.76, 1.32, flow_n);
+        let near_gate = smoothstep(mix(18.0, 9.0, rain_mist), mix(65.0, 44.0, rain_mist), dist);
+        let h_fog = clamp(
+            1.0 - exp(-wow_light.enh_fog.x * flow_mod * dist * height_int),
+            0.0,
+            mix(0.68, 0.78, rain_mist),
+        ) * near_gate;
         factor = factor * (1.0 - h_fog);
+        if (rain_mist > 0.01) {
+            fog_rgb = mix(fog_rgb, wow_light.enh_sky_horizon.rgb, 0.16 * rain_mist * h_fog);
+        }
     }
-    var fog_rgb = base_fog;
     if (wow_light.enh_fog.w > 0.001) {
         let v_dir = to_pos / max(dist, 1e-4);
         let cos_t = max(dot(v_dir, wow_light.enh_celestial.xyz), 0.0);
@@ -526,6 +541,105 @@ fn apply_atmo_fog_gx(rgb: vec3<f32>, P: vec3<f32>, base_fog: vec3<f32>, base_fac
         fog_rgb = mix(fog_rgb, wow_light.enh_celestial_tint.rgb, clamp(mie, 0.0, 0.55));
     }
     return mix(fog_rgb, rgb, factor);
+}
+
+// 立体冷暖半球补光：给背阴建筑立面、山岩与木结构补入克制天光冷色与大地暖色弹射。
+fn eval_hemisphere_fill(albedo: vec3<f32>, N: vec3<f32>, shadow_lit: f32) -> vec3<f32> {
+    let str = wow_light.enh_atmo2.y;
+    if (str <= 0.001) {
+        return vec3<f32>(0.0);
+    }
+    let to_sun = -wow_normalize(wow_light.light_sun.xyz);
+    let ndotl = max(dot(N, to_sun), 0.0);
+    let back_w = 1.0 - ndotl * 0.62 * shadow_lit;
+    let hemi_t = clamp(N.y * 0.5 + 0.5, 0.0, 1.0);
+    let sky_fill = wow_light.enh_sky_zenith.rgb * 0.14;
+    let gnd_fill = mix(wow_light.enh_sky_horizon.rgb, vec3<f32>(0.36, 0.29, 0.21), 0.55) * 0.095;
+    let night_keep = mix(1.0, 0.35, wow_light.grade.x);
+    return albedo * mix(gnd_fill, sky_fill, hemi_t) * (back_w * str * night_keep);
+}
+
+// 夜间 WMO 玻璃窗菲涅尔透光与建筑错相炉火呼吸（区分木窗棂与亮玻璃，侧看呈夜空微反光）。
+fn apply_window_glass_glow(
+    rgb: vec3<f32>,
+    base_rgb: vec3<f32>,
+    sidn_rgb: vec3<f32>,
+    P: vec3<f32>,
+    N: vec3<f32>,
+) -> vec3<f32> {
+    let win_str = wow_light.enh_atmo2.y;
+    let night = wow_light.grade.x;
+    if (win_str <= 0.001 || night <= 0.01) {
+        return rgb;
+    }
+    if (sidn_rgb.r + sidn_rgb.g + sidn_rgb.b <= 0.05) {
+        return rgb;
+    }
+    let tex_luma = dot(base_rgb, vec3<f32>(0.299, 0.587, 0.114));
+    let glass_mask = smoothstep(0.08, 0.44, tex_luma);
+    let V = wow_normalize(view.world_position.xyz - P);
+    let ndotv = abs(dot(N, V));
+    let transmit = 0.62 + 0.58 * pow(ndotv, 1.35);
+    let glass_refl = pow(1.0 - ndotv, 3.6) * 0.24;
+    let cell_id = floor(P * 0.25);
+    let seed = fract(sin(dot(cell_id, vec3<f32>(12.9898, 78.233, 37.719))) * 43758.5453);
+    let t = wow_light.enh_celestial_tint.w;
+    let flicker = 1.0 + 0.065 * sin(t * 3.7 + seed * 6.2831853)
+        + 0.030 * sin(t * 8.9 + seed * 19.3);
+    let max_c = max(sidn_rgb.r, max(sidn_rgb.g, sidn_rgb.b));
+    let warm_col = mix(sidn_rgb / max(max_c, 0.05), vec3<f32>(1.0, 0.76, 0.38), 0.26);
+    let glow = warm_col * (0.42 * win_str * night * glass_mask * transmit * flicker);
+    let refl = wow_light.enh_sky_horizon.rgb * (glass_refl * win_str * night);
+    return clamp(rgb + glow + refl, vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+// 水下沉浸焦散光网（仅潜入清水/海水时投射到海底礁石、沉船与水下建筑）。
+fn eval_underwater_caustics(P: vec3<f32>, N: vec3<f32>, eye_z: f32) -> vec3<f32> {
+    let uw_str = wow_light.enh_atmo2.z;
+    if (uw_str <= 0.001 || eye_z >= 64.0) {
+        return vec3<f32>(0.0);
+    }
+    let depth = wow_light.enh_atmo2.w - P.y;
+    if (depth <= 0.02) {
+        return vec3<f32>(0.0);
+    }
+    let up = smoothstep(-0.10, 0.40, N.y);
+    if (up <= 0.005) {
+        return vec3<f32>(0.0);
+    }
+    let cel = wow_light.enh_celestial.xyz;
+    let t = wow_light.enh_celestial_tint.w;
+    let proj = P.xz - cel.xz * (min(depth, 24.0) / max(cel.y, 0.38));
+    let p1 = proj * 0.62 + vec2<f32>(t * 0.58, -t * 0.42);
+    let p2 = vec2<f32>(proj.x * 0.54 - proj.y * 0.48, proj.x * 0.48 + proj.y * 0.54)
+        + vec2<f32>(-t * 0.49, t * 0.63);
+    let w1 = sin(p1.x + sin(p1.y * 1.15 + t * 0.45)) * cos(p1.y - cos(p1.x * 1.10 - t * 0.35));
+    let w2 = sin(p2.x - cos(p2.y * 1.20 - t * 0.50)) * cos(p2.y + sin(p2.x * 1.05 + t * 0.40));
+    let c_main = pow(clamp(1.0 - abs(w1 + w2 * 0.85), 0.0, 1.0), 4.2);
+    let c_b = pow(clamp(1.0 - abs(w1 * 0.96 + w2 * 0.90 + 0.09), 0.0, 1.0), 4.5);
+    let depth_fade = exp(-depth * 0.085);
+    let dist_fade = 1.0 - smoothstep(26.0, 64.0, eye_z);
+    let cel_gain = clamp(cel.y * 1.8 + 0.25, 0.20, 1.0)
+        * clamp(1.0 - 0.55 * wow_light.enh_extra.z, 0.25, 1.0);
+    let net = vec3<f32>(c_main * 0.92, c_main * 1.04, mix(c_main, c_b, 0.55) * 1.12);
+    return net * wow_light.enh_celestial_tint.rgb * (0.46 * uw_str * up * depth_fade * dist_fade * cel_gain);
+}
+
+fn apply_underwater_absorb(rgb: vec3<f32>, P: vec3<f32>, eye_z: f32) -> vec3<f32> {
+    let uw_str = wow_light.enh_atmo2.z;
+    if (uw_str <= 0.001) {
+        return rgb;
+    }
+    let depth = max(wow_light.enh_atmo2.w - P.y, 0.0);
+    let sub_gate = smoothstep(-0.15, 0.35, depth);
+    if (sub_gate <= 0.005) {
+        return rgb;
+    }
+    let d = max(eye_z, 0.0);
+    let absorb = exp(-d * vec3<f32>(0.028, 0.011, 0.006) * uw_str * sub_gate);
+    let deep_fog = clamp(1.0 - exp(-d * (0.014 + 0.0012 * min(depth, 20.0)) * uw_str), 0.0, 0.62) * sub_gate;
+    let tinted = rgb * mix(vec3<f32>(1.0), absorb, 0.72);
+    return mix(tinted, wow_light.enh_underwater.rgb, deep_fog);
 }
 
 @fragment
@@ -602,6 +716,7 @@ fn fragment(in: GxVsOut) -> @location(0) vec4<f32> {
     var pass_amb = vec3<f32>(0.0);
     var trans_w = 1.0;
     var shade_k = 1.0;
+    var shade_col = vec3<f32>(1.0);
     let unified = rec.y;
     if ((in.word & WORD_WMO) != 0u && (unified & 16777216u) != 0u) {
         let mocv = select(vec4<f32>(0.0, 0.0, 0.0, 1.0), in.color, has_vc);
@@ -646,23 +761,38 @@ fn fragment(in: GxVsOut) -> @location(0) vec4<f32> {
     // edge-on ease reads the pixel's normal.
     if ((in.word & WORD_UNLIT) == 0u) {
         let n_lit = wow_normalize(in.world_normal);
-        let shadow = wow_shadow::model_term(
+        let shadow = wow_shadow::model_term_soft(
             in.world_position.xyz,
             (in.word & WORD_INTERIOR) != 0u,
             wow_light.sh_c16.w > 0.5,
             wow_light.fog_params.z,
+            in.position.xy,
+            wow_light.enh_atmo2.y,
         );
         if (shadow < 1.0) {
-            shade_k = wow_shadow::shadow_scale(wow_shadow::grazing_fade(shadow, n_lit));
-            rgb = rgb * shade_k;
+            let eff_shadow = wow_shadow::grazing_fade(shadow, n_lit);
+            shade_k = wow_shadow::shadow_scale(eff_shadow);
+            shade_col = wow_shadow::shadow_tint(
+                eff_shadow,
+                wow_light.enh_sky_zenith.rgb,
+                wow_light.enh_atmo2.y,
+            );
+            rgb = rgb * shade_col;
         }
-        // 室外静物与室外 WMO 墙面：游移云影 + 逐像素多点光 + 雨天湿润表面。
+        // 室外静物与室外 WMO 墙面：游移云影 + 立体冷暖半球补光 + 逐像素多点光 + 雨天湿润 / 水下焦散 + 夜间窗光。
         if ((in.word & WORD_INTERIOR) == 0u) {
             let c_shad = eval_cloud_shadow(in.world_position.xyz);
             if (c_shad < 0.999) {
                 rgb = rgb * c_shad;
                 if (two_pass) {
                     pass_lit = pass_lit * c_shad;
+                }
+            }
+            if (wow_light.enh_atmo2.y > 0.001 && (in.word & WORD_FOLIAGE) == 0u) {
+                let hemi = eval_hemisphere_fill(base.rgb, n_lit, shadow) * c_shad;
+                rgb = clamp(rgb + hemi, vec3<f32>(0.0), vec3<f32>(1.0));
+                if (two_pass) {
+                    pass_lit = clamp(pass_lit + hemi, vec3<f32>(0.0), vec3<f32>(1.0));
                 }
             }
             if (wow_light.enh_flags.z > 0.001 && eye_z < 75.0) {
@@ -673,10 +803,33 @@ fn fragment(in: GxVsOut) -> @location(0) vec4<f32> {
                     pass_lit = clamp(pass_lit + add_lit, vec3<f32>(0.0), vec3<f32>(1.0));
                 }
             }
-            if (wow_light.enh_flags.w > 0.01) {
+            if (wow_light.enh_atmo2.z > 0.001) {
+                let caust = base.rgb * eval_underwater_caustics(in.world_position.xyz, n_lit, eye_z) * c_shad;
+                rgb = clamp(rgb + caust, vec3<f32>(0.0), vec3<f32>(1.0));
+                rgb = apply_underwater_absorb(rgb, in.world_position.xyz, eye_z);
+                if (two_pass) {
+                    pass_lit = apply_underwater_absorb(
+                        clamp(pass_lit + caust, vec3<f32>(0.0), vec3<f32>(1.0)),
+                        in.world_position.xyz,
+                        eye_z,
+                    );
+                }
+            } else if (wow_light.enh_flags.w > 0.01) {
                 rgb = apply_wet_static(rgb, in.world_position.xyz, n_lit, eye_z);
                 if (two_pass) {
                     pass_lit = apply_wet_static(pass_lit, in.world_position.xyz, n_lit, eye_z);
+                }
+            }
+            // 室外 WMO 夜间玻璃窗菲涅尔透光与炉火呼吸（室内与白天零开销）。
+            if ((in.word & WORD_WMO) != 0u && rec.z != 0u && wow_light.enh_atmo2.y > 0.001) {
+                let sidn_rgb = vec3<f32>(
+                    f32(rec.z & 0xffu),
+                    f32((rec.z >> 8u) & 0xffu),
+                    f32((rec.z >> 16u) & 0xffu),
+                ) / 255.0;
+                rgb = apply_window_glass_glow(rgb, base.rgb, sidn_rgb, in.world_position.xyz, n_lit);
+                if (two_pass) {
+                    pass_lit = apply_window_glass_glow(pass_lit, base.rgb, sidn_rgb, in.world_position.xyz, n_lit);
                 }
             }
             // 室外树冠/灌木逆光叶脉透射（迎着太阳/月亮仰望林冠时叶缘泛出通透微光）。
@@ -713,14 +866,14 @@ fn fragment(in: GxVsOut) -> @location(0) vec4<f32> {
         if (two_pass) {
             // The lit pass always takes the scene fog (mode 2), the ambient pass the item's.
             let lit_factor = fog_curve(wow_light.fog_params.xy, wow_light.point_count.z, eye_z);
-            if (wow_light.enh_flags.y > 0.001) {
+            if (wow_light.enh_flags.y > 0.001 || wow_light.enh_atmo2.y > 0.001) {
                 let fogged_amb = select(
-                    apply_atmo_fog_gx(pass_amb * shade_k, in.world_position.xyz, fog_color.xyz, factor),
-                    mix(fog_color.xyz, pass_amb * shade_k, factor),
+                    apply_atmo_fog_gx(pass_amb * shade_col, in.world_position.xyz, fog_color.xyz, factor),
+                    mix(fog_color.xyz, pass_amb * shade_col, factor),
                     is_room_fog,
                 );
                 let fogged_lit = apply_atmo_fog_gx(
-                    pass_lit * shade_k,
+                    pass_lit * shade_col,
                     in.world_position.xyz,
                     wow_light.fog_color.xyz,
                     lit_factor,

@@ -8,7 +8,7 @@ use bevy::prelude::*;
 
 use avian3d::prelude::{SpatialQuery, SpatialQueryFilter};
 
-use crate::lighting::WowLighting;
+use crate::lighting::{VisualEnhancement, WowLighting};
 use crate::particles::buffer::{EffectBlend, EffectDrawSpec, EffectFog, EffectQuads};
 use crate::view::WorldCamera;
 use crate::wmo_portal::{CameraInteriorClaim, WmoPvsSet};
@@ -17,11 +17,13 @@ use super::{WeatherKind, WeatherState, WeatherTick};
 
 mod census;
 mod mist;
+mod motes;
 mod pool;
 mod render;
 mod wind;
 use census::{census, profile};
 use mist::{push_mist, run_mist, Mist};
+use motes::{build_mote_texture, push_motes, run_motes, AmbientMotes, MoteFrameEnv};
 use pool::{run_kind, HeightCache, Pool};
 use render::{push_flakes, push_patters, push_streaks, FlakeView};
 pub(crate) use wind::{wow_azimuth_to_bevy, WeatherWind};
@@ -147,12 +149,13 @@ const SNOW_SETTLE_LIFE: f32 = 0.25;
 /// A falling flake fades in over its first second, the vertex program's `clamp01(t − f1)`.
 const SNOW_FADE_IN: f32 = 1.0;
 
-/// The precipitation state: the per-kind pools, the mist and the shared RNG.
+/// The precipitation state: the per-kind pools, the mist, ambient motes and the shared RNG.
 #[derive(Resource)]
 pub(super) struct Precip {
     rain: Pool,
     snow: Pool,
     mist: Mist,
+    motes: AmbientMotes,
     rng: u32,
 }
 
@@ -181,18 +184,21 @@ fn rand01(rng: &mut u32) -> f32 {
 /// Ground-layer capacity: the reference's patter packet holds 0x1800 (`Packet<Patter,Rain>`).
 const GROUND_CAP: usize = 0x1800;
 
-/// The four precip textures; the stream withholds their draws until they load.
+/// The precip textures plus the procedural soft-disc mote texture; the stream withholds draws
+/// until they load.
 #[derive(Resource)]
 struct PrecipAssets {
     streak: Handle<Image>,
     splash: Handle<Image>,
     flake: Handle<Image>,
     mist: Handle<Image>,
+    mote: Handle<Image>,
 }
 
 fn setup_precip(
     mut commands: Commands,
     asset_server: Res<AssetServer>,
+    mut images: Option<ResMut<Assets<Image>>>,
     cam: Query<&GlobalTransform, With<WorldCamera>>,
     existing: Option<Res<Precip>>,
 ) {
@@ -208,6 +214,9 @@ fn setup_precip(
     let point_sprite = |s: &mut benilla_assets::BlpLoaderSettings| {
         s.variant = benilla_assets::BlpVariant::PointSprite;
     };
+    let mote = images
+        .as_deref_mut()
+        .map_or_else(Handle::default, |imgs| imgs.add(build_mote_texture()));
     commands.insert_resource(PrecipAssets {
         streak: asset_server.load("mpq://textures/weather/raindrop01.blp"),
         splash: asset_server
@@ -215,13 +224,54 @@ fn setup_precip(
         flake: asset_server
             .load_with_settings("mpq://textures/weather/snowflake01.blp", point_sprite),
         mist: asset_server.load_with_settings("mpq://textures/weather/snowmist01.blp", effect),
+        mote,
     });
     commands.insert_resource(Precip {
         rain: Pool::default(),
         snow: Pool::default(),
         mist: Mist::default(),
+        motes: AmbientMotes::default(),
         rng: 0x9E37_79B9,
     });
+}
+
+/// 聚合降水增强与氛围微粒所需的只读环境资源，保持系统参数在 Bevy 16 参数限制以内。
+#[derive(bevy::ecs::system::SystemParam)]
+struct PrecipEnhEnv<'w> {
+    enhance: Option<Res<'w, VisualEnhancement>>,
+    lighting: Option<Res<'w, WowLighting>>,
+    underwater: Option<Res<'w, crate::liquid::Underwater>>,
+}
+
+impl PrecipEnhEnv<'_> {
+    fn early_mist(&self) -> bool {
+        self.enhance
+            .as_deref()
+            .is_some_and(|e| e.sanitized().height_fog > 0.001)
+    }
+
+    fn mote_env(&self, weather_density: f32) -> MoteFrameEnv {
+        let strength = self
+            .enhance
+            .as_deref()
+            .map_or(0.0, |e| e.sanitized().ambient_motes);
+        let (sidn_night, sun_elev, sun_tint) = self.lighting.as_deref().map_or(
+            (0.0, 0.4, [1.0, 0.95, 0.85]),
+            |l| (l.sidn_night, l.celestial_dir.y, l.celestial_tint),
+        );
+        let underwater = self
+            .underwater
+            .as_deref()
+            .is_some_and(|u| u.0 != benilla_formats::Submersion::Dry);
+        MoteFrameEnv {
+            strength,
+            sidn_night,
+            sun_elev,
+            sun_tint,
+            weather_density,
+            underwater,
+        }
+    }
 }
 
 /// Per frame: wind, spawn budgets, integrate, land; [`push_precip`] draws in `PostUpdate`.
@@ -234,6 +284,7 @@ fn simulate_precip(
     viewer: Res<crate::view::Viewer>,
     spatial: SpatialQuery,
     indoors: Res<WeatherIndoors>,
+    enh_env: PrecipEnhEnv,
     mut wind: ResMut<WeatherWind>,
     mut heights: ResMut<HeightCache>,
     mut precip: Option<ResMut<Precip>>,
@@ -247,6 +298,7 @@ fn simulate_precip(
     // Indoors this freezes the whole effect, where the reference keeps simulating drops unseen
     // and freezes only the mist.
     if indoors.0 {
+        precip.motes.clear();
         return;
     }
     let Ok(cam_tf) = cam.single() else { return };
@@ -345,9 +397,13 @@ fn simulate_precip(
         *census_frames = 0;
     }
 
-    // ===== the mist companion =====
+    // ===== the mist companion & ambient motes =====
     {
-        let Precip { mist, rng, .. } = precip;
+        let early_mist = enh_env.early_mist();
+        let mote_env = enh_env.mote_env(weather.effect_density);
+        let Precip {
+            mist, motes, rng, ..
+        } = precip;
         run_mist(
             mist,
             &weather,
@@ -358,6 +414,15 @@ fn simulate_precip(
             rng,
             dt,
             cam_pos,
+            early_mist,
+        );
+        run_motes(
+            motes,
+            &mote_env,
+            cam_pos,
+            cam_tf.forward().as_vec3(),
+            rng,
+            dt,
         );
     }
 }
@@ -371,6 +436,8 @@ fn push_precip(
     assets: Option<Res<PrecipAssets>>,
     indoors: Res<WeatherIndoors>,
     lighting: Res<WowLighting>,
+    weather: Res<WeatherState>,
+    enh_env: PrecipEnhEnv,
     wind: Res<WeatherWind>,
     cam: Query<(Entity, &GlobalTransform, &Camera, &Projection), With<WorldCamera>>,
     mut quads: ResMut<EffectQuads>,
@@ -462,6 +529,25 @@ fn push_precip(
         start,
         spec(&assets.mist, EffectBlend::Alpha, EffectFog::Off),
     );
+    if !precip.motes.is_empty() {
+        let mote_env = enh_env.mote_env(weather.effect_density);
+        let start = quads.begin();
+        push_motes(
+            &mut quads.verts,
+            &precip.motes,
+            &mote_env,
+            cam_pos,
+            cam_right,
+            cam_up,
+        );
+        quads.commit_quads(
+            start,
+            EffectDrawSpec {
+                cam_relative: true,
+                ..spec(&assets.mote, EffectBlend::Add, EffectFog::Off)
+            },
+        );
+    }
 }
 
 pub(super) fn register(app: &mut App) {

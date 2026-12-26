@@ -36,6 +36,12 @@ pub struct VisualEnhancement {
     pub thunderstorm: f32,
     /// 活体植被与风吹草动强度（`0.0` = 原版静止植被，`0.0..=1.0` 开启草丛双频麦浪、天气强风、玩家/坐骑踩草缓弹、树冠微拂与逆光透叶）。
     pub foliage_wind: f32,
+    /// 夜间窗户透光与立体补光强度（`0.0` = 原版，`0.0..=1.0` 开启玻璃窗菲涅尔透光与炉火呼吸、窗外暖光外溢、立体冷暖半球补光、室外角色克制逆光轮廓光与旋转柔化冷色阴影）。
+    pub window_light: f32,
+    /// 轻量 FidelityFX CAS 对比度自适应锐化强度（`0.0` = 关，`0.0..=1.0`，寄生后处理合成零额外 Pass，拯救移动端 75% 缩放/DRS 模糊）。
+    pub sharpen: f32,
+    /// 轻量氛围微粒池强度（`0.0` = 关，`0.0..=1.0`，晴昼阳光浮尘花粉与深夜克制萤火，单批次 ≤56 颗，室内/雷暴自动静默）。
+    pub ambient_motes: f32,
 }
 
 impl VisualEnhancement {
@@ -54,9 +60,12 @@ impl VisualEnhancement {
         volumetric_clouds: 0.0,
         thunderstorm: 0.0,
         foliage_wind: 0.0,
+        window_light: 0.0,
+        sharpen: 0.0,
+        ambient_motes: 0.0,
     };
 
-    /// 均衡增强预设（日常游玩推荐，全零额外 Pass：开清澈活水、大气体积云影、雷暴与活体植被，关实体倒影快照省电）。
+    /// 均衡增强预设（日常游玩推荐，全零额外 Pass：开清澈活水、大气体积云影、雷暴、活体植被、夜窗立体光影、CAS 锐化与氛围微粒，关实体倒影快照省电）。
     pub const BALANCED: Self = Self {
         water: 0.85,
         water_reflection: 0.0,
@@ -71,9 +80,12 @@ impl VisualEnhancement {
         volumetric_clouds: 0.75,
         thunderstorm: 0.80,
         foliage_wind: 0.85,
+        window_light: 0.85,
+        sharpen: 0.55,
+        ambient_motes: 0.75,
     };
 
-    /// 电影光影预设（夜景与风景大片推荐：默认开启水面写实倒影折射、全满立体云影、雷暴与活体植被）。
+    /// 电影光影预设（夜景与风景大片推荐：默认开启水面写实倒影折射、全满立体云影、雷暴、活体植被、夜窗立体光影、CAS 锐化与氛围微粒）。
     pub const CINEMATIC: Self = Self {
         water: 1.0,
         water_reflection: 1.0,
@@ -88,6 +100,9 @@ impl VisualEnhancement {
         volumetric_clouds: 1.0,
         thunderstorm: 1.0,
         foliage_wind: 1.0,
+        window_light: 1.0,
+        sharpen: 0.70,
+        ambient_motes: 1.0,
     };
 
     /// 是否处于全部关闭的原版复古状态。
@@ -105,6 +120,9 @@ impl VisualEnhancement {
             && self.volumetric_clouds <= 0.0
             && self.thunderstorm <= 0.0
             && self.foliage_wind <= 0.0
+            && self.window_light <= 0.0
+            && self.sharpen <= 0.0
+            && self.ambient_motes <= 0.0
     }
 
     /// 过滤 NaN / Inf 并将所有浮点强度夹紧到合法区间。
@@ -124,6 +142,9 @@ impl VisualEnhancement {
             volumetric_clouds: clamp(self.volumetric_clouds, 1.0),
             thunderstorm: clamp(self.thunderstorm, 1.0),
             foliage_wind: clamp(self.foliage_wind, 1.0),
+            window_light: clamp(self.window_light, 1.0),
+            sharpen: clamp(self.sharpen, 1.0),
+            ambient_motes: clamp(self.ambient_motes, 1.0),
         }
     }
 
@@ -187,6 +208,15 @@ impl VisualEnhancement {
         }
         if let Some(v) = lookup("WOW_ENH_FOLIAGE") {
             cfg.foliage_wind = parse_f32_or_flag(&v, cfg.foliage_wind);
+        }
+        if let Some(v) = lookup("WOW_ENH_WINDOW") {
+            cfg.window_light = parse_f32_or_flag(&v, cfg.window_light);
+        }
+        if let Some(v) = lookup("WOW_ENH_SHARPEN") {
+            cfg.sharpen = parse_f32_or_flag(&v, cfg.sharpen);
+        }
+        if let Some(v) = lookup("WOW_ENH_MOTES") {
+            cfg.ambient_motes = parse_f32_or_flag(&v, cfg.ambient_motes);
         }
         cfg.sanitized()
     }
@@ -308,6 +338,9 @@ mod tests {
             "WOW_ENH_CLOUDS" => Some("0.65".into()),
             "WOW_ENH_STORM" => Some("off".into()),
             "WOW_ENH_FOLIAGE" => Some("0.92".into()),
+            "WOW_ENH_WINDOW" => Some("0.88".into()),
+            "WOW_ENH_SHARPEN" => Some("0.60".into()),
+            "WOW_ENH_MOTES" => Some("0.70".into()),
             _ => None,
         });
         assert_eq!(custom.water, 0.0);
@@ -320,6 +353,9 @@ mod tests {
         assert_eq!(custom.volumetric_clouds, 0.65);
         assert_eq!(custom.thunderstorm, 0.0);
         assert_eq!(custom.foliage_wind, 0.92);
+        assert_eq!(custom.window_light, 0.88);
+        assert_eq!(custom.sharpen, 0.60);
+        assert_eq!(custom.ambient_motes, 0.70);
         assert!(!custom.is_vanilla());
         assert_eq!(VisualEnhancement::BALANCED.water_reflection, 0.0);
         assert_eq!(VisualEnhancement::CINEMATIC.water_reflection, 1.0);
@@ -333,6 +369,9 @@ mod tests {
             volumetric_clouds: -0.2,
             thunderstorm: f32::INFINITY,
             foliage_wind: f32::NAN,
+            window_light: 2.5,
+            sharpen: -0.4,
+            ambient_motes: f32::NAN,
             ..VisualEnhancement::VANILLA
         }
         .sanitized();
@@ -344,6 +383,9 @@ mod tests {
         assert_eq!(nan.volumetric_clouds, 0.0);
         assert_eq!(nan.thunderstorm, 0.0);
         assert_eq!(nan.foliage_wind, 0.0);
+        assert_eq!(nan.window_light, 1.0);
+        assert_eq!(nan.sharpen, 0.0);
+        assert_eq!(nan.ambient_motes, 0.0);
     }
 
     #[test]

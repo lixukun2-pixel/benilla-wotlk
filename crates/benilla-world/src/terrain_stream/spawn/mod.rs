@@ -9,7 +9,7 @@ pub use assemble::{spawn_model_entities, SpawnMode, SpawnedModel};
 pub(crate) use dormancy::Sleeper;
 use dormancy::{entity_tail, SceneTag};
 pub use fx::point_light;
-use fx::{emitter_fade, spawn_lights_for, spawn_wmo_lights_for};
+use fx::{emitter_fade, spawn_lights_for, spawn_wmo_lights_for, spawn_wmo_window_lights_for};
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -805,6 +805,8 @@ pub(super) fn spawn_loaded_placements(
                         p.transform,
                         &mut ents,
                     );
+                    // 室外 SIDN 窗户簇夜间暖光外溢（原版模式与白天在 global_light 中零开销跳过）。
+                    spawn_wmo_window_lights_for(&mut commands, &m.submeshes, p.transform, &mut ents);
                     tag_world_object(&mut commands, &ents, &object);
                     p.doodads = resolve_wmo_doodads(m, p.doodad_set, p.transform, &asset_server);
                     ents

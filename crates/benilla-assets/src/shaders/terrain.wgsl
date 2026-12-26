@@ -61,7 +61,7 @@ struct WowLight {
     // Terrain Texture Low, the half-size alpha and shadow maps (`global_light::build_light_data`).
     terrain_opts: vec4<f32>,
     // The dynamic point-light table (`global_light::build_light_data`): row 20 `.x` = live count,
-    // rows 21-34 移动端画质增强参数（原版模式全 0），then two rows per light.
+    // rows 21-36 移动端画质增强参数（原版模式全 0），then two rows per light.
     point_count: vec4<f32>,
     enh_flags: vec4<f32>,
     enh_fog: vec4<f32>,
@@ -77,6 +77,8 @@ struct WowLight {
     enh_trample1: vec4<f32>,
     enh_trample2: vec4<f32>,
     enh_trample3: vec4<f32>,
+    enh_atmo2: vec4<f32>,
+    enh_underwater: vec4<f32>,
     points: array<vec4<f32>, 512>,
 };
 @group(#{MATERIAL_BIND_GROUP}) @binding(90) var<storage, read> wow_light: WowLight;
@@ -383,6 +385,72 @@ fn apply_wet_terrain(rgb: vec3<f32>, P: vec3<f32>, N: vec3<f32>, eye_z: f32) -> 
     return clamp(out_rgb, vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
+// 立体冷暖半球补光：给背阴地形坡面补入克制的冷天光与暖土弹射，原版关闭零开销。
+fn eval_hemisphere_fill(albedo: vec3<f32>, N: vec3<f32>, shadow_lit: f32) -> vec3<f32> {
+    let str = wow_light.enh_atmo2.y;
+    if (str <= 0.001) {
+        return vec3<f32>(0.0);
+    }
+    let to_sun = -normalize(wow_light.light_sun.xyz);
+    let ndotl = max(dot(N, to_sun), 0.0);
+    let back_w = 1.0 - ndotl * 0.62 * shadow_lit;
+    let hemi_t = clamp(N.y * 0.5 + 0.5, 0.0, 1.0);
+    let sky_fill = wow_light.enh_sky_zenith.rgb * 0.13;
+    let gnd_fill = mix(wow_light.enh_sky_horizon.rgb, vec3<f32>(0.36, 0.29, 0.21), 0.55) * 0.085;
+    let night_keep = mix(1.0, 0.35, wow_light.grade.x);
+    return albedo * mix(gnd_fill, sky_fill, hemi_t) * (back_w * str * night_keep);
+}
+
+// 水下沉浸焦散光网（Luxvelum "Water Under Water"）：仅潜入清水/海水时在海底投下随水深衰减的动态光网。
+fn eval_underwater_caustics(P: vec3<f32>, N: vec3<f32>, eye_z: f32) -> vec3<f32> {
+    let uw_str = wow_light.enh_atmo2.z;
+    if (uw_str <= 0.001 || eye_z >= 64.0) {
+        return vec3<f32>(0.0);
+    }
+    let depth = wow_light.enh_atmo2.w - P.y;
+    if (depth <= 0.02) {
+        return vec3<f32>(0.0);
+    }
+    let up = smoothstep(-0.10, 0.40, N.y);
+    if (up <= 0.005) {
+        return vec3<f32>(0.0);
+    }
+    let cel = wow_light.enh_celestial.xyz;
+    let t = wow_light.enh_celestial_tint.w;
+    let proj = P.xz - cel.xz * (min(depth, 24.0) / max(cel.y, 0.38));
+    let p1 = proj * 0.62 + vec2<f32>(t * 0.58, -t * 0.42);
+    let p2 = vec2<f32>(proj.x * 0.54 - proj.y * 0.48, proj.x * 0.48 + proj.y * 0.54)
+        + vec2<f32>(-t * 0.49, t * 0.63);
+    let w1 = sin(p1.x + sin(p1.y * 1.15 + t * 0.45)) * cos(p1.y - cos(p1.x * 1.10 - t * 0.35));
+    let w2 = sin(p2.x - cos(p2.y * 1.20 - t * 0.50)) * cos(p2.y + sin(p2.x * 1.05 + t * 0.40));
+    let c_main = pow(clamp(1.0 - abs(w1 + w2 * 0.85), 0.0, 1.0), 4.2);
+    let c_b = pow(clamp(1.0 - abs(w1 * 0.96 + w2 * 0.90 + 0.09), 0.0, 1.0), 4.5);
+    let depth_fade = exp(-depth * 0.085);
+    let dist_fade = 1.0 - smoothstep(26.0, 64.0, eye_z);
+    let cel_gain = clamp(cel.y * 1.8 + 0.25, 0.20, 1.0)
+        * clamp(1.0 - 0.55 * wow_light.enh_extra.z, 0.25, 1.0);
+    let net = vec3<f32>(c_main * 0.92, c_main * 1.04, mix(c_main, c_b, 0.55) * 1.12);
+    return net * wow_light.enh_celestial_tint.rgb * (0.48 * uw_str * up * depth_fade * dist_fade * cel_gain);
+}
+
+// 水下物理光谱选择吸收与深水纵深雾：红光优先衰减，远处平稳化入清透青蓝。
+fn apply_underwater_absorb(rgb: vec3<f32>, P: vec3<f32>, eye_z: f32) -> vec3<f32> {
+    let uw_str = wow_light.enh_atmo2.z;
+    if (uw_str <= 0.001) {
+        return rgb;
+    }
+    let depth = max(wow_light.enh_atmo2.w - P.y, 0.0);
+    let sub_gate = smoothstep(-0.15, 0.35, depth);
+    if (sub_gate <= 0.005) {
+        return rgb;
+    }
+    let d = max(eye_z, 0.0);
+    let absorb = exp(-d * vec3<f32>(0.028, 0.011, 0.006) * uw_str * sub_gate);
+    let deep_fog = clamp(1.0 - exp(-d * (0.014 + 0.0012 * min(depth, 20.0)) * uw_str), 0.0, 0.62) * sub_gate;
+    let tinted = rgb * mix(vec3<f32>(1.0), absorb, 0.72);
+    return mix(tinted, wow_light.enh_underwater.rgb, deep_fog);
+}
+
 @fragment
 fn fragment(in: TerrainVsOut) -> @location(0) vec4<f32> {
     let eye_z = in.world_position.w;
@@ -476,33 +544,58 @@ fn fragment(in: TerrainVsOut) -> @location(0) vec4<f32> {
         shadow_lit = 1.0 - mcsh;
     }
     // The shadow maps' receive, without the model programs' grazing fade.
-    shadow_lit = wow_shadow::terrain_term(
-        in.world_position.xyz,
-        shadow_lit,
-        wow_light.sh_c16.w > 0.5,
-    );
+    if (wow_light.enh_atmo2.y > 0.001) {
+        shadow_lit = wow_shadow::terrain_term_soft(
+            in.world_position.xyz,
+            shadow_lit,
+            wow_light.sh_c16.w > 0.5,
+            in.clip_position.xy,
+            wow_light.enh_atmo2.y,
+        );
+    } else {
+        shadow_lit = wow_shadow::terrain_term(
+            in.world_position.xyz,
+            shadow_lit,
+            wow_light.sh_c16.w > 0.5,
+        );
+    }
 
     // The `terrainp_s.bls` combine, then an LDR clamp:
     //   diffuse  = tex · primary · (0.3·shadow + 0.7)   (a flat −30% in shadow, no tint)
     //   specular = sheen · mask · shadow                 (none in shadow)
     let c_shad = eval_cloud_shadow(in.world_position.xyz);
-    var diffuse_term = color * primary * (0.3 * shadow_lit + 0.7) * c_shad;
+    let shadow_col = wow_shadow::shadow_tint(
+        shadow_lit,
+        wow_light.enh_sky_zenith.rgb,
+        wow_light.enh_atmo2.y,
+    );
     let n_px = normalize(in.world_normal);
+    var diffuse_term = color * primary * shadow_col * c_shad;
+    if (wow_light.enh_atmo2.y > 0.001) {
+        diffuse_term += eval_hemisphere_fill(color, n_px, shadow_lit) * c_shad;
+    }
     if (wow_light.enh_flags.z > 0.001 && eye_z < 75.0) {
         let px_pts = point_light_pixel_sum(in.world_position.xyz, n_px);
         diffuse_term += color * px_pts;
     }
+    if (wow_light.enh_atmo2.z > 0.001) {
+        diffuse_term += color * eval_underwater_caustics(in.world_position.xyz, n_px, eye_z) * c_shad;
+    }
     // Terrain Highlights off draws no sheen (the map's specular flag, `0x7bd8a0`).
     let spec_term = in.specular * specmask * shadow_lit * wow_light.terrain_opts.z * c_shad;
     var tuned = clamp(diffuse_term + spec_term, vec3<f32>(0.0), vec3<f32>(1.0));
-    tuned = apply_wet_terrain(tuned, in.world_position.xyz, n_px, eye_z);
+    if (wow_light.enh_atmo2.z <= 0.001) {
+        tuned = apply_wet_terrain(tuned, in.world_position.xyz, n_px, eye_z);
+    } else {
+        tuned = apply_underwater_absorb(tuned, in.world_position.xyz, eye_z);
+    }
 
     // Gamma-space fog on planar eye-Z, as the reference computes `fogcoord`, not radial distance,
     // through its curve ([`fog_curve`]).
     if (wow_light.fog_color.w > 0.5) {
         var factor = fog_curve(wow_light.fog_params.xy, wow_light.point_count.z, eye_z);
         var fog_rgb = wow_light.fog_color.xyz;
-        if (wow_light.enh_flags.y > 0.001) {
+        if (wow_light.enh_flags.y > 0.001 && wow_light.enh_atmo2.z <= 0.001) {
             let to_pos = in.world_position.xyz - view.world_position.xyz;
             let dist = length(to_pos);
             if (wow_light.enh_fog.x > 0.00001) {
@@ -516,9 +609,23 @@ fn fragment(in: TerrainVsOut) -> @location(0) vec4<f32> {
                     base_exp,
                     abs(kd) < 1e-3,
                 );
-                let near_gate = smoothstep(18.0, 65.0, dist);
-                let h_fog = clamp(1.0 - exp(-wow_light.enh_fog.x * dist * height_int), 0.0, 0.68) * near_gate;
+                // 两层世界空间缓慢平流山谷流雾 + 雨天动态积雾前移柔和覆盖。
+                let rain_mist = wow_light.enh_atmo2.x;
+                let fog_t = wow_light.enh_celestial_tint.w;
+                let fog_p = in.world_position.xz * 0.013 + vec2<f32>(0.022, 0.014) * fog_t;
+                let flow_n = cloud_shadow_noise(fog_p) * 0.62
+                    + cloud_shadow_noise(fog_p * 2.1 - vec2<f32>(0.018, -0.015) * fog_t + vec2<f32>(7.3, 13.1)) * 0.38;
+                let flow_mod = mix(0.76, 1.32, flow_n);
+                let near_gate = smoothstep(mix(18.0, 9.0, rain_mist), mix(65.0, 44.0, rain_mist), dist);
+                let h_fog = clamp(
+                    1.0 - exp(-wow_light.enh_fog.x * flow_mod * dist * height_int),
+                    0.0,
+                    mix(0.68, 0.78, rain_mist),
+                ) * near_gate;
                 factor = factor * (1.0 - h_fog);
+                if (rain_mist > 0.01) {
+                    fog_rgb = mix(fog_rgb, wow_light.enh_sky_horizon.rgb, 0.16 * rain_mist * h_fog);
+                }
             }
             if (wow_light.enh_fog.w > 0.001) {
                 let v_dir = to_pos / max(dist, 1e-4);

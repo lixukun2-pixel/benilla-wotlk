@@ -35,7 +35,7 @@ use crate::world_map::CurrentMap;
 ///      interior-tagged content in place of 4-5 ·
 ///   20 point_count (x = live entries, y = the horizon's far plane, read by `wdl`, z = the scene
 ///      fog's rate, w = the interior fog's) ·
-///   21-34 移动端画质增强参数（默认全 0 走原版路径）：
+///   21-36 移动端画质增强参数（默认全 0 走原版路径）：
 ///      21 enh_flags (`x`=清澈活水, `y`=大气强度, `z`=逐像素多点光, `w`=平滑雨天湿润度) ·
 ///      22 enh_fog (`x`=高度雾密度, `y`=高度衰减 k, `z`=平滑低谷基准高度, `w`=天体散射强度) ·
 ///      23 enh_celestial (`xyz`=当前主天体方向, `w`=85 yd 内近景光源数) ·
@@ -47,7 +47,9 @@ use crate::world_map::CurrentMap;
 ///      29 enh_extra (`x`=室外大地云影有效强度, `y`=星空系数, `z`=暴风融合度 `storm_bcc`, `w`=活体植被风动强度) ·
 ///      30 enh_wind (`xy`=世界主风向 XZ, `z`=天气风力强度, `w`=阵风自然脉冲倍率) ·
 ///      31-34 enh_trample0..3 (`xyz`=玩家/坐骑实时落脚点与 3 级历史足迹世界坐标, `w`=压弯与缓弹权重) ·
-///   35+ the point-light table, two rows per light,
+///      35 enh_atmo2 (`x`=雨天低洼动态积雾, `y`=夜窗透光与立体光影强度, `z`=水下焦散沉浸强度, `w`=当前水面世界 Y) ·
+///      36 enh_underwater (`rgb`=水下深水吸收雾色, `w`=相机入水深度) ·
+///   37+ the point-light table, two rows per light,
 ///      `[pos.xyz, range]` and `[rgb, 0]`, here because Bevy's clusterable buffer is
 ///      fragment-only in the view layout and the point term is per vertex.
 ///
@@ -61,8 +63,8 @@ struct LightStd430 {
     points: [[f32; 4]; 2 * MAX_POINT_LIGHTS],
 }
 
-/// Header row count of the layout above (rows 0..=34), which every light blob sizes against.
-pub const LIGHT_HEADER_ROWS: usize = 35;
+/// Header row count of the layout above (rows 0..=36), which every light blob sizes against.
+pub const LIGHT_HEADER_ROWS: usize = 37;
 
 /// Packs the model-lighting core from `(ambient, diffuse, sun_dir)` and leaves every other lane
 /// alone: rows 0-2, the SH block (6-11 and 12 `.xyz`, ambient in the DC `.w` lanes) and the sun's
@@ -134,6 +136,12 @@ pub struct WorldPointLight {
     /// The ≤3-nearest selection radius (yd).
     pub range: f32,
 }
+
+/// 室外 WMO 夜间窗户玻璃外溢暖光标记：由 WMO 生成阶段从室外 `SIDN` 窗户簇聚类生成，
+/// 仅在开启「夜窗透光与立体补光」且开启逐像素点光、并处于黄昏/夜间（`sidn_night > 0`）时接入点光表；
+/// 原版复古模式与白天完全跳过（零开销、零改动原版 3 盏顶点光表）。
+#[derive(Component, Clone, Copy, Debug, Default)]
+pub struct WindowSpillLight;
 
 /// The packed light for this frame, extracted for [`upload_light`].
 #[derive(Resource, Clone, Copy, ExtractResource)]
@@ -221,6 +229,8 @@ struct EnhFrameState {
     smooth_cam_y: Option<f32>,
     /// 雨天平滑湿润度（0..1，淋雨约 15 秒湿透，停雨约 28 秒风干）。
     wetness: f32,
+    /// 雨天低洼动态积雾（0..1，淋雨约 20 秒渐积，停雨约 45 秒形成“雨后山岚”缓散）。
+    rain_mist_accum: f32,
     /// 上一帧所在地图 ID，切图时重置湿润与高度缓存。
     last_map: Option<u32>,
     /// 上一帧相机世界坐标，大跨度瞬移时直接重置高度缓存。
@@ -250,6 +260,7 @@ impl Default for EnhFrameState {
         Self {
             smooth_cam_y: None,
             wetness: 0.0,
+            rain_mist_accum: 0.0,
             last_map: None,
             last_cam: None,
             storm_rng: 0x6c8e_9cf5,
@@ -290,6 +301,7 @@ struct EnhInputs<'w, 's> {
     weather: Option<Res<'w, WeatherState>>,
     map: Option<Res<'w, CurrentMap>>,
     interior: Option<Res<'w, crate::wmo_portal::CameraInteriorClaim>>,
+    eye_liquid: crate::liquid::EyeLiquid<'w>,
     storm: Option<ResMut<'w, StormVisualState>>,
     state: Local<'s, EnhFrameState>,
 }
@@ -307,7 +319,12 @@ fn build_light_data(
     quality: Option<Res<ExtShadowQuality>>,
     viewer: Option<Res<Viewer>>,
     cam: Query<&GlobalTransform, With<WorldCamera>>,
-    lights_q: Query<(&WorldPointLight, &GlobalTransform, Option<&LightRooms>)>,
+    lights_q: Query<(
+        &WorldPointLight,
+        &GlobalTransform,
+        Option<&LightRooms>,
+        Option<&WindowSpillLight>,
+    )>,
     // The per-frame portal PVS, for the rooms term.
     portals: Query<&crate::wmo_portal::WmoPortalInstance>,
     mut data: ResMut<WowLightData>,
@@ -535,9 +552,18 @@ fn build_light_data(
             .and_then(|v| v.at)
             .map_or(cam_pos.y, |at| at.y + 2.0);
     }
+    let window_spill_gain =
+        if enh.window_light > 0.001 && enh.point_light_scale > 0.001 && l.sidn_night > 0.005 {
+            (enh.window_light * l.sidn_night).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
     let mut pts: Vec<(f32, Vec3, f32, [f32; 3])> = lights_q
         .iter()
-        .filter(|(_, _, rooms)| {
+        .filter(|(_, _, rooms, window_spill)| {
+            if window_spill.is_some() && window_spill_gain <= 0.001 {
+                return false;
+            }
             // A culled room's light registers nothing in the reference ([`LightRooms`]); a light
             // that names no rooms always passes.
             crate::wmo_portal::room_admits(
@@ -545,12 +571,22 @@ fn build_light_data(
                 rooms.and_then(|r| portals.get(r.0.instance).ok()),
             )
         })
-        .filter_map(|(pl, gt, _)| {
+        .filter_map(|(pl, gt, _, window_spill)| {
             let p = gt.translation();
             let d2 = p.distance_squared(cam_pos);
-            (d2 < POINT_PACK_RADIUS * POINT_PACK_RADIUS).then(|| {
+            let max_r = if window_spill.is_some() {
+                90.0
+            } else {
+                POINT_PACK_RADIUS
+            };
+            (d2 < max_r * max_r).then(|| {
                 let c = pl.color;
-                let s = pl.intensity / (4.0 * std::f32::consts::PI);
+                let spill_mul = if window_spill.is_some() {
+                    window_spill_gain
+                } else {
+                    1.0
+                };
+                let s = (pl.intensity / (4.0 * std::f32::consts::PI)) * spill_mul;
                 let rgb = commit_raw([c[0] * s, c[1] * s, c[2] * s]);
                 (d2, p, pl.range, rgb)
             })
@@ -606,6 +642,7 @@ fn build_light_data(
             enh_state.smooth_cam_y = Some(cam_pos.y);
             if enh_state.last_map != cur_map {
                 enh_state.wetness = 0.0;
+                enh_state.rain_mist_accum = 0.0;
             }
             if teleported {
                 enh_state.trample_trail = [[0.0; 4]; 3];
@@ -638,6 +675,25 @@ fn build_light_data(
             enh_state.wetness = 0.0;
         }
 
+        // 雨天动态低洼积雾状态机：淋雨 ~20s 渐积，停雨 ~45s 形成“雨后山岚”缓散。
+        if enh.height_fog > 0.001 {
+            let target_mist = if rain_dens > 0.05 || storm_boost {
+                (rain_dens * 1.15 + if storm_boost { 0.25 } else { 0.0 }).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            if target_mist > enh_state.rain_mist_accum {
+                enh_state.rain_mist_accum =
+                    (enh_state.rain_mist_accum + dt * 0.05).min(target_mist);
+            } else {
+                enh_state.rain_mist_accum =
+                    (enh_state.rain_mist_accum - dt * 0.022).max(target_mist);
+            }
+        } else {
+            enh_state.rain_mist_accum = 0.0;
+        }
+        let rain_mist_eff = (enh_state.rain_mist_accum * enh.height_fog).clamp(0.0, 1.0);
+
         // 确定当前主天体（白天太阳，夜晚白月）及对应散射/波光色温。
         let sun_up = l.celestial_dir.y > 0.02;
         let cel_dir = if sun_up {
@@ -652,8 +708,10 @@ fn build_light_data(
             0.0
         };
         let storm_clear = (1.0 - 0.65 * l.storm_bcc).clamp(0.15, 1.0);
-        let h_density = enh.height_fog * (0.0055 + 0.0065 * weather_dens) * (1.0 + low_sun);
-        let h_falloff = 0.042;
+        let h_density = enh.height_fog
+            * (0.0055 + 0.0065 * weather_dens + 0.0095 * enh_state.rain_mist_accum)
+            * (1.0 + low_sun);
+        let h_falloff = 0.042 + 0.024 * enh_state.rain_mist_accum;
         let h_base_y = enh_state.smooth_cam_y.unwrap_or(cam_pos.y) - 14.0;
         let scatter_strength = enh.scatter * if sun_up { 0.42 } else { 0.20 } * storm_clear;
         let atmo_gate = enh.height_fog.max(enh.scatter);
@@ -681,6 +739,8 @@ fn build_light_data(
         ];
         let anim_clock = if enh.water > 0.001
             || enh.water_reflection > 0.001
+            || enh.height_fog > 0.001
+            || enh.window_light > 0.001
             || pixel_lights_on
             || enh.volumetric_clouds > 0.001
             || enh.sky_atmosphere > 0.001
@@ -690,6 +750,35 @@ fn build_light_data(
             time_sec
         } else {
             0.0
+        };
+
+        // 水下沉浸重构（Luxvelum "Water Under Water"）：仅清水/海水潜入时激活，排除岩浆与毒液。
+        let eye_sub = enh_in.eye_liquid.submersion();
+        let (uw_str, uw_surface_y, uw_rgb, uw_eye_depth) = if enh.water > 0.001
+            && matches!(
+                eye_sub,
+                benilla_formats::Submersion::Water | benilla_formats::Submersion::Ocean
+            ) {
+            let depth = enh_in.eye_liquid.depth().clamp(0.0, 60.0);
+            let is_ocean = matches!(eye_sub, benilla_formats::Submersion::Ocean);
+            let deep = if is_ocean { od } else { rd };
+            let target_tint = if is_ocean {
+                [0.04, 0.22, 0.34]
+            } else {
+                [0.06, 0.28, 0.30]
+            };
+            let uw_dim = 1.0 - 0.52 * nd;
+            let uw_c = [
+                ((deep[0] * 0.55 + target_tint[0] * 0.45) * uw_dim + 0.14 * flash_intensity)
+                    .clamp(0.015, 0.85),
+                ((deep[1] * 0.55 + target_tint[1] * 0.45) * uw_dim + 0.20 * flash_intensity)
+                    .clamp(0.045, 0.90),
+                ((deep[2] * 0.55 + target_tint[2] * 0.45) * uw_dim + 0.26 * flash_intensity)
+                    .clamp(0.065, 0.95),
+            ];
+            (enh.water, cam_pos.y + depth.max(0.25), uw_c, depth)
+        } else {
+            (0.0, 0.0, [0.0; 3], 0.0)
         };
 
         // 有效云层覆盖度：保留原版地区云量基因，雨天自动抬高至阴云密布。
@@ -808,8 +897,11 @@ fn build_light_data(
         fresh.rows[32] = trample_rows[1];
         fresh.rows[33] = trample_rows[2];
         fresh.rows[34] = trample_rows[3];
+        fresh.rows[35] = [rain_mist_eff, enh.window_light, uw_str, uw_surface_y];
+        fresh.rows[36] = [uw_rgb[0], uw_rgb[1], uw_rgb[2], uw_eye_depth];
     } else {
         enh_in.state.wetness = 0.0;
+        enh_in.state.rain_mist_accum = 0.0;
         enh_in.state.trample_trail = [[0.0; 4]; 3];
         enh_in.state.last_trample_anchor = None;
     }
@@ -1231,5 +1323,71 @@ mod tests {
             "trail decayed smoothly: {}",
             b3.rows[32][3]
         );
+    }
+
+    #[test]
+    fn phase3_packs_rain_mist_window_spill_and_underwater_caustics() {
+        let mut app = App::new();
+        app.insert_resource(WowLighting {
+            sidn_night: 0.0,
+            ..Default::default()
+        })
+        .insert_resource(VisualEnhancement::CINEMATIC)
+        .insert_resource({
+            let mut ws = WeatherState::default();
+            ws.kind = WeatherKind::Rain;
+            ws.effect_density = 1.0;
+            ws
+        })
+        .insert_resource(crate::liquid::Underwater(
+            benilla_formats::Submersion::Water,
+        ))
+        .insert_resource(crate::liquid::SubmergedEye {
+            depth: 4.5,
+            eye_z: -2.0,
+        })
+        .init_resource::<crate::dev_state::DebugState>()
+        .init_resource::<crate::view::ViewDistance>()
+        .init_resource::<WowLightData>()
+        .init_resource::<Time>()
+        .add_systems(Update, build_light_data);
+        app.world_mut().spawn((
+            crate::view::WorldCamera,
+            GlobalTransform::from_translation(Vec3::new(0.0, 10.0, 0.0)),
+        ));
+        // 室外窗户溢光：白天必须被跳过，夜晚点亮。
+        app.world_mut().spawn((
+            crate::terrain_stream::point_light([1.0, 0.72, 0.35], 0.9),
+            GlobalTransform::from_translation(Vec3::new(8.0, 12.0, 0.0)),
+            WindowSpillLight,
+        ));
+
+        app.world_mut()
+            .resource_mut::<Time>()
+            .advance_by(std::time::Duration::from_millis(200));
+        app.update();
+        let day = app.world().resource::<WowLightData>().0;
+        assert_eq!(day.rows[20][0], 0.0, "window spill light is skipped by day");
+        assert!(day.rows[35][0] > 0.0, "rain accumulates low-lying mist");
+        assert_eq!(day.rows[35][1], 1.0, "window light strength packed");
+        assert_eq!(day.rows[35][2], 1.0, "water submersion enables caustics");
+        assert!(
+            (day.rows[35][3] - 14.5).abs() < 1e-4,
+            "surface_y = cam_y + depth"
+        );
+        assert!(day.rows[36][2] > 0.05, "underwater tint packed");
+
+        // 切至夜晚且进入岩浆：窗光亮起，但岩浆绝不开启清水焦散。
+        app.world_mut().resource_mut::<WowLighting>().sidn_night = 1.0;
+        app.world_mut()
+            .resource_mut::<crate::liquid::Underwater>()
+            .0 = benilla_formats::Submersion::Magma;
+        app.world_mut()
+            .resource_mut::<Time>()
+            .advance_by(std::time::Duration::from_millis(200));
+        app.update();
+        let night = app.world().resource::<WowLightData>().0;
+        assert_eq!(night.rows[20][0], 1.0, "window spill light wakes at night");
+        assert_eq!(night.rows[35][2], 0.0, "magma never enables water caustics");
     }
 }
